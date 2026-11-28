@@ -13,22 +13,34 @@ import { recordAuditLog } from './authService';
 export interface TeacherAlertRecord {
   id: string;
   classId: string;
+  sectionId?: string | null;
+  entryId?: string | null;
+  subjectId?: string | null;
   subjectName: string;
+  subjectCode?: string | null;
+  teacherUid?: string;
   teacherName: string;
   teacherEmail: string;
   scheduledTime: string;
   room: string;
+  sentByCRUid?: string;
   sentByCRName: string;
-  sentByCREmail: string;
+  sentByCREmail?: string;
+  senderRole?: 'cr' | 'gr';
   sentAt: string;
   status: 'Sent' | 'Delivered' | 'Failed';
   message: string;
-  targetDate: string;
+  targetDate?: string;
+  occurrenceDate?: string;
+  timestamp?: string;
+  pushSent?: number;
 }
 
 // In-memory alert cache & cooldown tracking
 const alertCache: TeacherAlertRecord[] = [];
 const lastAlertTimestamp: Map<string, number> = new Map(); // key -> timestamp ms
+
+const CLIENT_COOLDOWN_MS = 5 * 60 * 1000; // 5-minute cooldown per class/section/date
 
 /**
  * Checks if a cooldown is currently active for a specific subject (prevents duplicate spam)
@@ -38,26 +50,33 @@ export function getAlertCooldownSeconds(classId: string, subjectName: string): n
   const lastTime = lastAlertTimestamp.get(key);
   if (!lastTime) return 0;
 
-  const COOLDOWN_MS = 60 * 1000; // 60 seconds rate limit
   const elapsed = Date.now() - lastTime;
-  if (elapsed < COOLDOWN_MS) {
-    return Math.ceil((COOLDOWN_MS - elapsed) / 1000);
+  if (elapsed < CLIENT_COOLDOWN_MS) {
+    return Math.ceil((CLIENT_COOLDOWN_MS - elapsed) / 1000);
   }
   return 0;
 }
 
+export function setLocalAlertCooldown(classId: string, subjectKey: string, retryAfterSeconds: number): void {
+  const key = `${classId}_${subjectKey}`.toLowerCase();
+  const expiresAt = Date.now() + Math.max(0, retryAfterSeconds) * 1000;
+  lastAlertTimestamp.set(key, expiresAt - CLIENT_COOLDOWN_MS);
+}
+
 /**
- * Sends a real-time notification alert to the assigned teacher
+ * Sends a real-time notification alert to the assigned teacher (legacy fallback helper)
  */
 export async function sendTeacherAlert(params: {
   classId: string;
   subjectName: string;
   teacherName: string;
   teacherEmail: string;
+  teacherUid?: string;
   scheduledTime: string;
   room: string;
   sentByCRName: string;
   sentByCREmail: string;
+  senderRole?: 'cr' | 'gr';
 }): Promise<{ success: boolean; alert?: TeacherAlertRecord; error?: string }> {
   const key = `${params.classId}_${params.subjectName}`.toLowerCase();
   const cooldown = getAlertCooldownSeconds(params.classId, params.subjectName);
@@ -69,27 +88,28 @@ export async function sendTeacherAlert(params: {
     };
   }
 
+  const roleLabel = params.senderRole === 'gr' ? 'GR' : 'CR';
   const newAlert: TeacherAlertRecord = {
     id: `alert-${Date.now()}`,
     classId: params.classId,
     subjectName: params.subjectName,
+    teacherUid: params.teacherUid,
     teacherName: params.teacherName,
     teacherEmail: params.teacherEmail,
     scheduledTime: params.scheduledTime,
     room: params.room,
     sentByCRName: params.sentByCRName,
     sentByCREmail: params.sentByCREmail,
-    sentAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', month: 'short', day: 'numeric' }),
+    senderRole: params.senderRole || 'cr',
+    sentAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     status: 'Sent',
-    message: `Your upcoming ${params.subjectName} class for ${params.classId} (${params.scheduledTime} at ${params.room}) is approaching. Class students are assembled.`,
+    message: `${roleLabel} ${params.sentByCRName} reminded you · ${params.classId} · ${params.scheduledTime} · ${params.room}`,
     targetDate: new Date().toISOString().split('T')[0],
   };
 
-  // Record in memory & set cooldown
   alertCache.unshift(newAlert);
   lastAlertTimestamp.set(key, Date.now());
 
-  // Persist to Cloud Firestore
   if (db) {
     try {
       await addDoc(collection(db, 'teacherAlerts'), {
@@ -101,11 +121,10 @@ export async function sendTeacherAlert(params: {
     }
   }
 
-  // Record audit log
   await recordAuditLog({
     action: 'Teacher Notification Dispatched',
     performedBy: params.sentByCREmail,
-    details: `Alert sent to ${params.teacherName} (${params.teacherEmail}) for ${params.subjectName} class (${params.classId})`,
+    details: `${roleLabel} alert sent to ${params.teacherName} (${params.teacherEmail}) for ${params.subjectName} class (${params.classId})`,
     category: 'academic',
     status: 'success',
   });
@@ -117,28 +136,27 @@ export async function sendTeacherAlert(params: {
 }
 
 /**
- * Returns recent alerts dispatched by the CR for their class
+ * Returns recent alerts dispatched by the CR/GR for their class
  */
 export async function getTeacherAlertHistory(classId: string): Promise<TeacherAlertRecord[]> {
   const local = alertCache.filter((a) => a.classId.toLowerCase() === classId.toLowerCase());
 
-  if (!db) {
+  if (!db || !classId) {
     return local;
   }
 
   try {
-    const q = query(
-      collection(db, 'teacherAlerts'),
-      where('classId', '==', classId)
-    );
+    const q = query(collection(db, 'teacherAlerts'), where('classId', '==', classId));
     const snap = await getDocs(q);
     const remote: TeacherAlertRecord[] = [];
     snap.forEach((d) => {
-      remote.push({ id: d.id, ...d.data() } as TeacherAlertRecord);
+      remote.push({ id: d.id, ...(d.data() as Omit<TeacherAlertRecord, 'id'>) });
     });
 
     if (remote.length > 0) {
-      return remote.sort((a, b) => b.id.localeCompare(a.id));
+      return remote.sort((a, b) =>
+        String(b.timestamp || b.id).localeCompare(String(a.timestamp || a.id))
+      );
     }
     return local;
   } catch (err) {
@@ -148,41 +166,42 @@ export async function getTeacherAlertHistory(classId: string): Promise<TeacherAl
 }
 
 /**
- * Subscribes to real-time incoming class arrival alerts from CRs for the teacher
+ * Subscribes to real-time incoming class arrival alerts from CRs/GRs strictly scoped
+ * to the authenticated teacher's UID (or exact email fallback).
  */
 export function subscribeToTeacherIncomingAlerts(
   teacherEmail: string,
-  onUpdate: (alerts: TeacherAlertRecord[]) => void
+  onUpdate: (alerts: TeacherAlertRecord[]) => void,
+  teacherUid?: string
 ): () => void {
   const cleanEmail = (teacherEmail || '').toLowerCase().trim();
+  const cleanUid = (teacherUid || '').trim();
   const memoryAlerts = alertCache.filter(
     (a) =>
-      a.teacherEmail.toLowerCase() === cleanEmail ||
-      cleanEmail.includes(a.teacherName.toLowerCase().replace(/[^a-z]/g, ''))
+      (cleanUid && a.teacherUid === cleanUid) ||
+      (cleanEmail && a.teacherEmail.toLowerCase() === cleanEmail)
   );
   onUpdate(memoryAlerts);
 
-  if (!db) return () => {};
+  if (!db || (!cleanUid && !cleanEmail)) return () => {};
 
   try {
-    const alertsCol = collection(db, 'teacherAlerts');
+    const alertsQuery = cleanUid
+      ? query(collection(db, 'teacherAlerts'), where('teacherUid', '==', cleanUid))
+      : query(collection(db, 'teacherAlerts'), where('teacherEmail', '==', cleanEmail));
+
     const unsubscribe = onSnapshot(
-      alertsCol,
+      alertsQuery,
       (snapshot: any) => {
         const list: TeacherAlertRecord[] = [];
         snapshot.forEach((d: any) => {
           if (d.exists()) {
-            const data = d.data() as TeacherAlertRecord;
-            if (
-              data.teacherEmail?.toLowerCase() === cleanEmail ||
-              cleanEmail.includes(data.teacherName?.toLowerCase().replace(/[^a-z]/g, '')) ||
-              cleanEmail.startsWith('teacher')
-            ) {
-              list.push({ ...data, id: d.id });
-            }
+            list.push({ ...(d.data() as TeacherAlertRecord), id: d.id });
           }
         });
-        list.sort((a, b) => b.id.localeCompare(a.id));
+        list.sort((a, b) =>
+          String(b.timestamp || b.id).localeCompare(String(a.timestamp || a.id))
+        );
         onUpdate(list);
       },
       (err: any) => {
@@ -190,7 +209,7 @@ export function subscribeToTeacherIncomingAlerts(
       }
     );
     return unsubscribe;
-  } catch (e) {
+  } catch {
     return () => {};
   }
 }

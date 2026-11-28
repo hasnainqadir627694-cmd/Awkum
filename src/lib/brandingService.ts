@@ -1,4 +1,4 @@
-import { db } from './firebase';
+import { auth, db } from './firebase';
 import {
   doc,
   getDoc,
@@ -199,40 +199,7 @@ export function subscribeToBranding(
 export async function getPublishedBranding(): Promise<BrandingConfig> {
   const cached = getCachedBranding();
 
-  // 1. Try fast server endpoint
-  try {
-    const res = await fetch('/api/branding');
-    if (res.ok) {
-      const data = await res.json();
-      if (data && (data.logoUrl !== undefined || data.bottomImageUrl !== undefined)) {
-        const config: BrandingConfig = {
-          logoUrl: data.logoUrl || '',
-          bottomImageUrl: data.bottomImageUrl || DEFAULT_BRANDING.bottomImageUrl,
-          bottomImageEnabled: data.bottomImageEnabled !== undefined ? data.bottomImageEnabled : true,
-          bottomImageScale: data.bottomImageScale !== undefined ? data.bottomImageScale : 100,
-          bgImageUrl: data.bgImageUrl || '',
-          bgImageEnabled: data.bgImageEnabled !== undefined ? data.bgImageEnabled : false,
-          bgImageScale: data.bgImageScale !== undefined ? data.bgImageScale : 100,
-          lastUpdated: data.lastUpdated || 'Recently',
-          updatedBy: data.updatedBy || 'Master Admin',
-          version: data.version || 1,
-          previousLogoUrl: data.previousLogoUrl,
-          previousBottomImageUrl: data.previousBottomImageUrl,
-          previousBottomImageEnabled: data.previousBottomImageEnabled,
-          previousBottomImageScale: data.previousBottomImageScale,
-          previousBgImageUrl: data.previousBgImageUrl,
-          previousBgImageEnabled: data.previousBgImageEnabled,
-          previousBgImageScale: data.previousBgImageScale,
-        };
-        saveCachedBranding(config);
-        return config;
-      }
-    }
-  } catch (err) {
-    console.info('[Branding Service] Server fetch notice:', err);
-  }
-
-  // 2. Query Firestore
+  // Query authoritative Cloud Firestore branding config directly
   if (!db) return cached;
 
   try {
@@ -293,14 +260,20 @@ export async function uploadBrandingAsset(
     ? await fileToDataUrl(file)
     : await optimizeImageToDataUrl(file, 1400, 0.85);
 
-  // 2. Attempt server-side upload to Cloudinary
+  // 2. Attempt authenticated server-side upload to Cloudinary
   try {
+    const idToken = auth?.currentUser ? await auth.currentUser.getIdToken() : '';
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (idToken) {
+      headers.Authorization = `Bearer ${idToken}`;
+    }
+
     const response = await fetch('/api/upload', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
+      headers,
       body: JSON.stringify({
         fileData: assetDataUrl,
         fileName: file.name,
@@ -404,24 +377,6 @@ export async function publishBranding(
     } catch (err) {
       console.info('[Branding Service] Firestore write notice:', err);
     }
-  }
-
-  // Update server branding cache and server static disk icons for PWA
-  fetch('/api/branding', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(updated),
-  }).catch(() => {});
-
-  if (updated.logoUrl || updated.pwaIconUrl) {
-    fetch('/api/branding/logo', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        logoDataUrl: updated.logoUrl,
-        pwaIconDataUrl: updated.pwaIconUrl || updated.logoUrl,
-      }),
-    }).catch(() => {});
   }
 
   // Save synchronously to client local storage cache and force instant visual asset re-render across DOM & PWA

@@ -1,20 +1,43 @@
 import React from 'react';
 import { X, FileDown, Printer, ShieldCheck, Check, Calendar, Users } from 'lucide-react';
 import { AttendanceSession } from '../../lib/attendanceService';
+import { RepresentativeRoleType, StudentGender, normalizeStudentGender } from '../../data/adminData';
 import { downloadAttendancePDF } from '../../lib/pdfReportService';
 
 interface CRPdfModalProps {
   isOpen: boolean;
   session: AttendanceSession | null;
+  representativeMode?: RepresentativeRoleType;
+  genderScope?: StudentGender;
   onClose: () => void;
 }
 
-export const CRPdfModal: React.FC<CRPdfModalProps> = ({ isOpen, session, onClose }) => {
+export const CRPdfModal: React.FC<CRPdfModalProps> = ({
+  isOpen,
+  session,
+  representativeMode = 'cr',
+  genderScope,
+  onClose,
+}) => {
   if (!isOpen || !session) return null;
 
-  const recordsList = Object.values(session.records).sort((a, b) =>
-    a.rollNumber.localeCompare(b.rollNumber)
-  );
+  const isGR = representativeMode === 'gr';
+  const recordsList = Object.values(session.records || {})
+    .filter((rec) => !genderScope || normalizeStudentGender(rec.gender, 'male') === genderScope)
+    .sort((a, b) => a.rollNumber.localeCompare(b.rollNumber));
+
+  const scopedTotal = genderScope ? recordsList.length : session.totalEnrolled;
+  const scopedPresent = genderScope
+    ? recordsList.filter((r) => r.status === 'present').length
+    : session.presentCount;
+  const scopedAbsent = genderScope
+    ? recordsList.filter((r) => r.status === 'absent').length
+    : session.absentCount;
+  const scopedRate = genderScope
+    ? scopedTotal > 0
+      ? Math.round((scopedPresent / scopedTotal) * 100)
+      : 0
+    : session.attendancePercentage;
 
   const reportId = `REP-${session.classId.replace(/\s+/g, '')}-${session.date.replace(/-/g, '')}-V${
     (session.revisions?.length || 0) + 1
@@ -83,7 +106,9 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({ isOpen, session, onClose
                 Department of Computer Science & Software Engineering · Garden Campus
               </p>
               <div className="mt-2 inline-block px-3 py-1 bg-[#EFE3D3] text-[#493222] text-[11px] font-bold rounded-md tracking-wider uppercase">
-                Class Representative (CR) Official Attendance Report
+                {isGR
+                  ? 'Girl Representative (GR) Official Attendance Report'
+                  : 'Class Representative (CR) Official Attendance Report'}
               </div>
             </div>
 
@@ -106,7 +131,9 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({ isOpen, session, onClose
               <div className="space-y-1">
                 <div>
                   <span className="text-[#806A56] font-medium">Recorded By: </span>
-                  <strong className="text-[#38271C]">{session.recordedByName} (CR)</strong>
+                  <strong className="text-[#38271C]">
+                    {(isGR ? session.femaleTrack?.confirmedByName : session.maleTrack?.confirmedByName) || session.recordedByName} ({isGR ? 'GR' : 'CR'})
+                  </strong>
                 </div>
                 <div>
                   <span className="text-[#806A56] font-medium">Verified Email: </span>
@@ -123,19 +150,19 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({ isOpen, session, onClose
             <div className="grid grid-cols-4 gap-2">
               <div className="p-2.5 bg-white border border-[#E6D8C7] rounded-xl text-center">
                 <span className="text-[10px] font-bold text-[#806A56] uppercase block">Total Enrolled</span>
-                <span className="text-base sm:text-lg font-bold text-[#38271C]">{session.totalEnrolled}</span>
+                <span className="text-base sm:text-lg font-bold text-[#38271C] tabular-nums">{scopedTotal}</span>
               </div>
               <div className="p-2.5 bg-[#EAF2E9] border border-[#C5DEC3] rounded-xl text-center">
                 <span className="text-[10px] font-bold text-[#668064] uppercase block">Present</span>
-                <span className="text-base sm:text-lg font-bold text-[#668064]">{session.presentCount}</span>
+                <span className="text-base sm:text-lg font-bold text-[#668064] tabular-nums">{scopedPresent}</span>
               </div>
               <div className="p-2.5 bg-[#FDE8E4] border border-[#F5C2B8] rounded-xl text-center">
                 <span className="text-[10px] font-bold text-[#C84B31] uppercase block">Absent</span>
-                <span className="text-base sm:text-lg font-bold text-[#C84B31]">{session.absentCount}</span>
+                <span className="text-base sm:text-lg font-bold text-[#C84B31] tabular-nums">{scopedAbsent}</span>
               </div>
               <div className="p-2.5 bg-[#EFE3D3] border border-[#D8C7B4] rounded-xl text-center">
                 <span className="text-[10px] font-bold text-[#493222] uppercase block">Rate</span>
-                <span className="text-base sm:text-lg font-bold text-[#493222]">{session.attendancePercentage}%</span>
+                <span className="text-base sm:text-lg font-bold text-[#493222] tabular-nums">{scopedRate}%</span>
               </div>
             </div>
 

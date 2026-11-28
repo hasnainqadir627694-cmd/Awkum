@@ -52,6 +52,7 @@ export const SystemActivityLogsView: React.FC<SystemActivityLogsViewProps> = ({ 
             className="px-3 py-1.5 bg-white border border-[#D8C7B4] rounded-xl text-xs font-semibold text-[#38271C]"
           >
             <option value="All">All Actions</option>
+            <option value="user">Registrations & Logins</option>
             <option value="role">Roles & Permissions</option>
             <option value="branding">Branding Updates</option>
             <option value="academic">Academic & Subjects</option>
@@ -59,7 +60,7 @@ export const SystemActivityLogsView: React.FC<SystemActivityLogsViewProps> = ({ 
           </select>
 
           <span className="px-3 py-1.5 bg-white border border-[#D8C7B4] rounded-xl text-xs font-semibold text-[#806A56]">
-            Last 30 Days ▾
+            Live Audit Trail ({filtered.length})
           </span>
         </div>
 
@@ -84,38 +85,52 @@ export const SystemActivityLogsView: React.FC<SystemActivityLogsViewProps> = ({ 
               <tr>
                 <th className="py-3 px-4 w-12">#</th>
                 <th className="py-3 px-4">Action</th>
+                <th className="py-3 px-4">Category</th>
                 <th className="py-3 px-4">Performed By</th>
                 <th className="py-3 px-4">Details</th>
                 <th className="py-3 px-4 text-right">Time</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E6D8C7]/50 text-[#38271C]">
-              {filtered.map((log, idx) => (
-                <tr key={log.id} className="hover:bg-[#F3E9DD]/40 transition-colors">
-                  <td className="py-3.5 px-4 font-semibold text-[#806A56]">{idx + 1}</td>
-                  <td className="py-3.5 px-4 font-bold text-[#38271C]">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span
-                        className={`w-2 h-2 rounded-full ${
-                          log.status === 'success'
-                            ? 'bg-[#668064]'
-                            : log.status === 'warning'
-                            ? 'bg-[#E2A03F]'
-                            : 'bg-[#C84B31]'
-                        }`}
-                      />
-                      <span>{log.action}</span>
-                    </span>
-                  </td>
-                  <td className="py-3.5 px-4 font-mono text-[11px] text-[#493222]">
-                    {log.performedBy}
-                  </td>
-                  <td className="py-3.5 px-4 font-medium text-[#38271C]">{log.details}</td>
-                  <td className="py-3.5 px-4 text-right text-[#806A56] whitespace-nowrap">
-                    {log.timestamp}
+              {filtered.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-10 text-center text-xs text-[#806A56]">
+                    No registrations, logins, or system audit logs match your filter yet.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                filtered.map((log, idx) => (
+                  <tr key={log.id} className="hover:bg-[#F3E9DD]/40 transition-colors">
+                    <td className="py-3.5 px-4 font-semibold text-[#806A56]">{idx + 1}</td>
+                    <td className="py-3.5 px-4 font-bold text-[#38271C]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            log.status === 'success'
+                              ? 'bg-[#668064]'
+                              : log.status === 'warning'
+                              ? 'bg-[#E2A03F]'
+                              : 'bg-[#C84B31]'
+                          }`}
+                        />
+                        <span>{log.action}</span>
+                      </span>
+                    </td>
+                    <td className="py-3.5 px-4">
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-[#F8F0E5] text-[#493222] border border-[#E6D8C7]">
+                        {log.category === 'user' ? 'Auth & Users' : log.category}
+                      </span>
+                    </td>
+                    <td className="py-3.5 px-4 font-mono text-[11px] text-[#493222]">
+                      {log.performedBy}
+                    </td>
+                    <td className="py-3.5 px-4 font-medium text-[#38271C]">{log.details}</td>
+                    <td className="py-3.5 px-4 text-right text-[#806A56] whitespace-nowrap">
+                      {log.timestamp}
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>

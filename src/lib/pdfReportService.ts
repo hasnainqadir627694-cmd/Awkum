@@ -7,6 +7,10 @@ import { AssignmentItem } from '../data/portalData';
 import { SubjectConfig, AdminUser } from '../data/adminData';
 import { ClassStudentItem } from '../data/classRosterData';
 import { TeacherSubmissionItem } from './teacherService';
+import {
+  isPhysicalAssignment,
+  matchStudentSubmission,
+} from './assignmentSubmissionPolicy';
 
 export interface GeneratedReportResult {
   reportId: string;
@@ -37,10 +41,16 @@ export function generateAttendancePDF(
 
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
-  const reportId = `REP-${session.classId.replace(/\s+/g, '')}-${session.date.replace(/-/g, '')}-V${
-    (session.revisions?.length || 0) + 1
-  }`;
-  const filename = `AWKUM_Attendance_${session.classId.replace(/\s+/g, '_')}_${session.date}.pdf`;
+
+  const cleanSubject = (session.subjectName || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const cleanTime = (session.startTime || '').replace(':', '');
+  const reportId = session.subjectName
+    ? `REP-${session.classId.replace(/\s+/g, '')}-${(session.subjectCode || cleanSubject).substring(0, 8)}-${session.date.replace(/-/g, '')}${cleanTime ? '-' + cleanTime : ''}-V${(session.revisions?.length || 0) + 1}`
+    : `REP-${session.classId.replace(/\s+/g, '')}-${session.date.replace(/-/g, '')}-V${(session.revisions?.length || 0) + 1}`;
+  
+  const filename = session.subjectName
+    ? `${cleanSubject || 'Subject'}_Attendance_${session.classId.replace(/\s+/g, '_')}_${session.date}${cleanTime ? '_' + cleanTime : ''}.pdf`
+    : `AWKUM_Attendance_${session.classId.replace(/\s+/g, '_')}_${session.date}.pdf`;
 
   // 1. Header Banner & University Identification
   doc.setFillColor(73, 50, 34); // Espresso Brown #493222
@@ -57,28 +67,47 @@ export function generateAttendancePDF(
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(9);
-  doc.text('CLASS REPRESENTATIVE (CR) OFFICIAL ATTENDANCE REPORT', pageWidth / 2, 23, { align: 'center' });
+  const headerTitle = session.subjectName
+    ? `OFFICIAL SUBJECT ATTENDANCE REPORT — ${session.subjectName.toUpperCase()}`
+    : 'CLASS REPRESENTATIVE (CR) OFFICIAL ATTENDANCE REPORT';
+  doc.text(headerTitle, pageWidth / 2, 23, { align: 'center' });
 
   // 2. Report Metadata Card
+  const cardHeight = session.subjectName ? 36 : 30;
   doc.setFillColor(248, 240, 229); // Cream background #F8F0E5
   doc.setDrawColor(230, 216, 199); // Border #E6D8C7
-  doc.roundedRect(14, 34, pageWidth - 28, 30, 2, 2, 'FD');
+  doc.roundedRect(14, 34, pageWidth - 28, cardHeight, 2, 2, 'FD');
 
   doc.setTextColor(56, 39, 28); // #38271C
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11);
-  doc.text(`Class: ${session.classId}`, 20, 42);
-  doc.text(`Date: ${session.displayDate} (${session.dayOfWeek})`, 20, 49);
-  doc.text(`Report ID: ${reportId}`, 20, 56);
+  doc.setFontSize(10.5);
 
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9.5);
-  doc.text(`Recorded By: ${session.recordedByName} (CR)`, 110, 42);
-  doc.text(`Email: ${session.recordedByEmail}`, 110, 49);
-  doc.text(`Finalized: ${session.finalizedAt}`, 110, 56);
+  if (session.subjectName) {
+    doc.text(`Subject: ${session.subjectName} (${session.subjectCode || 'N/A'})`, 20, 41);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.text(`Class: ${session.classId}  |  Slot: ${session.displayTime || (session.startTime ? `${session.startTime} - ${session.endTime}` : 'Scheduled Class')}`, 20, 48);
+    doc.text(`Room: ${session.room || 'Department Classroom'}  |  Teacher: ${session.teacherName || 'Assigned Instructor'}`, 20, 55);
+    doc.text(`Date: ${session.displayDate} (${session.dayOfWeek})`, 20, 62);
+
+    doc.text(`Recorded By: ${session.recordedByName} (CR)`, 115, 41);
+    doc.text(`Email: ${session.recordedByEmail}`, 115, 48);
+    doc.text(`Finalized: ${session.finalizedAt}`, 115, 55);
+    doc.text(`Report ID: ${reportId}`, 115, 62);
+  } else {
+    doc.text(`Class: ${session.classId}`, 20, 42);
+    doc.text(`Date: ${session.displayDate} (${session.dayOfWeek})`, 20, 49);
+    doc.text(`Report ID: ${reportId}`, 20, 56);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9.5);
+    doc.text(`Recorded By: ${session.recordedByName} (CR)`, 110, 42);
+    doc.text(`Email: ${session.recordedByEmail}`, 110, 49);
+    doc.text(`Finalized: ${session.finalizedAt}`, 110, 56);
+  }
 
   // 3. Metrics Summary Badges
-  const metricsY = 69;
+  const metricsY = session.subjectName ? 74 : 69;
   const colWidth = (pageWidth - 28 - 9) / 4;
 
   const metrics = [
@@ -106,17 +135,18 @@ export function generateAttendancePDF(
   });
 
   // If there are revisions/corrections, indicate at top
-  let tableStartY = 90;
+  let tableStartY = session.subjectName ? 96 : 90;
   if (session.revisions && session.revisions.length > 0) {
     const latestRev = session.revisions[session.revisions.length - 1];
+    const revY = session.subjectName ? 94 : 88;
     doc.setFillColor(255, 243, 205); // Warning yellow
     doc.setDrawColor(240, 213, 151);
-    doc.roundedRect(14, 88, pageWidth - 28, 10, 1.5, 1.5, 'FD');
+    doc.roundedRect(14, revY, pageWidth - 28, 10, 1.5, 1.5, 'FD');
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(8);
     doc.setTextColor(133, 100, 4);
-    doc.text(`Official Correction Revision #${session.revisions.length} - Reason: ${latestRev.reason} (Amended by ${latestRev.revisedBy})`, 18, 94.5);
-    tableStartY = 102;
+    doc.text(`Official Correction Revision #${session.revisions.length} - Reason: ${latestRev.reason} (Amended by ${latestRev.revisedBy})`, 18, revY + 6.5);
+    tableStartY = session.subjectName ? 108 : 102;
   }
 
   // 4. Student Attendance Table with autoTable
@@ -381,6 +411,7 @@ export function generateAssignmentReportPDF(
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
   const maxMarks = assignment.totalMarks || 10;
+  const physicalMode = isPhysicalAssignment(assignment);
 
   const nowEpoch = Date.now();
   let deadlineEpoch = 0;
@@ -393,14 +424,27 @@ export function generateAssignmentReportPDF(
   const isClosed =
     assignment.status === 'closed' || (deadlineEpoch > 0 && nowEpoch > deadlineEpoch);
 
-  const reportStatus = isClosed
+  const reportStatus = physicalMode
+    ? assignment.resultsFinalized
+      ? `FINALIZED & PUBLISHED (${
+          assignment.resultsFinalizedAt
+            ? new Date(assignment.resultsFinalizedAt).toLocaleDateString('en-US', {
+                month: 'short',
+                day: 'numeric',
+                year: 'numeric',
+              })
+            : 'Published'
+        })`
+      : 'DRAFT GRADING SHEET (Unmarked Not Finalized)'
+    : isClosed
     ? 'FINAL ARCHIVE (Submissions Closed)'
     : 'PRELIMINARY AUDIT (Submissions Active)';
 
   const targetClassLabel = assignment.targetClass || subject.assignedClass || 'Universal';
   const cleanClassCode = targetClassLabel.replace(/[^a-zA-Z0-9]/g, '');
   const reportId = `ASG-${cleanClassCode}-${subject.code}-${assignment.id.slice(-6).toUpperCase()}`;
-  const filename = `AWKUM_Assignment_${cleanClassCode}_${subject.code}_${assignment.title.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20)}.pdf`;
+  const modeSlug = physicalMode ? 'Physical_Results' : 'Assignment';
+  const filename = `AWKUM_${modeSlug}_${cleanClassCode}_${subject.code}_${assignment.title.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20)}.pdf`;
 
   // 1. Header Banner & University Identification
   doc.setFillColor(73, 50, 34); // Espresso Brown #493222
@@ -417,39 +461,209 @@ export function generateAssignmentReportPDF(
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(9);
-  doc.text('OFFICIAL ASSIGNMENT EVALUATION & SUBMISSION ARCHIVE', pageWidth / 2, 23, { align: 'center' });
+  doc.text(
+    physicalMode
+      ? 'OFFICIAL PHYSICAL ASSIGNMENT EVALUATION & MARKS SHEET'
+      : 'OFFICIAL ASSIGNMENT EVALUATION & SUBMISSION ARCHIVE',
+    pageWidth / 2,
+    23,
+    { align: 'center' }
+  );
 
   // 2. Report Metadata Card
   doc.setFillColor(248, 240, 229); // Cream background #F8F0E5
   doc.setDrawColor(230, 216, 199); // Border #E6D8C7
-  doc.roundedRect(14, 33, pageWidth - 28, 33, 2, 2, 'FD');
+  doc.roundedRect(14, 33, pageWidth - 28, 35, 2, 2, 'FD');
 
   doc.setTextColor(56, 39, 28); // #38271C
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
-  doc.text(`Subject: ${subject.name} (${subject.code})`, 19, 41);
-  doc.text(`Assignment: ${assignment.title}`, 19, 47);
+  doc.text(`Subject: ${subject.name} (${subject.code})`, 19, 40.5);
+  doc.text(`Assignment: ${assignment.title}`, 19, 46.5);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
   doc.setTextColor(128, 106, 86);
-  doc.text(`Class Scope: ${targetClassLabel}`, 19, 53);
-  doc.text(`Report Status: ${reportStatus}`, 19, 59);
+  doc.text(`Class Scope: ${targetClassLabel}`, 19, 52.5);
+  doc.text(
+    `Mode: ${physicalMode ? 'Physical / Hardcopy (Teacher-Controlled)' : 'Online Student Submission'}`,
+    19,
+    58
+  );
+  doc.text(`Status: ${reportStatus}`, 19, 63.5);
 
   doc.setTextColor(56, 39, 28);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(9);
-  doc.text(`Instructor: ${teacher.name || assignment.teacher || 'Faculty Teacher'}`, 115, 41);
+  doc.text(`Instructor: ${teacher.name || assignment.teacher || 'Faculty Teacher'}`, 115, 40.5);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
   doc.setTextColor(128, 106, 86);
-  doc.text(`Email: ${teacher.email || assignment.teacherEmail || 'faculty@awkum.edu.pk'}`, 115, 47);
-  doc.text(`Deadline: ${assignment.dueDate} ${assignment.dueTime ? `(${assignment.dueTime})` : ''}`, 115, 53);
-  doc.text(`Total Marks: ${maxMarks} Points · ID: ${reportId}`, 115, 59);
+  doc.text(`Email: ${teacher.email || assignment.teacherEmail || 'faculty@awkum.edu.pk'}`, 115, 46.5);
+  doc.text(`Due Date: ${assignment.dueDate} ${assignment.dueTime ? `(${assignment.dueTime})` : ''}`, 115, 52.5);
+  doc.text(`Total Marks: ${maxMarks} Points`, 115, 58);
+  doc.text(`Report ID: ${reportId}`, 115, 63.5);
 
-  // 3. Authoritative Counts and Metrics Summary
-  // Sort submissions: Latest submissions first
+  const metricsY = 72;
+  const metricBoxWidth = (pageWidth - 28 - 12.5) / 6;
+
+  if (physicalMode) {
+    // Physical Mode: Authoritative section roster sorted by Roll Number
+    const sortedRoster = [...eligibleRoster].sort((a, b) =>
+      (a.rollNumber || '').localeCompare(b.rollNumber || '', undefined, {
+        numeric: true,
+        sensitivity: 'base',
+      })
+    );
+
+    let physicallySubmittedCount = 0;
+    let notSubmittedZeroCount = 0;
+    let pendingUnmarkedCount = 0;
+    const scoreValues: number[] = [];
+    const tableRows: any[][] = [];
+
+    sortedRoster.forEach((st, idx) => {
+      const sub = matchStudentSubmission(st, submissions);
+      const isMarkedPhysical = Boolean(
+        sub &&
+          sub.grade !== undefined &&
+          sub.grade !== null &&
+          sub.grade !== '' &&
+          !(sub.autoZeroed && !sub.submittedPhysically)
+      );
+      const isAutoZero =
+        !isMarkedPhysical && (Boolean(sub?.autoZeroed) || Boolean(assignment.resultsFinalized));
+
+      let statusText = 'UNMARKED (PENDING)';
+      let marksStr = '--';
+      let remarks = 'Awaiting teacher evaluation';
+
+      if (isMarkedPhysical && sub) {
+        physicallySubmittedCount += 1;
+        const num = Number(sub.grade) || 0;
+        scoreValues.push(num);
+        statusText = 'SUBMITTED (PHYSICAL)';
+        marksStr = `${num} / ${maxMarks}`;
+        remarks = sub.feedback || 'Hardcopy received & graded';
+      } else if (isAutoZero) {
+        notSubmittedZeroCount += 1;
+        scoreValues.push(0);
+        statusText = 'NOT SUBMITTED (0)';
+        marksStr = `0 / ${maxMarks}`;
+        remarks = 'Hardcopy not submitted — auto-zeroed on finalize';
+      } else {
+        pendingUnmarkedCount += 1;
+      }
+
+      tableRows.push([
+        idx + 1,
+        st.rollNumber || '--',
+        st.name,
+        statusText,
+        marksStr,
+        remarks,
+      ]);
+    });
+
+    const totalEligible = sortedRoster.length;
+    const avgMarksStr =
+      scoreValues.length > 0
+        ? `${(scoreValues.reduce((a, b) => a + b, 0) / scoreValues.length).toFixed(1)} / ${maxMarks}`
+        : 'N/A';
+    const highestStr =
+      scoreValues.length > 0 ? `${Math.max(...scoreValues)} / ${maxMarks}` : 'N/A';
+
+    const physicalMetrics = [
+      { label: 'ELIGIBLE', val: `${totalEligible}`, fill: [255, 255, 255], text: [56, 39, 28] },
+      { label: 'SUBMITTED', val: `${physicallySubmittedCount}`, fill: [234, 242, 233], text: [102, 128, 100] },
+      { label: 'AUTO-ZERO (0)', val: `${notSubmittedZeroCount}`, fill: [253, 232, 228], text: [200, 75, 49] },
+      { label: 'PENDING', val: `${pendingUnmarkedCount}`, fill: [255, 248, 220], text: [160, 110, 20] },
+      { label: 'AVG SCORE', val: avgMarksStr, fill: [239, 227, 211], text: [73, 50, 34] },
+      { label: 'HIGHEST', val: highestStr, fill: [248, 240, 229], text: [73, 50, 34] },
+    ];
+
+    physicalMetrics.forEach((m, idx) => {
+      const x = 14 + idx * (metricBoxWidth + 2.5);
+      doc.setFillColor(m.fill[0], m.fill[1], m.fill[2]);
+      doc.setDrawColor(230, 216, 199);
+      doc.roundedRect(x, metricsY, metricBoxWidth, 14, 1.5, 1.5, 'FD');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.5);
+      doc.setTextColor(128, 106, 86);
+      doc.text(m.label, x + metricBoxWidth / 2, metricsY + 4.5, { align: 'center' });
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.2);
+      doc.setTextColor(m.text[0], m.text[1], m.text[2]);
+      doc.text(m.val, x + metricBoxWidth / 2, metricsY + 10.5, { align: 'center' });
+    });
+
+    autoTable(doc, {
+      startY: 90,
+      margin: { left: 14, right: 14, bottom: 20 },
+      head: [['S.No', 'Roll Number', 'Student Full Name', 'Submission Status', 'Marks', 'Remarks']],
+      body: tableRows,
+      theme: 'plain',
+      headStyles: {
+        fillColor: [73, 50, 34],
+        textColor: [255, 249, 241],
+        fontStyle: 'bold',
+        fontSize: 8,
+        halign: 'left',
+        cellPadding: 2.5,
+      },
+      bodyStyles: {
+        fontSize: 7.8,
+        cellPadding: 2.2,
+        textColor: [56, 39, 28],
+      },
+      alternateRowStyles: {
+        fillColor: [248, 240, 229],
+      },
+      columnStyles: {
+        0: { cellWidth: 11, halign: 'center' },
+        1: { cellWidth: 28, fontStyle: 'bold' },
+        2: { cellWidth: 46 },
+        3: { cellWidth: 36, fontStyle: 'bold' },
+        4: { cellWidth: 20, fontStyle: 'bold', halign: 'right' },
+        5: { cellWidth: 'auto' },
+      },
+      didParseCell: (data) => {
+        if (data.section === 'body' && data.column.index === 3) {
+          const raw = String(data.cell.raw || '');
+          if (raw.includes('SUBMITTED (PHYSICAL)')) {
+            data.cell.styles.textColor = [102, 128, 100];
+          } else if (raw.includes('NOT SUBMITTED')) {
+            data.cell.styles.textColor = [200, 75, 49];
+          } else {
+            data.cell.styles.textColor = [140, 95, 20];
+          }
+        }
+      },
+      didDrawPage: (data) => {
+        const pageStr = `Page ${data.pageNumber} of ${doc.getNumberOfPages()}`;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.5);
+        doc.setTextColor(128, 106, 86);
+        doc.text(
+          'AWKUM ClassHub · Official Physical Assignment Marks Sheet · Teacher-Verified Record',
+          14,
+          pageHeight - 8
+        );
+        doc.text(pageStr, pageWidth - 14, pageHeight - 8, { align: 'right' });
+        doc.setDrawColor(230, 216, 199);
+        doc.line(14, pageHeight - 12, pageWidth - 14, pageHeight - 12);
+      },
+    });
+
+    const blob = doc.output('blob');
+    const dataUri = doc.output('datauristring');
+    return { reportId, blob, dataUri, filename };
+  }
+
+  // 3. Authoritative Counts and Metrics Summary (Online Submission Mode)
   const sortedSubmissions = [...submissions].sort((a, b) => {
     const timeA = new Date(a.submittedAt || a.timestamp || 0).getTime();
     const timeB = new Date(b.submittedAt || b.timestamp || 0).getTime();
@@ -465,16 +679,12 @@ export function generateAssignmentReportPDF(
   const lateCount = sortedSubmissions.filter((s) => s.isLate).length;
 
   const totalEligible = eligibleRoster.length > 0 ? eligibleRoster.length : Math.max(submittedCount, 1);
-  const notSubmittedCount = Math.max(0, totalEligible - submittedCount);
 
   let avgMarksStr = 'N/A';
   if (gradedCount > 0) {
     const totalScore = gradedList.reduce((sum, s) => sum + (Number(s.grade) || 0), 0);
     avgMarksStr = `${(totalScore / gradedCount).toFixed(1)} / ${maxMarks}`;
   }
-
-  const metricsY = 70;
-  const metricBoxWidth = (pageWidth - 28 - 12.5) / 6;
 
   const metrics = [
     { label: 'ELIGIBLE', val: `${totalEligible}`, fill: [255, 255, 255], text: [56, 39, 28] },
@@ -503,7 +713,6 @@ export function generateAssignmentReportPDF(
   });
 
   // 4. Student Evaluation Table
-  // Build submitted rows first (ordered latest first)
   const submittedSet = new Set<string>();
   const tableRows: any[][] = [];
 
@@ -540,12 +749,13 @@ export function generateAssignmentReportPDF(
     ]);
   });
 
-  // Then add not-submitted eligible students (ordered by roll number)
-  const notSubmittedStudents = eligibleRoster.filter(
-    (st) =>
-      !submittedSet.has(st.email.toLowerCase()) &&
-      !submittedSet.has(st.rollNumber.toLowerCase())
-  ).sort((a, b) => a.rollNumber.localeCompare(b.rollNumber));
+  const notSubmittedStudents = eligibleRoster
+    .filter(
+      (st) =>
+        !submittedSet.has(st.email.toLowerCase()) &&
+        !submittedSet.has(st.rollNumber.toLowerCase())
+    )
+    .sort((a, b) => a.rollNumber.localeCompare(b.rollNumber));
 
   notSubmittedStudents.forEach((st) => {
     tableRows.push([
@@ -560,7 +770,7 @@ export function generateAssignmentReportPDF(
   });
 
   autoTable(doc, {
-    startY: 88,
+    startY: 90,
     margin: { left: 14, right: 14, bottom: 20 },
     head: [
       ['S.No', 'Roll Number', 'Student Full Name', 'Status', 'Submitted At', 'Marks', 'Remarks / Feedback'],

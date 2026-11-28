@@ -1,4 +1,4 @@
-import { db } from './firebase';
+import { db, auth } from './firebase';
 import {
   collection,
   doc,
@@ -10,16 +10,57 @@ import {
   where,
   onSnapshot,
   serverTimestamp,
+  addDoc,
+  FieldValue,
 } from 'firebase/firestore';
-import { SubjectConfig, SubjectTeacherAssignment } from '../data/adminData';
-import { recordAuditLog } from './authService';
+import { SubjectConfig, SubjectInvitation, SubjectTeacherAssignment } from '../data/adminData';
+import { recordAuditLog, MASTER_ADMIN_EMAIL } from './authService';
 import { generateTeacherInvitation } from './teacherInvitationService';
+import { parseClassAndSection, sanitizeAssignmentToSubjectConfig } from './multiSubjectTeachingPolicy';
+import {
+  auditSubjectDeletion,
+  executePermanentSubjectDeletion,
+} from './academicDeletionService';
+
+export function isArchivedSubjectRecord(data?: Record<string, any> | null): boolean {
+  if (!data) return false;
+  return (
+    data.isArchived === true ||
+    data.deactivated === true ||
+    String(data.status || '').trim().toLowerCase() === 'archived' ||
+    String(data.offeringStatus || '').trim().toLowerCase() === 'archived'
+  );
+}
+
+function isMasterAdminActor(adminEmail?: string): boolean {
+  const cleanAdmin = (adminEmail || '').trim().toLowerCase();
+  if (!cleanAdmin || cleanAdmin !== MASTER_ADMIN_EMAIL.toLowerCase()) {
+    return false;
+  }
+  const currentAuthEmail = auth?.currentUser?.email?.trim().toLowerCase();
+  if (currentAuthEmail && currentAuthEmail !== MASTER_ADMIN_EMAIL.toLowerCase()) {
+    return false;
+  }
+  return true;
+}
 
 // In-memory cache for zero-latency retrieval (Starts completely empty)
 let subjectsCache: SubjectConfig[] = [];
 const subjectSubscribers = new Set<(subjects: SubjectConfig[]) => void>();
 
+function deduplicateSubjectsById(list: SubjectConfig[]): SubjectConfig[] {
+  const seen = new Map<string, SubjectConfig>();
+  for (const item of list) {
+    if (!item || !item.id || isArchivedSubjectRecord(item)) continue;
+    const cleanId = String(item.id).trim();
+    if (!cleanId) continue;
+    seen.set(cleanId, { ...item, id: cleanId });
+  }
+  return Array.from(seen.values());
+}
+
 function notifySubjectSubscribers() {
+  subjectsCache = deduplicateSubjectsById(subjectsCache);
   const current = [...subjectsCache];
   subjectSubscribers.forEach((cb) => {
     try {
@@ -32,22 +73,38 @@ function notifySubjectSubscribers() {
 }
 
 export function getCachedSubjects(): SubjectConfig[] {
-  return subjectsCache;
+  return deduplicateSubjectsById(subjectsCache);
+}
+
+export function resetSubjectsCache(): void {
+  subjectsCache = [];
+  notifySubjectSubscribers();
+}
+
+export function removeSubjectFromCache(subjectId: string): void {
+  const cleanId = subjectId.trim();
+  subjectsCache = subjectsCache.filter((s) => s.id !== cleanId);
+  notifySubjectSubscribers();
 }
 
 /**
  * Immediately updates a subject in memory cache and notifies all listeners,
  * guaranteeing zero-latency UI reflection when a teacher claims or is assigned a subject.
+ * Always matches strictly by unique document `id` so multi-section offerings sharing a
+ * course code (e.g., PF100 in BSSE Sec-A and Sec-B) never collide or duplicate keys.
  */
 export function updateSubjectInCache(subject: Partial<SubjectConfig> & { id: string }): void {
   const cleanId = subject.id.trim();
-  const existingIdx = subjectsCache.findIndex(
-    (s) => s.id === cleanId || (subject.code && s.code.toUpperCase() === subject.code.toUpperCase())
-  );
+  if (!cleanId) return;
+  if (isArchivedSubjectRecord(subject)) {
+    removeSubjectFromCache(cleanId);
+    return;
+  }
+  const existingIdx = subjectsCache.findIndex((s) => s.id === cleanId);
   if (existingIdx >= 0) {
-    subjectsCache[existingIdx] = { ...subjectsCache[existingIdx], ...subject } as SubjectConfig;
+    subjectsCache[existingIdx] = { ...subjectsCache[existingIdx], ...subject, id: cleanId } as SubjectConfig;
   } else {
-    subjectsCache.push(subject as SubjectConfig);
+    subjectsCache.push({ ...subject, id: cleanId } as SubjectConfig);
   }
   notifySubjectSubscribers();
 }
@@ -69,6 +126,9 @@ export async function getAllSubjectsFromFirestore(): Promise<SubjectConfig[]> {
     snap.forEach((d) => {
       if (d.exists()) {
         const data = d.data();
+        if (isArchivedSubjectRecord(data)) {
+          return;
+        }
         list.push({
           id: d.id,
           name: data.name || 'Subject',
@@ -79,8 +139,15 @@ export async function getAllSubjectsFromFirestore(): Promise<SubjectConfig[]> {
           teacherUid: data.teacherUid || undefined,
           status: data.status || (data.assignedTeacher ? 'Assigned' : 'Unassigned'),
           assignedClass: data.assignedClass || undefined,
+          classId: data.classId || undefined,
+          className: data.className || undefined,
+          sectionId: data.sectionId || undefined,
+          sectionName: data.sectionName || undefined,
+          catalogSubjectId: data.catalogSubjectId || undefined,
+          academicSession: data.academicSession || undefined,
           description: data.description || undefined,
           isActive: data.isActive !== false,
+          isArchived: false,
           invitationId: data.invitationId || undefined,
           invitationCode: data.invitationCode || undefined,
           invitationStatus: data.invitationStatus || undefined,
@@ -88,24 +155,24 @@ export async function getAllSubjectsFromFirestore(): Promise<SubjectConfig[]> {
       }
     });
     list.sort((a, b) => a.name.localeCompare(b.name));
-    subjectsCache = list;
+    subjectsCache = deduplicateSubjectsById(list);
     notifySubjectSubscribers();
-    return list;
+    return [...subjectsCache];
   } catch (err) {
     console.info('[Subject Service] Direct fetch error:', err);
-    return [...subjectsCache];
+    return getCachedSubjects();
   }
 }
 
 /**
  * Subscribes to real-time curriculum subjects from Cloud Firestore.
- * Does NOT auto-seed default subjects. If empty, it stays genuinely empty.
+ * Excludes any legacy archived records so only active curriculum subjects are rendered.
  */
 export function subscribeToCurriculumSubjects(
   onUpdate: (subjects: SubjectConfig[]) => void
 ): () => void {
   subjectSubscribers.add(onUpdate);
-  onUpdate([...subjectsCache]);
+  onUpdate(getCachedSubjects());
 
   if (!db) {
     return () => {
@@ -122,6 +189,9 @@ export function subscribeToCurriculumSubjects(
         snapshot.forEach((d) => {
           if (d.exists()) {
             const data = d.data();
+            if (isArchivedSubjectRecord(data)) {
+              return;
+            }
             list.push({
               id: d.id,
               name: data.name || 'Subject',
@@ -132,8 +202,15 @@ export function subscribeToCurriculumSubjects(
               teacherUid: data.teacherUid || undefined,
               status: data.status || (data.assignedTeacher ? 'Assigned' : 'Unassigned'),
               assignedClass: data.assignedClass || undefined,
+              classId: data.classId || undefined,
+              className: data.className || undefined,
+              sectionId: data.sectionId || undefined,
+              sectionName: data.sectionName || undefined,
+              catalogSubjectId: data.catalogSubjectId || undefined,
+              academicSession: data.academicSession || undefined,
               description: data.description || undefined,
               isActive: data.isActive !== false,
+              isArchived: false,
               invitationId: data.invitationId || undefined,
               invitationCode: data.invitationCode || undefined,
               invitationStatus: data.invitationStatus || undefined,
@@ -174,12 +251,16 @@ function cleanPayloadForFirestore<T extends Record<string, any>>(obj: T): Record
     if (val === undefined) {
       continue;
     }
+    const isFieldValueSentinel =
+      val instanceof FieldValue ||
+      val?.constructor?.name === 'FieldValue' ||
+      (val !== null && typeof val === 'object' && '_methodName' in val);
     if (
       val !== null &&
       typeof val === 'object' &&
       !Array.isArray(val) &&
       !(val instanceof Date) &&
-      !(val?.constructor?.name === 'FieldValue')
+      !isFieldValueSentinel
     ) {
       cleaned[key] = cleanPayloadForFirestore(val);
     } else {
@@ -198,9 +279,16 @@ export async function saveCurriculumSubject(
 ): Promise<{
   success: boolean;
   error?: string;
+  invitationId?: string;
   invitationCode?: string;
   invitationPassword?: string;
+  invitation?: SubjectInvitation;
+  invitationError?: string;
 }> {
+  if (!isMasterAdminActor(adminEmail)) {
+    return { success: false, error: 'Unauthorized: Only Master Administrator can configure curriculum subjects.' };
+  }
+
   const cleanName = subject.name.trim();
   const cleanCode = subject.code.toUpperCase().trim();
 
@@ -262,8 +350,11 @@ export async function saveCurriculumSubject(
       });
 
       // If subject is unassigned, automatically generate teacher invitation credentials!
+      let invitationId: string | undefined = undefined;
       let invitationCode: string | undefined = undefined;
       let invitationPassword: string | undefined = undefined;
+      let invitation: SubjectInvitation | undefined = undefined;
+      let invitationError: string | undefined = undefined;
 
       if (!itemToSave.assignedTeacher) {
         try {
@@ -275,16 +366,34 @@ export async function saveCurriculumSubject(
             creditHours: Number(subject.creditHours) || 3,
             assignedClass: subject.assignedClass,
           });
-          if (invResult.success) {
+          if (invResult.success && invResult.invitationCode && invResult.invitationPassword) {
+            invitationId = invResult.invitationId;
             invitationCode = invResult.invitationCode;
             invitationPassword = invResult.invitationPassword;
+            invitation = invResult.invitation;
+            updateSubjectInCache({
+              id: docId,
+              invitationId,
+              invitationCode,
+              invitationStatus: 'active',
+            });
+          } else {
+            invitationError = invResult.error || 'Failed to generate teacher invitation credentials.';
           }
-        } catch (invErr) {
+        } catch (invErr: any) {
+          invitationError = invErr?.message || 'Failed to generate teacher invitation credentials.';
           console.info('[Subject Service] Auto-invitation generation notice:', invErr);
         }
       }
 
-      return { success: true, invitationCode, invitationPassword };
+      return {
+        success: true,
+        invitationId,
+        invitationCode,
+        invitationPassword,
+        invitation,
+        invitationError,
+      };
     } catch (err: any) {
       console.info('[Subject Service] Save error:', err?.message || err);
       return { success: false, error: err?.message || 'Failed to save subject to Firestore.' };
@@ -292,8 +401,11 @@ export async function saveCurriculumSubject(
   }
 
   // Fallback offline cache save auto-invitation
+  let fallbackInvId: string | undefined = undefined;
   let fallbackInvCode: string | undefined = undefined;
   let fallbackInvPass: string | undefined = undefined;
+  let fallbackInv: SubjectInvitation | undefined = undefined;
+  let fallbackInvError: string | undefined = undefined;
   if (!itemToSave.assignedTeacher) {
     try {
       const invResult = await generateTeacherInvitation({
@@ -304,12 +416,27 @@ export async function saveCurriculumSubject(
         creditHours: Number(subject.creditHours) || 3,
         assignedClass: subject.assignedClass,
       });
-      fallbackInvCode = invResult.invitationCode;
-      fallbackInvPass = invResult.invitationPassword;
-    } catch (e) {}
+      if (invResult.success && invResult.invitationCode && invResult.invitationPassword) {
+        fallbackInvId = invResult.invitationId;
+        fallbackInvCode = invResult.invitationCode;
+        fallbackInvPass = invResult.invitationPassword;
+        fallbackInv = invResult.invitation;
+      } else {
+        fallbackInvError = invResult.error || 'Failed to generate teacher invitation credentials.';
+      }
+    } catch (e: any) {
+      fallbackInvError = e?.message || 'Failed to generate teacher invitation credentials.';
+    }
   }
 
-  return { success: true, invitationCode: fallbackInvCode, invitationPassword: fallbackInvPass };
+  return {
+    success: true,
+    invitationId: fallbackInvId,
+    invitationCode: fallbackInvCode,
+    invitationPassword: fallbackInvPass,
+    invitation: fallbackInv,
+    invitationError: fallbackInvError,
+  };
 }
 
 /**
@@ -331,6 +458,9 @@ export async function assignSubjectTeacher(payload: {
   adminEmail: string;
 }): Promise<{ success: boolean; error?: string; assignmentId?: string }> {
   const { subjectId, teacher, adminEmail } = payload;
+  if (!isMasterAdminActor(adminEmail)) {
+    return { success: false, error: 'Unauthorized: Only Master Administrator can assign subject teachers.' };
+  }
   let subject = subjectsCache.find((s) => s.id === subjectId);
 
   // If not in cache, try fetching from Firestore
@@ -441,13 +571,38 @@ export async function assignSubjectTeacher(payload: {
         { merge: true }
       );
 
-      // 4. Update Teacher's user profile: maintain role array preserving Student or CR roles
+      // 4. Update Teacher's user profile: maintain role array and sync assignedSubjects/assignedClasses for scope enforcement
       const userRefUid = doc(db, 'users', cleanTeacherUid);
       const userRefEmail = doc(db, 'users', cleanTeacherEmail.replace(/[@.]/g, '_'));
 
+      let syncedSubjectIds = [subject.id];
+      let syncedClasses = subject.assignedClass ? [subject.assignedClass] : [];
+      try {
+        const activeTeacherSnap = await getDocs(
+          query(
+            collection(db, 'subjectTeacherAssignments'),
+            where('teacherUid', '==', cleanTeacherUid),
+            where('status', '==', 'active')
+          )
+        );
+        const subjSet = new Set<string>([subject.id]);
+        const clsSet = new Set<string>(subject.assignedClass ? [subject.assignedClass] : []);
+        activeTeacherSnap.forEach((docSnap) => {
+          const data = docSnap.data();
+          if (data.subjectId) subjSet.add(data.subjectId);
+          if (data.assignedClass) clsSet.add(data.assignedClass);
+        });
+        syncedSubjectIds = Array.from(subjSet);
+        syncedClasses = Array.from(clsSet);
+      } catch {}
+
       const userUpdatePayload = {
         role: 'teacher',
+        roles: ['teacher'],
         teacherStatus: 'active',
+        subjectAccessStatus: 'active',
+        assignedSubjects: syncedSubjectIds,
+        assignedClasses: syncedClasses,
         teacherAssignedAt: nowIso,
         teacherAssignedBy: adminEmail,
         updatedAt: serverTimestamp(),
@@ -455,6 +610,17 @@ export async function assignSubjectTeacher(payload: {
 
       await setDoc(userRefUid, userUpdatePayload, { merge: true }).catch(() => {});
       await setDoc(userRefEmail, userUpdatePayload, { merge: true }).catch(() => {});
+      await setDoc(
+        doc(db, 'teacherProfiles', cleanTeacherUid),
+        {
+          uid: cleanTeacherUid,
+          name: cleanTeacherName,
+          teacherStatus: 'active',
+          subjectAccessStatus: 'active',
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      ).catch(() => {});
 
       // 5. Record immutable security audit log
       await recordAuditLog({
@@ -504,6 +670,9 @@ export async function revokeSubjectTeacher(payload: {
   reason?: string;
 }): Promise<{ success: boolean; error?: string }> {
   const { subjectId, adminEmail, reason } = payload;
+  if (!isMasterAdminActor(adminEmail)) {
+    return { success: false, error: 'Unauthorized: Only Master Administrator can revoke subject teacher access.' };
+  }
   const subject = subjectsCache.find((s) => s.id === subjectId);
   const nowIso = new Date().toISOString();
   const revocationReason = reason || 'Revoked by Master Administrator';
@@ -526,7 +695,7 @@ export async function revokeSubjectTeacher(payload: {
 
   if (db) {
     try {
-      // 1. Mark active assignments in subjectTeacherAssignments as revoked
+      // 1. Mark active assignments in subjectTeacherAssignments as revoked (preferring authoritative backend transaction)
       const snap = await getDocs(
         query(
           collection(db, 'subjectTeacherAssignments'),
@@ -534,6 +703,37 @@ export async function revokeSubjectTeacher(payload: {
           where('status', '==', 'active')
         )
       );
+
+      if (!snap.empty && auth?.currentUser) {
+        let lastBackendError: string | undefined;
+        let lastRemainingCount = 0;
+        let allSucceeded = true;
+        for (const d of snap.docs) {
+          const backendRes = await revokeSingleSubjectAssignment({
+            assignmentId: d.id,
+            adminEmail,
+            reason: revocationReason,
+          });
+          if (!backendRes.success) {
+            allSucceeded = false;
+            lastBackendError = backendRes.error;
+            break;
+          }
+          lastRemainingCount = backendRes.remainingCount ?? 0;
+        }
+        if (allSucceeded) {
+          return { success: true };
+        }
+        // Revert optimistic cache if backend rejected
+        if (idx >= 0 && subject) {
+          subjectsCache[idx] = subject;
+          notifySubjectSubscribers();
+        }
+        return {
+          success: false,
+          error: lastBackendError || 'Failed to revoke subject teacher assignment on server.',
+        };
+      }
 
       let revokedTeacherUid = '';
       let revokedTeacherEmail = '';
@@ -557,6 +757,17 @@ export async function revokeSubjectTeacher(payload: {
         );
       }
 
+      // Fallback to subject document properties if assignment doc was absent
+      if (!revokedTeacherUid && subject?.teacherUid) {
+        revokedTeacherUid = subject.teacherUid;
+      }
+      if (!revokedTeacherEmail && subject?.teacherEmail) {
+        revokedTeacherEmail = subject.teacherEmail;
+      }
+      if (!revokedTeacherName && subject?.assignedTeacher) {
+        revokedTeacherName = subject.assignedTeacher;
+      }
+
       // 2. Update canonical Subject doc to unassigned
       await setDoc(
         doc(db, 'subjects', subjectId),
@@ -573,39 +784,142 @@ export async function revokeSubjectTeacher(payload: {
       );
 
       // 3. Update teacher user doc: check if they have any other active subjects
-      if (revokedTeacherUid) {
-        const otherSnap = await getDocs(
-          query(
-            collection(db, 'subjectTeacherAssignments'),
-            where('teacherUid', '==', revokedTeacherUid),
-            where('status', '==', 'active')
-          )
+      if (revokedTeacherUid || revokedTeacherEmail) {
+        // Record in subjectRevocationHistory
+        await addDoc(collection(db, 'subjectRevocationHistory'), {
+          subjectId,
+          subjectName: subject?.name || 'Subject',
+          subjectCode: subject?.code || 'SUBJ',
+          teacherUid: revokedTeacherUid,
+          teacherName: revokedTeacherName || 'Faculty Instructor',
+          teacherEmail: revokedTeacherEmail,
+          revokedAt: nowIso,
+          revokedBy: adminEmail,
+          reason: revocationReason,
+          operationType: 'single_subject_assignment_revocation',
+          operationId: `op_${Date.now()}`,
+        }).catch(() => {});
+
+        const otherSnap = revokedTeacherUid
+          ? await getDocs(
+              query(
+                collection(db, 'subjectTeacherAssignments'),
+                where('teacherUid', '==', revokedTeacherUid),
+                where('status', '==', 'active')
+              )
+            )
+          : revokedTeacherEmail
+          ? await getDocs(
+              query(
+                collection(db, 'subjectTeacherAssignments'),
+                where('teacherEmail', '==', revokedTeacherEmail.toLowerCase()),
+                where('status', '==', 'active')
+              )
+            )
+          : null;
+
+        const hasRemainingSubjects = Boolean(
+          otherSnap && otherSnap.docs.some((osDoc) => osDoc.data().subjectId !== subjectId)
         );
 
-        if (otherSnap.empty) {
-          // No more active subjects for this teacher -> set teacherStatus: 'revoked'
-          await setDoc(
-            doc(db, 'users', revokedTeacherUid),
-            {
-              teacherStatus: 'revoked',
-              teacherRevokedAt: nowIso,
-              teacherRevokedBy: adminEmail,
-              teacherRevocationReason: revocationReason,
-            },
-            { merge: true }
-          ).catch(() => {});
+        if (!hasRemainingSubjects) {
+          const revokedSubjectTitle = subject?.name || subject?.code || subjectId;
+          // Subject-level revocation preserves teacher role (teacherStatus: 'active') while marking subjectAccessStatus: 'revoked'
+          const userRevokePayload = {
+            teacherStatus: 'active',
+            subjectAccessStatus: 'revoked',
+            lastSubjectRevokedAt: nowIso,
+            lastSubjectRevokedBy: adminEmail,
+            lastSubjectRevocationReason: revocationReason,
+            lastRevokedSubjectName: revokedSubjectTitle,
+            role: 'teacher',
+            roles: ['teacher'],
+            isCR: false,
+            crStatus: 'none',
+            assignedSubjects: [],
+            assignedClasses: [],
+            updatedAt: serverTimestamp(),
+          };
 
-          if (revokedTeacherEmail) {
+          if (revokedTeacherUid) {
+            await setDoc(doc(db, 'users', revokedTeacherUid), userRevokePayload, { merge: true }).catch(() => {});
             await setDoc(
-              doc(db, 'users', revokedTeacherEmail.replace(/[@.]/g, '_')),
+              doc(db, 'teacherProfiles', revokedTeacherUid),
               {
-                teacherStatus: 'revoked',
-                teacherRevokedAt: nowIso,
-                teacherRevokedBy: adminEmail,
-                teacherRevocationReason: revocationReason,
+                uid: revokedTeacherUid,
+                name: revokedTeacherName || 'Faculty Instructor',
+                teacherStatus: 'active',
+                subjectAccessStatus: 'revoked',
+                updatedAt: nowIso,
               },
               { merge: true }
             ).catch(() => {});
+          }
+
+          if (revokedTeacherEmail) {
+            const slugRef = doc(db, 'users', revokedTeacherEmail.replace(/[@.]/g, '_'));
+            const slugSnap = await getDoc(slugRef).catch(() => null);
+            if (slugSnap?.exists() || !revokedTeacherUid) {
+              await setDoc(
+                slugRef,
+                {
+                  ...userRevokePayload,
+                  email: revokedTeacherEmail,
+                  ...(revokedTeacherUid ? { uid: revokedTeacherUid } : {}),
+                },
+                { merge: true }
+              ).catch(() => {});
+            }
+
+            const teacherDocId = `teacher_${revokedTeacherEmail.replace(/[@.]/g, '_')}`;
+            await setDoc(
+              doc(db, 'teacherAssignments', teacherDocId),
+              {
+                status: 'active',
+                subjectAccessStatus: 'revoked',
+                lastSubjectRevokedAt: nowIso,
+                lastSubjectRevokedBy: adminEmail,
+                lastSubjectRevocationReason: revocationReason,
+                assignedSubjects: [],
+              },
+              { merge: true }
+            ).catch(() => {});
+          }
+        } else if (otherSnap) {
+          // If they still have other active subjects, filter this revoked subject out of their profile
+          const remainingSubjIds: string[] = [];
+          const remainingClassSet = new Set<string>();
+          otherSnap.docs.forEach((osDoc) => {
+            const osData = osDoc.data();
+            if (osData.subjectId && osData.subjectId !== subjectId) {
+              remainingSubjIds.push(osData.subjectId);
+              if (osData.assignedClass) remainingClassSet.add(osData.assignedClass);
+            }
+          });
+          const updateRemaining = {
+            teacherStatus: 'active',
+            subjectAccessStatus: 'active',
+            assignedSubjects: remainingSubjIds,
+            assignedClasses: Array.from(remainingClassSet),
+            updatedAt: serverTimestamp(),
+          };
+          if (revokedTeacherUid) {
+            await setDoc(doc(db, 'users', revokedTeacherUid), updateRemaining, { merge: true }).catch(() => {});
+          }
+          if (revokedTeacherEmail) {
+            const slugRef = doc(db, 'users', revokedTeacherEmail.replace(/[@.]/g, '_'));
+            const slugSnap = await getDoc(slugRef).catch(() => null);
+            if (slugSnap?.exists() || !revokedTeacherUid) {
+              await setDoc(
+                slugRef,
+                {
+                  ...updateRemaining,
+                  email: revokedTeacherEmail,
+                  ...(revokedTeacherUid ? { uid: revokedTeacherUid } : {}),
+                },
+                { merge: true }
+              ).catch(() => {});
+            }
           }
         }
       }
@@ -629,6 +943,153 @@ export async function revokeSubjectTeacher(payload: {
   return { success: true };
 }
 
+export interface SubjectRevocationHistoryItem {
+  id: string;
+  assignmentId?: string | null;
+  subjectId: string;
+  subjectName?: string;
+  subjectCode?: string;
+  assignedClass?: string;
+  teacherUid: string;
+  teacherName: string;
+  teacherEmail: string;
+  revokedAt: string;
+  revokedBy: string;
+  reason: string;
+  operationId: string;
+}
+
+export async function getSubjectRevocationHistory(subjectId: string): Promise<SubjectRevocationHistoryItem[]> {
+  if (!db) return [];
+  try {
+    const q = query(collection(db, 'subjectRevocationHistory'), where('subjectId', '==', subjectId));
+    const snap = await getDocs(q);
+    const list: SubjectRevocationHistoryItem[] = [];
+    snap.forEach((d) => {
+      if (d.exists()) {
+        const data = d.data();
+        list.push({
+          id: d.id,
+          assignmentId: data.assignmentId ?? null,
+          subjectId: data.subjectId,
+          subjectName: data.subjectName,
+          subjectCode: data.subjectCode,
+          assignedClass: data.assignedClass,
+          teacherUid: data.teacherUid,
+          teacherName: data.teacherName,
+          teacherEmail: data.teacherEmail,
+          revokedAt: data.revokedAt,
+          revokedBy: data.revokedBy,
+          reason: data.reason,
+          operationId: data.operationId,
+        });
+      }
+    });
+    list.sort((a, b) => new Date(b.revokedAt).getTime() - new Date(a.revokedAt).getTime());
+    return list;
+  } catch (err) {
+    return [];
+  }
+}
+
+/**
+ * Subscribes to real-time teacher revocation history for a specific subject
+ */
+export function subscribeToSubjectRevocationHistory(
+  subjectId: string,
+  onUpdate: (history: SubjectRevocationHistoryItem[]) => void
+): () => void {
+  if (!db || !subjectId) {
+    onUpdate([]);
+    return () => {};
+  }
+  try {
+    const q = query(collection(db, 'subjectRevocationHistory'), where('subjectId', '==', subjectId));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const list: SubjectRevocationHistoryItem[] = [];
+        snapshot.forEach((d) => {
+          if (d.exists()) {
+            const data = d.data();
+            list.push({
+              id: d.id,
+              assignmentId: data.assignmentId ?? null,
+              subjectId: data.subjectId,
+              subjectName: data.subjectName,
+              subjectCode: data.subjectCode,
+              assignedClass: data.assignedClass,
+              teacherUid: data.teacherUid,
+              teacherName: data.teacherName,
+              teacherEmail: data.teacherEmail,
+              revokedAt: data.revokedAt,
+              revokedBy: data.revokedBy,
+              reason: data.reason,
+              operationId: data.operationId,
+            });
+          }
+        });
+        list.sort((a, b) => new Date(b.revokedAt).getTime() - new Date(a.revokedAt).getTime());
+        onUpdate(list);
+      },
+      (err) => {
+        console.info('[Subject Service] Revocation history listener error:', err.message);
+      }
+    );
+    return unsubscribe;
+  } catch {
+    return () => {};
+  }
+}
+
+/**
+ * Subscribes to real-time teacher revocation history across ALL subjects (for Master Admin cards).
+ */
+export function subscribeToAllSubjectRevocationHistory(
+  onUpdate: (history: SubjectRevocationHistoryItem[]) => void
+): () => void {
+  if (!db) {
+    onUpdate([]);
+    return () => {};
+  }
+  try {
+    const unsubscribe = onSnapshot(
+      collection(db, 'subjectRevocationHistory'),
+      (snapshot) => {
+        const list: SubjectRevocationHistoryItem[] = [];
+        snapshot.forEach((d) => {
+          if (d.exists()) {
+            const data = d.data();
+            list.push({
+              id: d.id,
+              assignmentId: data.assignmentId ?? null,
+              subjectId: String(data.subjectId || ''),
+              subjectName: data.subjectName,
+              subjectCode: data.subjectCode,
+              assignedClass: data.assignedClass,
+              teacherUid: String(data.teacherUid || ''),
+              teacherName: String(data.teacherName || ''),
+              teacherEmail: String(data.teacherEmail || ''),
+              revokedAt: String(data.revokedAt || ''),
+              revokedBy: String(data.revokedBy || ''),
+              reason: String(data.reason || ''),
+              operationId: String(data.operationId || ''),
+            });
+          }
+        });
+        list.sort((a, b) => Date.parse(b.revokedAt || '') - Date.parse(a.revokedAt || ''));
+        onUpdate(list);
+      },
+      (err) => {
+        console.info('[Subject Service] All revocation history listener notice:', err?.message || err);
+      }
+    );
+    return unsubscribe;
+  } catch {
+    return () => {};
+  }
+}
+
 /**
  * Vacates all subjects occupied by a specific teacher when their account is deleted or faculty role revoked.
  * Sets subjects to 'Unassigned' while PRESERVING 100% of curriculum documents, lecture notes, assignments,
@@ -641,22 +1102,33 @@ export async function vacateSubjectsForTeacher(payload: {
   reason?: string;
 }): Promise<{ success: boolean; vacatedSubjectIds: string[]; error?: string }> {
   const { teacherUid, teacherEmail, adminEmail, reason = 'Teacher Account Deletion / Vacancy' } = payload;
+  if (!isMasterAdminActor(adminEmail)) {
+    return {
+      success: false,
+      vacatedSubjectIds: [],
+      error: 'Unauthorized: Only Master Administrator can vacate teacher subjects.',
+    };
+  }
   const cleanUid = (teacherUid || '').trim();
   const cleanEmail = (teacherEmail || '').trim().toLowerCase();
   const nowIso = new Date().toISOString();
   const vacatedSubjectIds: string[] = [];
+  const vacatedSubjectNames = new Set<string>();
 
   // Update in-memory subjects cache immediately
   subjectsCache = subjectsCache.map((subj) => {
     const matches =
-      (cleanUid && subj.teacherUid === cleanUid) ||
-      (cleanEmail && subj.teacherEmail?.toLowerCase() === cleanEmail);
+      (cleanUid && (subj.teacherUid === cleanUid || subj.assignedTeacherId === cleanUid)) ||
+      (cleanEmail && (subj.teacherEmail?.toLowerCase() === cleanEmail || subj.assignedTeacherEmail?.toLowerCase() === cleanEmail));
 
     if (matches) {
       vacatedSubjectIds.push(subj.id);
+      if (subj.name) vacatedSubjectNames.add(subj.name);
       return {
         ...subj,
         assignedTeacher: null,
+        assignedTeacherId: null,
+        assignedTeacherEmail: null,
         teacherEmail: null,
         teacherUid: null,
         assignmentId: null,
@@ -667,6 +1139,9 @@ export async function vacateSubjectsForTeacher(payload: {
     return subj;
   });
   notifySubjectSubscribers();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('classhub_subjects_changed', { detail: subjectsCache }));
+  }
 
   if (db) {
     try {
@@ -677,19 +1152,23 @@ export async function vacateSubjectsForTeacher(payload: {
       for (const subjDoc of allSubjectsSnap.docs) {
         const d = subjDoc.data();
         const matches =
-          (cleanUid && (d.teacherUid === cleanUid || d.assignedTeacherUid === cleanUid)) ||
+          (cleanUid && (d.teacherUid === cleanUid || d.assignedTeacherUid === cleanUid || d.assignedTeacherId === cleanUid)) ||
           (cleanEmail && (d.teacherEmail?.toLowerCase() === cleanEmail || d.assignedTeacherEmail?.toLowerCase() === cleanEmail));
 
         if (matches) {
           if (!vacatedSubjectIds.includes(subjDoc.id)) {
             vacatedSubjectIds.push(subjDoc.id);
           }
+          if (d.name) vacatedSubjectNames.add(d.name);
           await setDoc(
             doc(db, 'subjects', subjDoc.id),
             {
               assignedTeacher: null,
+              assignedTeacherId: null,
+              assignedTeacherEmail: null,
               teacherEmail: null,
               teacherUid: null,
+              assignedTeacherUid: null,
               status: 'Unassigned',
               assignmentId: null,
               teacherAssignedAt: null,
@@ -724,6 +1203,74 @@ export async function vacateSubjectsForTeacher(payload: {
         }
       }
 
+      // 2b. Write to subjectRevocationHistory and revoke invitations for each vacated subject
+      for (const sId of vacatedSubjectIds) {
+        const targetSubj = subjectsCache.find((s) => s.id === sId);
+        await addDoc(collection(db, 'subjectRevocationHistory'), {
+          subjectId: sId,
+          subjectName: targetSubj?.name || 'Subject',
+          subjectCode: targetSubj?.code || 'SUBJ',
+          teacherUid: cleanUid,
+          teacherName: targetSubj?.assignedTeacher || 'Faculty Instructor',
+          teacherEmail: cleanEmail,
+          revokedAt: nowIso,
+          revokedBy: adminEmail,
+          reason,
+          operationId: `op_vacate_${Date.now()}`,
+        }).catch(() => {});
+
+        const invSnap = await getDocs(
+          query(collection(db, 'subjectInvitations'), where('subjectId', '==', sId))
+        );
+        for (const iDoc of invSnap.docs) {
+          await setDoc(iDoc.ref, { status: 'revoked', revokedAt: nowIso, revokedBy: adminEmail }, { merge: true }).catch(() => {});
+        }
+      }
+
+      // 2c. Update user record to revoked teacher status (strictly blocks Student Portal fallback)
+      const userRevokePayload = {
+        teacherStatus: 'revoked',
+        teacherRevokedAt: nowIso,
+        teacherRevokedBy: adminEmail,
+        teacherRevocationReason: reason,
+        ...(vacatedSubjectNames.size > 0
+          ? { teacherRevocationSubject: Array.from(vacatedSubjectNames).join(', ') }
+          : {}),
+        role: 'teacher',
+        roles: ['teacher'],
+        isCR: false,
+        crStatus: 'none',
+        assignedSubjects: [],
+        assignedClasses: [],
+        updatedAt: serverTimestamp(),
+      };
+      if (cleanUid) {
+        await setDoc(doc(db, 'users', cleanUid), userRevokePayload, { merge: true }).catch(() => {});
+      }
+      if (cleanEmail) {
+        const slugRef = doc(db, 'users', cleanEmail.replace(/[@.]/g, '_'));
+        const slugSnap = await getDoc(slugRef).catch(() => null);
+        if (slugSnap?.exists() || !cleanUid) {
+          await setDoc(
+            slugRef,
+            {
+              ...userRevokePayload,
+              email: cleanEmail,
+              ...(cleanUid ? { uid: cleanUid } : {}),
+            },
+            { merge: true }
+          ).catch(() => {});
+        }
+        const teacherDocId = `teacher_${cleanEmail.replace(/[@.]/g, '_')}`;
+        await setDoc(doc(db, 'teacherAssignments', teacherDocId), {
+          status: 'revoked',
+          revokedAt: nowIso,
+          revokedBy: adminEmail,
+          revocationReason: reason,
+          assignedSubjects: [],
+        }, { merge: true }).catch(() => {});
+      }
+
       // 3. Record audit log
       if (vacatedSubjectIds.length > 0) {
         await recordAuditLog({
@@ -753,6 +1300,9 @@ export async function keepSubjectTeacherActive(payload: {
   adminEmail: string;
 }): Promise<{ success: boolean; error?: string }> {
   const { subjectId, adminEmail } = payload;
+  if (!isMasterAdminActor(adminEmail)) {
+    return { success: false, error: 'Unauthorized: Only Master Administrator can confirm active faculty status.' };
+  }
   const subject = subjectsCache.find((s) => s.id === subjectId);
   const nowIso = new Date().toISOString();
 
@@ -864,6 +1414,26 @@ export async function repairTeacherSubjectAssignments(
   const cleanEmail = (teacherEmail || '').trim().toLowerCase();
   if (!db || (!cleanUid && !cleanEmail)) return [];
 
+  // 0. Explicit check: if teacher is marked 'revoked', NEVER repair or resurrect assignments!
+  try {
+    if (cleanUid) {
+      const uSnap = await getDoc(doc(db, 'users', cleanUid));
+      if (uSnap.exists() && uSnap.data().teacherStatus === 'revoked') {
+        return [];
+      }
+    }
+    if (cleanEmail) {
+      const eSnap = await getDoc(doc(db, 'users', cleanEmail.replace(/[@.]/g, '_')));
+      if (eSnap.exists() && eSnap.data().teacherStatus === 'revoked') {
+        return [];
+      }
+      const tSnap = await getDoc(doc(db, 'teacherAssignments', `teacher_${cleanEmail.replace(/[@.]/g, '_')}`));
+      if (tSnap.exists() && tSnap.data().status === 'revoked') {
+        return [];
+      }
+    }
+  } catch {}
+
   const repairedSubjectsMap = new Map<string, SubjectConfig>();
 
   try {
@@ -913,12 +1483,15 @@ export async function repairTeacherSubjectAssignments(
           const tUid = (data.teacherUid || '').trim().toLowerCase();
           const tEmail = (data.teacherEmail || '').trim().toLowerCase();
           if ((cleanUid && tUid === cleanUid) || (cleanEmail && tEmail === cleanEmail)) {
-            const matchedSubj = allSubjects.find(
-              (s) =>
-                s.id === data.subjectId ||
-                s.code.toLowerCase() === (data.subjectCode || '').toLowerCase() ||
-                s.name.toLowerCase() === (data.subjectName || '').toLowerCase()
-            ) || {
+            const matchedSubj =
+              (data.subjectId ? allSubjects.find((s) => s.id === data.subjectId) : undefined) ||
+              (!data.subjectId
+                ? allSubjects.find(
+                    (s) =>
+                      s.code.toLowerCase() === (data.subjectCode || '').toLowerCase() ||
+                      s.name.toLowerCase() === (data.subjectName || '').toLowerCase()
+                  )
+                : undefined) || {
               id: data.subjectId || `subj_${data.subjectCode || 'custom'}`,
               name: data.subjectName || 'Assigned Subject',
               code: data.subjectCode || 'SUBJ',
@@ -939,413 +1512,762 @@ export async function repairTeacherSubjectAssignments(
             };
 
             repairedSubjectsMap.set(fullSubj.id, fullSubj);
-
-            // Auto-heal subjects collection document if unassigned or missing
-            setDoc(
-              doc(db, 'subjects', matchedSubj.id),
-              cleanPayloadForFirestore({
-                assignedTeacher: data.teacherName || 'Faculty Instructor',
-                teacherEmail: data.teacherEmail || cleanEmail,
-                teacherUid: data.teacherUid || cleanUid,
-                status: 'Assigned',
-                teacherAssignedAt: data.assignedAt || new Date().toISOString(),
-                assignmentId: d.id,
-                updatedAt: serverTimestamp(),
-              }),
-              { merge: true }
-            ).catch(() => {});
           }
         }
       }
     });
 
-    // 3. Query subjectInvitations collection
+    // 3. Query subjectInvitations collection (strictly read-only for 'claimed' invitations belonging to this UID/email)
     const invSnap = await getDocs(collection(db, 'subjectInvitations'));
     invSnap.forEach((d) => {
       if (d.exists()) {
         const data = d.data();
-        const cEmail = (data.claimedByEmail || data.reservedForEmail || data.teacherEmail || '').trim().toLowerCase();
-        const cUid = (data.claimedByUid || data.reservedForUid || data.teacherUid || '').trim().toLowerCase();
-        if (
-          (data.status === 'claimed' || data.status === 'reserved' || data.status === 'active') &&
-          ((cleanUid && cUid === cleanUid) || (cleanEmail && cEmail === cleanEmail))
-        ) {
-          const matchedSubj = allSubjects.find(
-            (s) =>
-              s.id === data.subjectId ||
-              s.code.toLowerCase() === (data.subjectCode || '').toLowerCase() ||
-              s.name.toLowerCase() === (data.subjectName || '').toLowerCase()
-          ) || {
-            id: data.subjectId || `subj_${data.subjectCode || 'inv'}`,
-            name: data.subjectName || 'Invited Subject',
-            code: data.subjectCode || 'SUBJ',
-            creditHours: Number(data.creditHours) || 3,
-            assignedTeacher: data.claimedByName || 'Faculty Instructor',
-            teacherEmail: cEmail || cleanEmail,
-            teacherUid: cUid || cleanUid,
-            status: 'Assigned' as const,
-            assignedClass: data.assignedClass || undefined,
-          };
-
-          const fullSubj: SubjectConfig = {
-            ...matchedSubj,
-            assignedTeacher: data.claimedByName || matchedSubj.assignedTeacher || 'Faculty Instructor',
-            teacherEmail: cEmail || matchedSubj.teacherEmail || cleanEmail,
-            teacherUid: cUid || matchedSubj.teacherUid || cleanUid,
-            status: 'Assigned',
-          };
-
-          repairedSubjectsMap.set(fullSubj.id, fullSubj);
-
-          // Auto-heal both subjectTeacherAssignments and subjects in Firestore
-          const staId = `sta_${matchedSubj.id}_${cUid || cleanUid}_auto`;
-          setDoc(
-            doc(db, 'subjectTeacherAssignments', staId),
-            {
-              id: staId,
-              subjectId: matchedSubj.id,
-              subjectName: matchedSubj.name,
-              subjectCode: matchedSubj.code,
-              assignedClass: matchedSubj.assignedClass || '',
-              teacherUid: cUid || cleanUid,
-              teacherEmail: cEmail || cleanEmail,
-              teacherName: data.claimedByName || 'Faculty Instructor',
-              status: 'active',
-              assignedBy: 'System Invitation Repair',
-              assignedAt: data.claimedAt || new Date().toISOString(),
-              invitationId: d.id,
-            },
-            { merge: true }
-          ).catch(() => {});
-
-          setDoc(
-            doc(db, 'subjects', matchedSubj.id),
-            cleanPayloadForFirestore({
-              assignedTeacher: data.claimedByName || 'Faculty Instructor',
-              teacherEmail: cEmail || cleanEmail,
-              teacherUid: cUid || cleanUid,
+        const cEmail = (data.claimedByEmail || '').trim().toLowerCase();
+        const cUid = (data.claimedByUid || '').trim().toLowerCase();
+        const uidMatches = Boolean(cleanUid && cUid && cUid === cleanUid);
+        const emailMatches = Boolean(!cUid && cleanEmail && cEmail === cleanEmail);
+        if (data.status === 'claimed' && (uidMatches || emailMatches)) {
+          const matchedSubj = allSubjects.find((s) => s.id === data.subjectId);
+          if (matchedSubj && matchedSubj.status !== 'Archived') {
+            const fullSubj: SubjectConfig = {
+              ...matchedSubj,
+              assignedTeacher: data.claimedByName || matchedSubj.assignedTeacher || 'Faculty Instructor',
+              teacherEmail: cEmail || matchedSubj.teacherEmail || cleanEmail,
+              teacherUid: cUid || matchedSubj.teacherUid || cleanUid,
               status: 'Assigned',
-              teacherAssignedAt: data.claimedAt || new Date().toISOString(),
-              assignmentId: staId,
-              invitationStatus: 'claimed',
-              updatedAt: serverTimestamp(),
-            }),
-            { merge: true }
-          ).catch(() => {});
-
-          // Ensure teacherAssignments doc is written for RBAC sync
-          const teacherDocId = `teacher_${(cEmail || cleanEmail).replace(/[@.]/g, '_')}`;
-          setDoc(
-            doc(db, 'teacherAssignments', teacherDocId),
-            {
-              id: teacherDocId,
-              uid: cUid || cleanUid,
-              email: cEmail || cleanEmail,
-              name: data.claimedByName || 'Faculty Instructor',
-              panelType: 'teacher',
-              assignedSubjects: [matchedSubj.name, matchedSubj.code, matchedSubj.id],
-              assignedClass: matchedSubj.assignedClass || '',
-              status: 'active',
-              grantedAt: new Date().toISOString(),
-              grantedBy: 'System Invitation Repair',
-            },
-            { merge: true }
-          ).catch(() => {});
-
-          // Ensure invitation doc is marked claimed
-          if (data.status !== 'claimed') {
-            setDoc(doc(db, 'subjectInvitations', d.id), { status: 'claimed', claimedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+            };
+            repairedSubjectsMap.set(fullSubj.id, fullSubj);
+            updateSubjectInCache(fullSubj);
           }
-
-          // Repair user profile in Firestore
-          const uPayload = {
-            role: 'teacher',
-            roles: ['teacher'],
-            teacherStatus: 'active',
-            assignedSubjects: [matchedSubj.name, matchedSubj.code, matchedSubj.id],
-            emailVerified: true,
-          };
-          if (cUid || cleanUid) {
-            setDoc(doc(db, 'users', cUid || cleanUid), uPayload, { merge: true }).catch(() => {});
-          }
-          if (cEmail || cleanEmail) {
-            setDoc(doc(db, 'users', (cEmail || cleanEmail).replace(/[@.]/g, '_')), uPayload, { merge: true }).catch(() => {});
-          }
-          updateSubjectInCache(fullSubj);
         }
       }
     });
-
-    // 4. Check user profile directly in users collection for assignedSubjects or teacher role
-    const userAssignedNames: string[] = [];
-    let userFoundName = '';
-    try {
-      if (cleanUid) {
-        const uSnap = await getDoc(doc(db, 'users', cleanUid));
-        if (uSnap.exists()) {
-          const uData = uSnap.data();
-          if (uData.name) userFoundName = uData.name;
-          if (Array.isArray(uData.assignedSubjects)) {
-            userAssignedNames.push(...uData.assignedSubjects);
-          }
-        }
-      }
-      if (cleanEmail) {
-        const uSnap = await getDoc(doc(db, 'users', cleanEmail.replace(/[@.]/g, '_')));
-        if (uSnap.exists()) {
-          const uData = uSnap.data();
-          if (uData.name && !userFoundName) userFoundName = uData.name;
-          if (Array.isArray(uData.assignedSubjects)) {
-            userAssignedNames.push(...uData.assignedSubjects);
-          }
-        }
-      }
-    } catch (e) {}
-
-    for (const nameOrCode of userAssignedNames) {
-      if (!nameOrCode) continue;
-      const cleanTarget = nameOrCode.trim().toLowerCase();
-      const matched = allSubjects.find(
-        (s) =>
-          s.name.trim().toLowerCase() === cleanTarget ||
-          s.code.trim().toLowerCase() === cleanTarget ||
-          s.id.trim().toLowerCase() === cleanTarget
-      );
-      if (matched && !repairedSubjectsMap.has(matched.id)) {
-        const resolvedTeacherName = userFoundName || matched.assignedTeacher || 'Faculty Instructor';
-        const fullSubj: SubjectConfig = {
-          ...matched,
-          status: 'Assigned',
-          teacherEmail: cleanEmail || matched.teacherEmail,
-          teacherUid: cleanUid || matched.teacherUid,
-          assignedTeacher: resolvedTeacherName,
-        };
-        repairedSubjectsMap.set(matched.id, fullSubj);
-
-        // Auto-heal in Firestore
-        const staId = `sta_${matched.id}_${cleanUid || 'teacher'}_auto`;
-        setDoc(
-          doc(db, 'subjectTeacherAssignments', staId),
-          {
-            id: staId,
-            subjectId: matched.id,
-            subjectName: matched.name,
-            subjectCode: matched.code,
-            assignedClass: matched.assignedClass || '',
-            teacherUid: cleanUid,
-            teacherEmail: cleanEmail,
-            teacherName: resolvedTeacherName,
-            status: 'active',
-            assignedBy: 'User Profile Subject Match',
-            assignedAt: new Date().toISOString(),
-            lastConfirmedActiveAt: new Date().toISOString(),
-          },
-          { merge: true }
-        ).catch(() => {});
-
-        const teacherDocId = `teacher_${cleanEmail.replace(/[@.]/g, '_')}`;
-        setDoc(
-          doc(db, 'teacherAssignments', teacherDocId),
-          {
-            id: teacherDocId,
-            uid: cleanUid,
-            email: cleanEmail,
-            name: resolvedTeacherName,
-            panelType: 'teacher',
-            assignedSubjects: [matched.name, matched.code, matched.id],
-            assignedClass: matched.assignedClass || '',
-            status: 'active',
-            grantedAt: new Date().toISOString(),
-            grantedBy: 'User Profile Subject Match',
-          },
-          { merge: true }
-        ).catch(() => {});
-
-        setDoc(
-          doc(db, 'subjects', matched.id),
-          cleanPayloadForFirestore({
-            assignedTeacher: resolvedTeacherName,
-            teacherEmail: cleanEmail,
-            teacherUid: cleanUid,
-            status: 'Assigned',
-            teacherAssignedAt: new Date().toISOString(),
-            assignmentId: staId,
-            updatedAt: serverTimestamp(),
-          }),
-          { merge: true }
-        ).catch(() => {});
-        updateSubjectInCache(fullSubj);
-      }
-    }
   } catch (err) {
     console.info('[Subject Service] Auto-repair execution notice:', err);
   }
 
-  return Array.from(repairedSubjectsMap.values());
+  const repairedList = Array.from(repairedSubjectsMap.values());
+  return repairedList;
+}
+
+export function subscribeToTeacherSubjectAssignments(
+  teacherIdentifier: string | { uid?: string; email?: string; name?: string },
+  onUpdate: (assignments: SubjectTeacherAssignment[], subjects: SubjectConfig[]) => void,
+  onError?: (errorMessage: string) => void
+): () => void {
+  const rawUid =
+    (typeof teacherIdentifier === 'object' ? teacherIdentifier.uid : teacherIdentifier)?.trim() || '';
+  const cleanEmail =
+    (typeof teacherIdentifier === 'object' ? teacherIdentifier.email : '')?.trim().toLowerCase() || '';
+
+  if (!db || (!rawUid && !cleanEmail)) {
+    onUpdate([], []);
+    return () => {};
+  }
+
+  let uidAssignments: Array<{ id: string; data: Record<string, any> }> = [];
+  let emailAssignments: Array<{ id: string; data: Record<string, any> }> = [];
+  let latestSubjects = new Map<string, SubjectConfig>();
+  let gotUidAssignments = !rawUid;
+  let gotEmailAssignments = !cleanEmail;
+  let gotSubjects = false;
+
+  const emit = () => {
+    // Wait until ALL active assignment listeners + subjects catalog have delivered initial snapshots
+    if (!gotUidAssignments || !gotEmailAssignments || !gotSubjects) return;
+
+    const dedupedMap = new Map<string, Record<string, any>>();
+    for (const item of uidAssignments) {
+      dedupedMap.set(item.id, item.data);
+    }
+    for (const item of emailAssignments) {
+      if (!dedupedMap.has(item.id)) {
+        dedupedMap.set(item.id, item.data);
+      }
+    }
+
+    const activeAssignments: SubjectTeacherAssignment[] = [];
+    const revokedSubjectIds = new Set<string>();
+    const activeAssignmentSubjectIds = new Set<string>();
+
+    dedupedMap.forEach((d, itemId) => {
+      const dUid = String(d.teacherUid || '').trim();
+      const dEmail = String(d.teacherEmail || '').trim().toLowerCase();
+      const ownsRecord =
+        (rawUid && dUid === rawUid) ||
+        (cleanEmail && dEmail && dEmail === cleanEmail);
+      if (!ownsRecord) return;
+
+      if (d.status === 'revoked') {
+        if (d.subjectId) revokedSubjectIds.add(String(d.subjectId));
+        return;
+      }
+      if (d.status !== 'active') return;
+
+      const subjId = String(d.subjectId || '').trim();
+      const catalog = subjId ? latestSubjects.get(subjId) : undefined;
+      if (catalog && (catalog.isArchived || catalog.status === 'Archived')) return;
+
+      const parsed = parseClassAndSection(
+        d.assignedClass || catalog?.assignedClass,
+        d.className || catalog?.className,
+        d.sectionName || catalog?.sectionName
+      );
+
+      activeAssignmentSubjectIds.add(subjId);
+      activeAssignments.push({
+        id: itemId,
+        subjectId: subjId,
+        subjectName: String(d.subjectName || catalog?.name || 'Untitled Subject'),
+        subjectCode: String(d.subjectCode || catalog?.code || ''),
+        assignedClass: parsed.displayClass,
+        classId: d.classId || catalog?.classId,
+        className: parsed.className,
+        sectionId: d.sectionId || catalog?.sectionId,
+        sectionName: parsed.sectionName,
+        institutionId: d.institutionId || catalog?.institutionId,
+        institutionName: d.institutionName || catalog?.institutionName,
+        creditHours: typeof d.creditHours === 'number' ? d.creditHours : catalog?.creditHours ?? 3,
+        invitationId: d.invitationId,
+        invitationCode: d.invitationCode,
+        teacherUid: dUid || rawUid,
+        teacherEmail: dEmail || cleanEmail,
+        teacherName: String(d.teacherName || catalog?.assignedTeacher || 'Faculty Instructor'),
+        status: 'active',
+        assignedBy: String(d.assignedBy || 'Master Admin'),
+        assignedAt: String(d.assignedAt || new Date().toISOString()),
+        lastConfirmedActiveAt: d.lastConfirmedActiveAt || d.assignedAt || null,
+      });
+    });
+
+    // Legacy compatibility: include directly-admin-assigned subjects only when not revoked in subjectTeacherAssignments
+    latestSubjects.forEach((subj, subjId) => {
+      if (subj.status !== 'Assigned' || subj.isArchived) return;
+      if (activeAssignmentSubjectIds.has(subjId) || revokedSubjectIds.has(subjId)) return;
+      const sUid = String(subj.teacherUid || '').trim();
+      const sEmail = String(subj.teacherEmail || '').trim().toLowerCase();
+      const matches = sUid ? Boolean(rawUid && sUid === rawUid) : Boolean(cleanEmail && sEmail === cleanEmail);
+      if (!matches) return;
+
+      const parsed = parseClassAndSection(subj.assignedClass, subj.className, subj.sectionName);
+      activeAssignments.push({
+        id: subj.assignmentId || `legacy_${subj.id}_${rawUid || cleanEmail}`,
+        subjectId: subj.id,
+        subjectName: subj.name,
+        subjectCode: subj.code,
+        assignedClass: parsed.displayClass,
+        classId: subj.classId,
+        className: parsed.className,
+        sectionId: subj.sectionId,
+        sectionName: parsed.sectionName,
+        institutionId: subj.institutionId,
+        institutionName: subj.institutionName,
+        creditHours: subj.creditHours ?? 3,
+        invitationId: subj.invitationId || undefined,
+        invitationCode: subj.invitationCode || undefined,
+        teacherUid: sUid || rawUid,
+        teacherEmail: sEmail || cleanEmail,
+        teacherName: subj.assignedTeacher || 'Faculty Instructor',
+        status: 'active',
+        assignedBy: 'Master Admin',
+        assignedAt: subj.teacherAssignedAt || new Date().toISOString(),
+        lastConfirmedActiveAt: subj.lastConfirmedActiveAt || null,
+      });
+    });
+
+    activeAssignments.sort((a, b) => {
+      const nameCmp = (a.subjectName || '').localeCompare(b.subjectName || '');
+      if (nameCmp !== 0) return nameCmp;
+      return (a.assignedClass || '').localeCompare(b.assignedClass || '');
+    });
+
+    const mappedSubjects = activeAssignments.map((a) =>
+      sanitizeAssignmentToSubjectConfig(a, latestSubjects.get(a.subjectId) || null)
+    );
+    onUpdate(activeAssignments, mappedSubjects);
+  };
+
+  try {
+    const unsubs: Array<() => void> = [];
+
+    if (rawUid) {
+      const uidQuery = query(collection(db, 'subjectTeacherAssignments'), where('teacherUid', '==', rawUid));
+      unsubs.push(
+        onSnapshot(
+          uidQuery,
+          (snap) => {
+            gotUidAssignments = true;
+            uidAssignments = snap.docs.map((d) => ({ id: d.id, data: d.data() }));
+            emit();
+          },
+          (err) => {
+            console.info('[Subject Service] Teacher UID assignments listener notice:', err.message);
+            onError?.(err.message || 'Unable to synchronize teaching assignments.');
+          }
+        )
+      );
+    }
+
+    if (cleanEmail) {
+      const emailQuery = query(collection(db, 'subjectTeacherAssignments'), where('teacherEmail', '==', cleanEmail));
+      unsubs.push(
+        onSnapshot(
+          emailQuery,
+          (snap) => {
+            gotEmailAssignments = true;
+            emailAssignments = snap.docs.map((d) => ({ id: d.id, data: d.data() }));
+            emit();
+          },
+          (err) => {
+            console.info('[Subject Service] Teacher email assignments listener notice:', err.message);
+            if (!rawUid) {
+              onError?.(err.message || 'Unable to synchronize teaching assignments.');
+            } else {
+              gotEmailAssignments = true;
+              emit();
+            }
+          }
+        )
+      );
+    }
+
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'subjects'),
+        (snap) => {
+          gotSubjects = true;
+          const map = new Map<string, SubjectConfig>();
+          snap.forEach((d) => {
+            if (!d.exists()) return;
+            const data = d.data();
+            if (isArchivedSubjectRecord(data)) {
+              return;
+            }
+            map.set(d.id, {
+              id: d.id,
+              name: data.name || 'Subject',
+              code: data.code || '',
+              creditHours: Number(data.creditHours) || 3,
+              assignedTeacher: data.assignedTeacher || null,
+              teacherEmail: data.teacherEmail || undefined,
+              teacherUid: data.teacherUid || undefined,
+              status: data.status || 'Unassigned',
+              assignedClass: data.assignedClass || undefined,
+              classId: data.classId || undefined,
+              className: data.className || undefined,
+              sectionId: data.sectionId || undefined,
+              sectionName: data.sectionName || undefined,
+              institutionId: data.institutionId || undefined,
+              institutionName: data.institutionName || undefined,
+              description: data.description || undefined,
+              isActive: data.isActive !== false,
+              teacherAssignedAt: data.teacherAssignedAt || undefined,
+              assignmentId: data.assignmentId || undefined,
+              lastConfirmedActiveAt: data.lastConfirmedActiveAt || undefined,
+            });
+          });
+          latestSubjects = map;
+          emit();
+        },
+        (err) => {
+          console.info('[Subject Service] Subjects catalog listener notice:', err.message);
+          onError?.(err.message || 'Unable to synchronize subjects catalog.');
+        }
+      )
+    );
+
+    return () => {
+      unsubs.forEach((u) => {
+        try {
+          u();
+        } catch {}
+      });
+    };
+  } catch (err: any) {
+    onError?.(err?.message || 'Unable to initialize subject assignment listener.');
+    return () => {};
+  }
+}
+
+export function subscribeToSubjectActiveAssignments(
+  subjectId: string,
+  onUpdate: (assignments: SubjectTeacherAssignment[]) => void
+): () => void {
+  if (!db || !subjectId) {
+    onUpdate([]);
+    return () => {};
+  }
+  try {
+    const q = query(
+      collection(db, 'subjectTeacherAssignments'),
+      where('subjectId', '==', subjectId.trim())
+    );
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ ...d.data(), id: d.id } as SubjectTeacherAssignment))
+          .filter((a) => a.status === 'active')
+          .sort((a, b) => Date.parse(b.assignedAt || '') - Date.parse(a.assignedAt || ''));
+        onUpdate(list);
+      },
+      () => {
+        onUpdate([]);
+      }
+    );
+  } catch {
+    onUpdate([]);
+    return () => {};
+  }
+}
+
+export async function revokeSingleSubjectAssignment(payload: {
+  assignmentId: string;
+  adminEmail: string;
+  reason?: string;
+}): Promise<{
+  success: boolean;
+  alreadyRevoked?: boolean;
+  remainingCount?: number;
+  remainingAssignments?: SubjectTeacherAssignment[];
+  teacherStatus?: string;
+  subjectAccessStatus?: 'active' | 'revoked';
+  error?: string;
+}> {
+  if (!isMasterAdminActor(payload.adminEmail)) {
+    return {
+      success: false,
+      error: 'Unauthorized: Only Master Administrator can revoke subject assignments.',
+    };
+  }
+  const cleanId = (payload.assignmentId || '').trim();
+  if (!cleanId) {
+    return { success: false, error: 'Assignment ID is required.' };
+  }
+
+  const currentUser = auth?.currentUser;
+  if (!currentUser) {
+    return { success: false, error: 'Authenticated Master Admin session required.' };
+  }
+
+  try {
+    const idToken = await currentUser.getIdToken();
+    const res = await fetch('/api/admin/revoke-subject-assignment', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        assignmentId: cleanId,
+        reason: payload.reason || 'Revoked by Master Administrator',
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      return { success: false, error: data?.error || 'Failed to revoke subject assignment.' };
+    }
+    return {
+      success: true,
+      alreadyRevoked: Boolean(data.alreadyRevoked),
+      remainingCount: data.remainingCount,
+      remainingAssignments: Array.isArray(data.remainingAssignments) ? data.remainingAssignments : undefined,
+      teacherStatus: data.teacherStatus,
+      subjectAccessStatus: data.subjectAccessStatus,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error revoking assignment.' };
+  }
+}
+
+export interface ReactivateSubjectAssignmentResult {
+  success: boolean;
+  code?: string;
+  error?: string;
+  reactivatedAssignment?: SubjectTeacherAssignment;
+  activeCount?: number;
+  activeAssignments?: SubjectTeacherAssignment[];
+  teacherStatus?: 'active';
+  subjectAccessStatus?: 'active';
+  activeTeacher?: {
+    uid: string;
+    name: string;
+    email: string;
+    assignmentId: string | null;
+  };
+}
+
+/**
+ * Authoritatively reactivates a previously revoked teacher for a specific subject via Master Admin backend transaction.
+ * Rejects with code 'ACTIVE_TEACHER_EXISTS' (HTTP 409) whenever another active teacher already holds the subject.
+ */
+export async function reactivateSubjectAssignment(payload: {
+  assignmentId?: string | null;
+  subjectId?: string | null;
+  teacherUid?: string | null;
+  teacherEmail?: string | null;
+  teacherName?: string | null;
+  adminEmail: string;
+  reason?: string;
+}): Promise<ReactivateSubjectAssignmentResult> {
+  if (!isMasterAdminActor(payload.adminEmail)) {
+    return {
+      success: false,
+      code: 'UNAUTHORIZED',
+      error: 'Unauthorized: Only Master Administrator can reactivate teacher subject assignments.',
+    };
+  }
+
+  const cleanAssignmentId = String(payload.assignmentId || '').trim();
+  const cleanSubjectId = String(payload.subjectId || '').trim();
+  const cleanTeacherUid = String(payload.teacherUid || '').trim();
+  const cleanTeacherEmail = String(payload.teacherEmail || '').trim().toLowerCase();
+
+  if (!cleanAssignmentId && (!cleanSubjectId || (!cleanTeacherUid && !cleanTeacherEmail))) {
+    return {
+      success: false,
+      code: 'MISSING_REACTIVATION_TARGET',
+      error: 'Target assignment or subject and teacher details are required.',
+    };
+  }
+
+  const currentUser = auth?.currentUser;
+  if (!currentUser) {
+    return {
+      success: false,
+      code: 'UNAUTHENTICATED',
+      error: 'Authenticated Master Admin session required.',
+    };
+  }
+
+  try {
+    const idToken = await currentUser.getIdToken();
+    const res = await fetch('/api/admin/reactivate-subject-assignment', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        assignmentId: cleanAssignmentId || undefined,
+        subjectId: cleanSubjectId || undefined,
+        teacherUid: cleanTeacherUid || undefined,
+        teacherEmail: cleanTeacherEmail || undefined,
+        teacherName: payload.teacherName || undefined,
+        reason: payload.reason || 'Subject assignment reactivated by Master Admin',
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        code: data?.code || (res.status === 409 ? 'ACTIVE_TEACHER_EXISTS' : 'REACTIVATE_FAILED'),
+        error: data?.error || 'Failed to reactivate subject assignment.',
+        activeTeacher: data?.activeTeacher,
+      };
+    }
+
+    return {
+      success: true,
+      reactivatedAssignment: data.reactivatedAssignment,
+      activeCount: data.activeCount,
+      activeAssignments: Array.isArray(data.activeAssignments) ? data.activeAssignments : undefined,
+      teacherStatus: data.teacherStatus,
+      subjectAccessStatus: data.subjectAccessStatus,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      code: 'NETWORK_ERROR',
+      error: err?.message || 'Network error while reactivating teacher assignment.',
+    };
+  }
 }
 
 /**
  * Subscribes to all subjects assigned to a given teacher by UID or Email.
- * Reconciles across subjects, subjectTeacherAssignments, and subjectInvitations for auto-healing resilience.
+ * Reconciles across subjects and subjectTeacherAssignments.
  */
 export function subscribeToTeacherAssignedSubjects(
   teacherIdentifier: string | { uid?: string; email?: string },
   onUpdate: (subjects: SubjectConfig[]) => void
 ): () => void {
-  const cleanUid = (
-    typeof teacherIdentifier === 'object' ? teacherIdentifier.uid : teacherIdentifier
-  )?.trim().toLowerCase() || '';
-  const cleanEmail = (
-    typeof teacherIdentifier === 'object' ? teacherIdentifier.email : teacherIdentifier
-  )?.trim().toLowerCase() || '';
-
-  const getFilteredLocal = () =>
-    subjectsCache.filter((s) => {
-      if (s.status !== 'Assigned') return false;
-      const sUid = (s.teacherUid || '').trim().toLowerCase();
-      const sEmail = (s.teacherEmail || '').trim().toLowerCase();
-      return (cleanUid && sUid === cleanUid) || (cleanEmail && sEmail === cleanEmail);
-    });
-
-  // Run immediate one-shot auto-repair to ensure any missing assignments are repaired instantly
-  repairTeacherSubjectAssignments(cleanUid, cleanEmail).then((repaired) => {
-    if (repaired.length > 0) {
-      onUpdate(repaired);
-    } else {
-      onUpdate(getFilteredLocal());
-    }
+  return subscribeToTeacherSubjectAssignments(teacherIdentifier, (_assignments, subjects) => {
+    onUpdate(subjects);
   });
+}
 
-  if (!db || (!cleanUid && !cleanEmail)) {
+function mapSnapshotDocToAssignment(docId: string, data: Record<string, any>): SubjectTeacherAssignment {
+  const parsed = parseClassAndSection(data.assignedClass, data.className, data.sectionName);
+  const toIso = (val: any): string | undefined => {
+    if (!val) return undefined;
+    if (typeof val === 'string') return val;
+    if (typeof val?.toDate === 'function') return val.toDate().toISOString();
+    return undefined;
+  };
+  return {
+    id: docId,
+    subjectId: String(data.subjectId || ''),
+    subjectName: String(data.subjectName || ''),
+    subjectCode: String(data.subjectCode || ''),
+    creditHours: Number(data.creditHours || 3),
+    assignedClass: parsed.displayClass,
+    classId: data.classId || undefined,
+    className: parsed.className,
+    sectionId: data.sectionId || undefined,
+    sectionName: parsed.sectionName,
+    academicSession: data.academicSession || undefined,
+    institutionId: data.institutionId || undefined,
+    institutionName: data.institutionName || undefined,
+    teacherUid: String(data.teacherUid || ''),
+    teacherEmail: String(data.teacherEmail || ''),
+    teacherName: String(data.teacherName || 'Faculty Instructor'),
+    assignedBy: String(data.assignedBy || 'Master Admin'),
+    invitationId: data.invitationId || undefined,
+    invitationCode: data.invitationCode || undefined,
+    status: data.status === 'revoked' ? 'revoked' : 'active',
+    assignedAt: toIso(data.assignedAt) || new Date().toISOString(),
+    revokedBy: data.revokedBy ?? null,
+    revokedAt: toIso(data.revokedAt) ?? null,
+    revocationReason: data.revocationReason ?? null,
+    reactivatedBy: data.reactivatedBy ?? null,
+    reactivatedByUid: data.reactivatedByUid ?? null,
+    reactivatedAt: toIso(data.reactivatedAt) ?? null,
+    reactivationReason: data.reactivationReason ?? null,
+    lastConfirmedActiveAt: toIso(data.lastConfirmedActiveAt),
+  };
+}
+
+/**
+ * Subscribes in real time to ALL `subjectTeacherAssignments` (both active and revoked) across all classes and sections.
+ * Used by Master Admin views to detect active-teacher conflicts and display reactivable revoked instructors.
+ */
+export function subscribeToAllSubjectAssignments(
+  onUpdate: (assignments: SubjectTeacherAssignment[]) => void
+): () => void {
+  if (!db) {
+    onUpdate([]);
     return () => {};
   }
 
-  try {
-    const unsubscribe = onSnapshot(
-      collection(db, 'subjects'),
-      async (snap) => {
-        const listMap = new Map<string, SubjectConfig>();
+  return onSnapshot(
+    collection(db, 'subjectTeacherAssignments'),
+    (snapshot) => {
+      const list: SubjectTeacherAssignment[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        if (data.status !== 'active' && data.status !== 'revoked') return;
+        list.push(mapSnapshotDocToAssignment(docSnap.id, data));
+      });
+      list.sort((a, b) => String(a.assignedAt || '').localeCompare(String(b.assignedAt || '')));
+      onUpdate(list);
+    },
+    (err) => {
+      console.info('[Subject Service] All subject assignments subscription notice:', err?.message || err);
+    }
+  );
+}
 
-        snap.forEach((d) => {
-          if (d.exists()) {
-            const data = d.data();
-            const dUid = (data.teacherUid || '').trim().toLowerCase();
-            const dEmail = (data.teacherEmail || '').trim().toLowerCase();
-            const matchesUid = cleanUid && dUid && dUid === cleanUid;
-            const matchesEmail = cleanEmail && dEmail && dEmail === cleanEmail;
-            if ((matchesUid || matchesEmail) && data.status === 'Assigned') {
-              listMap.set(d.id, {
-                id: d.id,
-                name: data.name || 'Subject',
-                code: data.code || '',
-                creditHours: Number(data.creditHours) || 3,
-                assignedTeacher: data.assignedTeacher || null,
-                teacherEmail: data.teacherEmail || undefined,
-                teacherUid: data.teacherUid || undefined,
-                status: 'Assigned',
-                assignedClass: data.assignedClass || undefined,
-                description: data.description || undefined,
-                isActive: data.isActive !== false,
-                teacherAssignedAt: data.teacherAssignedAt || undefined,
-                assignmentId: data.assignmentId || undefined,
-                lastConfirmedActiveAt: data.lastConfirmedActiveAt || undefined,
-              });
-            }
-          }
-        });
-
-        // If listMap is empty, run auto-repair check to reconcile subjectTeacherAssignments or subjectInvitations
-        if (listMap.size === 0) {
-          const repaired = await repairTeacherSubjectAssignments(cleanUid, cleanEmail);
-          repaired.forEach((s) => listMap.set(s.id, s));
-        }
-
-        onUpdate(Array.from(listMap.values()));
-      },
-      (err) => {
-        console.info('[Subject Service] Teacher assigned subjects listener notice:', err.message);
-        onUpdate(getFilteredLocal());
-      }
-    );
-
-    return unsubscribe;
-  } catch (e) {
-    onUpdate(getFilteredLocal());
+/**
+ * Subscribes in real time to ALL active `subjectTeacherAssignments` across all classes and sections.
+ * Used by Admin Panel views to reconcile every subject offering (1st, 2nd, 3rd, Nth) against
+ * authoritative active teacher bindings and power the Faculty Workload Summary view.
+ */
+export function subscribeToAllActiveSubjectAssignments(
+  onUpdate: (assignments: SubjectTeacherAssignment[]) => void
+): () => void {
+  if (!db) {
+    onUpdate([]);
     return () => {};
+  }
+
+  const q = query(
+    collection(db, 'subjectTeacherAssignments'),
+    where('status', '==', 'active')
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: SubjectTeacherAssignment[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        if (data.status !== 'active') return;
+        list.push(mapSnapshotDocToAssignment(docSnap.id, data));
+      });
+
+      list.sort((a, b) => String(a.assignedAt || '').localeCompare(String(b.assignedAt || '')));
+      onUpdate(list);
+    },
+    (err) => {
+      console.info('[Subject Service] Active assignments subscription notice:', err?.message || err);
+    }
+  );
+}
+
+export interface SubjectDependencyReport {
+  hasDependencies: boolean;
+  assignmentsCount: number;
+  submissionsCount: number;
+  documentsCount: number;
+  noticesCount: number;
+  announcementsCount: number;
+  questionsCount: number;
+  schedulesCount: number;
+  invitationsCount: number;
+  activeTeacherAssignmentsCount: number;
+  affectedTeachersCount: number;
+  affectedRegisteredStudentsCount: number;
+  totalDependencies: number;
+}
+
+/**
+ * Authoritatively audits all dependencies in the permanent deletion blast radius for a subject.
+ */
+export async function checkSubjectDependencies(subjectId: string): Promise<SubjectDependencyReport> {
+  const result: SubjectDependencyReport = {
+    hasDependencies: false,
+    assignmentsCount: 0,
+    submissionsCount: 0,
+    documentsCount: 0,
+    noticesCount: 0,
+    announcementsCount: 0,
+    questionsCount: 0,
+    schedulesCount: 0,
+    invitationsCount: 0,
+    activeTeacherAssignmentsCount: 0,
+    affectedTeachersCount: 0,
+    affectedRegisteredStudentsCount: 0,
+    totalDependencies: 0,
+  };
+
+  if (!subjectId) {
+    return result;
+  }
+
+  if (auth?.currentUser) {
+    try {
+      const serverReport = await auditSubjectDeletion(subjectId);
+      return {
+        hasDependencies: serverReport.hasDependencies,
+        assignmentsCount: serverReport.assignmentsCount,
+        submissionsCount: serverReport.submissionsCount,
+        documentsCount: serverReport.documentsCount,
+        noticesCount: serverReport.noticesCount,
+        announcementsCount: serverReport.announcementsCount,
+        questionsCount: serverReport.questionsCount,
+        schedulesCount: serverReport.schedulesCount,
+        invitationsCount: serverReport.invitationsCount,
+        activeTeacherAssignmentsCount: serverReport.activeTeacherAssignmentsCount,
+        affectedTeachersCount: serverReport.affectedTeachersCount,
+        affectedRegisteredStudentsCount: serverReport.affectedRegisteredStudentsCount,
+        totalDependencies: serverReport.totalDependencies,
+      };
+    } catch (err) {
+      console.info('[Subject Service] Server audit fallback notice:', err);
+    }
+  }
+
+  if (!db) return result;
+
+  try {
+    const [asgSnap, docSnap, staSnap, schedSnap, invSnap] = await Promise.all([
+      getDocs(query(collection(db, 'assignments'), where('subjectId', '==', subjectId))),
+      getDocs(query(collection(db, 'documents'), where('subjectId', '==', subjectId))),
+      getDocs(query(collection(db, 'subjectTeacherAssignments'), where('subjectId', '==', subjectId), where('status', '==', 'active'))),
+      getDocs(collection(db, 'schedules')),
+      getDocs(query(collection(db, 'subjectInvitations'), where('subjectId', '==', subjectId))),
+    ]);
+
+    result.assignmentsCount = asgSnap.size;
+    result.documentsCount = docSnap.size;
+    result.activeTeacherAssignmentsCount = staSnap.size;
+    result.invitationsCount = invSnap.size;
+    result.affectedTeachersCount = staSnap.size;
+
+    let schedMatches = 0;
+    schedSnap.forEach((d) => {
+      const data = d.data();
+      if (Array.isArray(data.items)) {
+        if (data.items.some((item: any) => item.subjectId === subjectId)) {
+          schedMatches++;
+        }
+      }
+    });
+    result.schedulesCount = schedMatches;
+
+    result.totalDependencies =
+      result.assignmentsCount +
+      result.documentsCount +
+      result.activeTeacherAssignmentsCount +
+      result.schedulesCount +
+      result.invitationsCount;
+
+    result.hasDependencies = result.totalDependencies > 0;
+    return result;
+  } catch (err) {
+    console.info('[Subject Service] Dependency audit notice:', err);
+    return result;
   }
 }
 
 /**
- * Safely removes or unassigns a subject from curriculum.
- * Checks for historical dependencies (assignments, documents).
+ * Permanently deletes a subject and all linked records (invitations, teacher bindings,
+ * assignments, submissions, documents, notices, announcements, Q&A, schedule slots,
+ * and orphaned teacher/subject-bound accounts) after typed confirmation and
+ * Master Admin password re-authentication.
  */
-export async function removeCurriculumSubject(
+export async function deleteCurriculumSubject(
   subjectId: string,
-  adminEmail: string
-): Promise<{ success: boolean; error?: string }> {
+  adminEmail: string,
+  securityConfirmation: {
+    confirmName: string;
+    adminPassword?: string;
+    useGoogleReauth?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  isPermanentlyDeleted?: boolean;
+  deletedDocumentsCount?: number;
+  removedUserIds?: string[];
+  preservedMultiSubjectTeacherIds?: string[];
+  authUsersDeletedCount?: number;
+  error?: string;
+}> {
+  if (!isMasterAdminActor(adminEmail)) {
+    return { success: false, error: 'Unauthorized: Only Master Administrator can delete subjects.' };
+  }
+
   const subject = subjectsCache.find((s) => s.id === subjectId);
-  if (!subject) {
-    return { success: false, error: 'Subject not found.' };
+  const expectedName = (subject?.name || securityConfirmation?.confirmName || '').trim();
+  if (!expectedName) {
+    return { success: false, error: 'Subject name confirmation is required.' };
   }
 
-  if (db) {
-    try {
-      // Check if dependent assignments exist
-      const asgSnap = await getDocs(
-        query(collection(db, 'assignments'), where('subjectId', '==', subjectId))
-      );
+  try {
+    const res = await executePermanentSubjectDeletion({
+      subjectId,
+      confirmName: securityConfirmation.confirmName,
+      adminPassword: securityConfirmation.adminPassword,
+      useGoogleReauth: securityConfirmation.useGoogleReauth,
+    });
 
-      // Check if dependent course documents exist
-      const docSnap = await getDocs(
-        query(collection(db, 'documents'), where('subjectId', '==', subjectId))
-      );
+    removeSubjectFromCache(subjectId);
 
-      const hasDependencies = !asgSnap.empty || !docSnap.empty;
-
-      if (hasDependencies) {
-        // Soft deactivate to preserve academic history & referential integrity
-        await setDoc(
-          doc(db, 'subjects', subjectId),
-          { status: 'Unassigned', assignedTeacher: null, teacherEmail: null, deactivated: true, updatedAt: serverTimestamp() },
-          { merge: true }
-        );
-
-        await recordAuditLog({
-          action: 'Subject Deactivated',
-          performedBy: adminEmail,
-          details: `Subject ${subject.name} (${subject.code}) deactivated. Historical assignments (${asgSnap.size}) and documents (${docSnap.size}) preserved.`,
-          category: 'academic',
-          status: 'warning',
-        });
-
-        // Update local cache
-        subjectsCache = subjectsCache.map((s) =>
-          s.id === subjectId ? { ...s, status: 'Unassigned', assignedTeacher: null, teacherEmail: undefined } : s
-        );
-        notifySubjectSubscribers();
-        return { success: true };
-      }
-
-      // No dependencies: safely delete doc
-      await deleteDoc(doc(db, 'subjects', subjectId));
-      subjectsCache = subjectsCache.filter((s) => s.id !== subjectId);
-      notifySubjectSubscribers();
-
-      await recordAuditLog({
-        action: 'Subject Removed',
-        performedBy: adminEmail,
-        details: `Removed subject ${subject.name} (${subject.code})`,
-        category: 'academic',
-        status: 'warning',
-      });
-
-      return { success: true };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Failed to remove subject.' };
-    }
+    return {
+      success: true,
+      isPermanentlyDeleted: true,
+      deletedDocumentsCount: res.deletedDocumentsCount,
+      removedUserIds: res.removedUserIds,
+      preservedMultiSubjectTeacherIds: res.preservedMultiSubjectTeacherIds,
+      authUsersDeletedCount: res.authUsersDeletedCount,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Failed to permanently delete subject.',
+    };
   }
-
-  subjectsCache = subjectsCache.filter((s) => s.id !== subjectId);
-  notifySubjectSubscribers();
-  return { success: true };
 }
+
+export const removeCurriculumSubject = deleteCurriculumSubject;

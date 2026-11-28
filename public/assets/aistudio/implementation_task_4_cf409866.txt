@@ -1,0 +1,1880 @@
+MASTER IMPLEMENTATION TASK: Complete Academic Structure Management System
+
+Classes, Sections, Dynamic Student Registration, Section-Wise CR Management, Subject Offerings & Secure Teacher Invitations
+
+Act as a senior multidisciplinary software engineering team consisting of:
+
+- Principal Software Architect
+- Senior Frontend Engineer
+- Firebase / Firestore Backend Engineer
+- Authentication and Authorization Engineer
+- Database Architect
+- UI/UX Designer
+- Application Security Engineer
+- QA and Test Automation Engineer
+
+Your task is to inspect, architect, implement, integrate, and verify a complete Academic Structure Management System inside the EXISTING AWKUM ClassHub application.
+
+This system must connect the following entities into one consistent academic hierarchy:
+
+Institution → Academic Class → Section → Students / CR / Subject Offerings → Teacher Assignments
+
+The objective is to allow Master Admin to create and manage multiple academic classes, create unlimited sections inside each class, automatically make available classes and sections on the Student Registration page, appoint an independent CR for each section, create section-specific subject offerings, and generate unique teacher invitations for every section-subject combination.
+
+Students must be registered into the exact class and section they select.
+
+Teachers must be able to join the exact section-subject assignment associated with the invitation they redeem.
+
+CR permissions must remain restricted to their appointed section.
+
+All academic relationships and permissions must be enforced by Firebase backend services and Firestore Security Rules, not merely by frontend filtering.
+
+This is an implementation task, not a conceptual proposal or UI-only prototype.
+
+---
+
+PART 1 — CRITICAL PROJECT INSPECTION & DEVELOPMENT RULES
+
+Before implementing anything, inspect the existing AWKUM ClassHub project thoroughly.
+
+1.1 Read Existing Project Instructions
+
+Inspect and follow all applicable project instructions and technical documentation, including:
+
+- AGENTS.md
+- GEMINI.md
+- README
+- PRD / SRS / TRD, if present
+- Architecture documentation
+- Database and Firestore schema documentation
+- Firebase Security Rules
+- Cloud Functions and backend documentation
+- Existing implementation and migration notes
+
+Discover the installed Agent Skills and read the relevant SKILL.md files before implementation.
+
+Prioritize skills related to:
+
+- Firebase and Firestore
+- Backend architecture
+- Frontend architecture
+- Authentication and authorization
+- Database security
+- UI/UX
+- Accessibility
+- Testing and code quality
+
+Use the actual skills available in the project. Do not invent skill names or assume a skill has been installed.
+
+1.2 Inspect Existing Application Architecture
+
+Inspect the actual implementation of:
+
+1. Firebase Authentication.
+2. User profiles and Firebase UID identity.
+3. Master Admin portal.
+4. Student registration and onboarding.
+5. Student Portal.
+6. Teacher Portal.
+7. CR Portal and CR appointment workflow.
+8. Existing class and subject management.
+9. Teacher invitations and assignment redemption.
+10. Multi-Subject Teaching System.
+11. Global Subject Switcher.
+12. Smart Subject Revocation with automatic fallback.
+13. Student and teacher profile images.
+14. Attendance, assignments, submissions, timetable and documents.
+15. Firestore indexes, Security Rules and backend operations.
+
+Identify which parts already exist and can be extended.
+
+Do not create duplicate systems where valid existing implementations can be reused.
+
+1.3 Non-Negotiable Constraints
+
+- Work only inside the existing AWKUM ClassHub project.
+- Do not create another application or Firebase project.
+- Do not replace the existing authentication architecture.
+- Do not redesign unrelated portal pages.
+- Do not break any existing role, permission, navigation or academic workflow.
+- Do not introduce hardcoded class names, sections, subjects or teacher assignments.
+- Do not use demo, fake, static or fabricated business data.
+- Do not use localStorage, IndexedDB or another browser database as a replacement for Firestore.
+- In-memory frontend state is permitted for temporary UI interactions.
+- Firestore must remain the authoritative source for academic relationships and application business data.
+- Firebase Authentication UID must remain the canonical user identity.
+- The frontend must never be treated as an authorization authority.
+- Preserve historical academic data.
+- Avoid unnecessary schema migrations and broad refactoring.
+- Do not overwrite existing real records during development.
+- Do not deploy changes to production without explicit authorization.
+
+Most importantly, extend the current architecture instead of rebuilding unrelated parts of AWKUM ClassHub.
+
+---
+
+PART 2 — CORE ACADEMIC HIERARCHY
+
+Implement the following academic structure.
+
+Institution
+└── Academic Classes
+└── Sections
+├── Student Enrollments
+├── Section CR Appointment
+└── Section Subject Offerings
+└── Teacher Assignments
+
+Each entity must have its own stable identifier and authoritative relationships.
+
+2.1 Academic Class
+
+A class represents an academic program, cohort or class grouping according to the existing application's academic model.
+
+Example:
+
+- BSSE
+- BSCS
+- BBA
+- English
+
+A class should support appropriate metadata, including where applicable:
+
+- Class name / short name
+- Full class name
+- Class code
+- Academic session or batch
+- Description
+- Status
+- Registration availability
+- Created timestamp
+- Created by
+- Updated timestamp
+- Updated by
+
+Do not force an unnecessary academic hierarchy if the current application already represents a cohort or semester inside its class model.
+
+However, inspect the existing academic design and ensure the data model can distinguish different academic sessions, semesters or batches whenever that distinction is required.
+
+For example, if one BSSE program contains multiple semesters, it must be possible to represent those groups without confusing their enrollment, sections, subjects or teacher assignments.
+
+2.2 Section
+
+A Section belongs to exactly one Academic Class.
+
+Examples:
+
+BSSE:
+
+- Section A
+- Section B
+- Section C
+
+BSCS:
+
+- Section A
+- Section B
+
+Requirements:
+
+- Admin can create as many sections as required.
+- Admin can rename or edit section information where historical data permits.
+- Admin can activate, deactivate or archive sections.
+- Each section must have its own stable ID.
+- Each section must reference its parent class ID.
+- Section names must be unique within the relevant class and academic scope.
+- A section must never be attached to an unrelated class accidentally.
+- Students, CR appointments, subject offerings and teacher assignments must resolve through the correct section ID.
+
+Do not create hardcoded Section A, Section B or Section C options.
+
+Every section shown in the application must originate from actual active Firestore records.
+
+---
+
+PART 3 — MASTER ADMIN: ACADEMIC MANAGEMENT
+
+Add a new organized area inside the existing Master Admin portal.
+
+Recommended navigation:
+
+Academic Management
+
+Subsections:
+
+1. Classes
+2. Sections
+3. Subjects
+4. CR Management
+
+Follow existing navigation and design conventions.
+
+Do not introduce a completely separate admin interface.
+
+3.1 Classes Management Page
+
+Create a professional Classes Management interface.
+
+Admin should be able to:
+
+- View all existing academic classes.
+- Create a new class.
+- View class details.
+- Edit class information.
+- Activate or deactivate a class.
+- Archive a class when it contains historical or dependent academic data.
+- Open a class to manage its sections.
+
+Recommended list information:
+
+- Class name
+- Full name
+- Academic session or batch, where applicable
+- Number of sections
+- Registration status
+- Overall status
+- Actions
+
+Provide useful search and filtering based on existing application patterns.
+
+Do not show invented student counts or section counts. Any displayed values must come from real Firestore data.
+
+Create Class Workflow
+
+When Admin selects Add Class, open a clean form containing the fields required by the existing academic model.
+
+At minimum:
+
+- Class Name
+- Full Name
+- Relevant academic metadata
+- Status
+
+Validation requirements:
+
+- Class name is required.
+- Trim unintended whitespace.
+- Prevent invalid duplicate class identities.
+- Validate relevant class/session combinations.
+- Prevent creation with malformed identifiers.
+- Use server-controlled timestamps.
+
+On successful creation, save the class to Firestore and refresh the Classes Management page through the existing data synchronization architecture.
+
+Do not immediately create fake sections or subjects.
+
+The new class should initially contain only the information actually submitted by Admin.
+
+3.2 Class Details Page
+
+When Admin opens an existing class, display its details and provide a dedicated section management interface.
+
+Example navigation:
+
+Classes → BSSE → Manage Sections
+
+The class details page should show:
+
+- Class name
+- Class information
+- Active/inactive status
+- Its actual sections
+- Registration availability
+- Relevant actions
+
+Do not mix information from different classes.
+
+---
+
+PART 4 — SECTION MANAGEMENT
+
+Inside every class, provide a dedicated Manage Sections interface.
+
+Admin must be able to:
+
+- Add a section.
+- Edit section name and supported metadata.
+- Activate a section.
+- Deactivate a section.
+- Archive a section when it has historical dependencies.
+- View a section's students.
+- Manage its CR.
+- Manage its subject offerings.
+
+Add Section Workflow
+
+Admin opens a class and selects:
+
+Add Section
+
+The form should automatically associate the new section with the currently opened class.
+
+Admin should only need to enter the section name and relevant optional metadata.
+
+The backend must derive and verify the parent class relationship.
+
+Never trust a frontend-supplied class ID without authorization and existence checks.
+
+Section Isolation
+
+All section-specific records must remain isolated.
+
+For example:
+
+- BSSE — Section A
+- BSSE — Section B
+
+These are two separate academic groups.
+
+Their student enrollment, CR appointment, subject offerings, invitations, teacher assignments and section-specific permissions must not be mixed.
+
+The same section label can exist in another class because its identity is its unique section ID and parent class relationship, not its display name alone.
+
+---
+
+PART 5 — DYNAMIC STUDENT REGISTRATION
+
+This is one of the most important components.
+
+Update the existing Student Registration / Signup workflow to use actual active academic classes and sections from Firestore.
+
+Do not build a second registration page or duplicate authentication flow.
+
+Integrate the changes into the existing registration process.
+
+5.1 Registration: Class Selection
+
+Add or extend the existing class selection field:
+
+Select Your Class
+
+The available options must be loaded dynamically from Firestore.
+
+Show only classes that are:
+
+- Active.
+- Available for student registration.
+- Within the appropriate institution or academic scope.
+- Eligible according to current registration rules.
+
+Do not hardcode:
+
+- BSSE
+- BSCS
+- BBA
+- Any other class.
+
+Admin-created classes must become available automatically according to their registration settings.
+
+The registration page must handle loading, empty and error states correctly.
+
+5.2 Registration: Dynamic Section Selection
+
+After a student selects a class, the application must fetch that selected class's active sections.
+
+Then automatically reveal or enable the section selection field.
+
+Recommended sequence:
+
+1. Student selects BSSE.
+2. Application retrieves active, registration-available sections belonging to BSSE.
+3. Section selection appears below the Class field.
+4. Student chooses Section A or Section B.
+5. Selected section is validated as a child of BSSE.
+
+The section options must be dynamically dependent on the selected class.
+
+For example:
+
+BSSE selected:
+
+- Section A
+- Section B
+- Section C
+
+BSCS selected:
+
+- Section A
+- Section B
+
+Never display the sections belonging to BSCS when BSSE is selected.
+
+5.3 Conditional Field Behaviour
+
+Implement these cases carefully:
+
+Case A — Class has sections
+
+Show the Section field and load only its active, registration-available sections.
+
+Case B — Class has no sections
+
+Do not allow registration into an incomplete academic structure.
+
+Show a clear message such as:
+
+"No sections are currently available for this class. Please contact the institution."
+
+Do not silently register the student without a valid section.
+
+Case C — Class selection changes
+
+If the student changes the selected class:
+
+- Clear the previously selected section immediately.
+- Remove old section options.
+- Fetch sections for the newly selected class.
+- Prevent stale asynchronous results from showing sections of the previous class.
+- Require a new valid section selection.
+
+Case D — No sections open for registration
+
+Show an appropriate unavailable state.
+
+Do not expose inactive or closed sections merely because they exist in Firestore.
+
+5.4 Registration Submission
+
+When the student submits registration, send the selected class and section identifiers to the existing trusted registration workflow.
+
+The backend must verify:
+
+1. Current authenticated Firebase UID.
+2. Student's registration eligibility.
+3. Selected class exists.
+4. Class is active.
+5. Registration is open for that class.
+6. Selected section exists.
+7. Section belongs to the selected class.
+8. Section is active.
+9. Section registration is open.
+10. Student is not creating a duplicate or conflicting active enrollment.
+11. Any existing approval requirement is satisfied according to the current registration policy.
+
+Never trust class name or section name sent by the frontend.
+
+Use stable IDs.
+
+Create the authoritative student enrollment through a trusted backend operation or the existing secure registration service.
+
+The enrollment must be associated with:
+
+- Student Firebase UID.
+- Class ID.
+- Section ID.
+- Applicable academic session or batch ID, where used.
+- Enrollment status.
+- Registration timestamp.
+
+Use a transaction or equivalent atomic operation where multiple records must be updated together.
+
+5.5 Registration Approval and Changes
+
+Inspect the current registration approval workflow.
+
+Preserve it.
+
+If registration requires Admin approval, the selected class and section must remain associated with the pending enrollment.
+
+If registration is automatically approved, activate enrollment only after all backend validations succeed.
+
+Students must not be able to change their class or section simply by editing frontend state or modifying a request.
+
+Provide an authorized Admin-controlled transfer workflow if class/section changes are required later.
+
+A transfer must:
+
+- Validate the destination class and section.
+- Preserve previous enrollment history.
+- End or update the previous active enrollment according to the existing model.
+- Record an audit event.
+- Update the student's current academic context.
+- Not silently delete attendance, submissions, grades or historical records.
+- Re-evaluate section-scoped CR and other permissions.
+
+Do not create multiple conflicting active enrollments accidentally.
+
+Use the current academic enrollment policy and existing records to determine uniqueness constraints.
+
+---
+
+PART 6 — STUDENT ACADEMIC IDENTITY & PORTAL INTEGRATION
+
+After a student's enrollment is successfully established, the Student Portal must load the student's current academic context from authoritative Firestore data.
+
+The student identity and enrollment are separate concepts.
+
+Firebase UID identifies the student.
+
+Enrollment identifies the student's academic placement.
+
+The Student Portal must correctly resolve:
+
+- Current class.
+- Current section.
+- Academic session or batch, where applicable.
+- Enrolled subjects.
+- Authorized CR information.
+- Relevant class timetable.
+- Assigned teachers.
+
+Every class- or section-specific query must use the authoritative enrollment relationships.
+
+Do not rely only on an editable profile field containing a class name.
+
+Do not expose another section's private student data.
+
+If the student is pending registration approval, preserve the existing pending-access workflow. Do not give access to the full Student Portal prematurely.
+
+---
+
+PART 7 — SECTION-WISE CR APPOINTMENT MANAGEMENT
+
+Every section must have its own independently managed CR appointment.
+
+CR appointments must be section-scoped, not global and not automatically subject-specific.
+
+Example:
+
+BSSE:
+
+- Section A → CR Ali
+- Section B → CR Ahmed
+- Section C → CR Not Assigned
+
+An appointment in Section A must not grant CR permissions for Section B.
+
+7.1 Admin: CR Management Interface
+
+Within every class and section, add:
+
+Manage CR
+
+Admin should be able to:
+
+- View the currently appointed CR.
+- Assign a new CR.
+- Replace an existing CR.
+- Revoke an existing CR.
+- View appointment history.
+
+When assigning a CR, show eligible students from the exact selected section only.
+
+Do not show unrelated users or students belonging to another class or section.
+
+Allow Admin to search eligible students using the actual student data.
+
+Before saving, clearly show the selected:
+
+- Class.
+- Section.
+- Student name.
+- Student identifier or email, according to existing UI conventions.
+
+Require a clear confirmation before changing an active appointment.
+
+7.2 CR Appointment Rules
+
+Recommended default:
+
+- One active Primary CR per section.
+- CR must be an eligible, actively enrolled student of that section.
+- The same CR appointment must not be duplicated.
+- A CR appointed in one section does not automatically receive another section's permissions.
+- Admin may revoke or replace the CR independently of teacher assignments and student enrollment.
+- Previous appointment records must remain available as history.
+
+If the institution later needs multiple CRs per section, the data model should be extendable, but implement one active Primary CR by default unless the existing application already supports a different policy.
+
+7.3 CR Portal Integration
+
+Integrate with the existing CR Portal and role system.
+
+Preserve the existing requirement that a student who is appointed as CR keeps their normal Student Portal.
+
+The CR account must have:
+
+- Normal Student Portal access.
+- A clearly visible CR Panel entry/button in the existing Student Portal navigation.
+- Access to the assigned section's authorized CR functionality.
+
+The CR Panel must derive its permissions from the active section CR appointment.
+
+Do not grant a general global CR permission that unlocks every section.
+
+CR must only be able to:
+
+- View eligible student records within their assigned section.
+- Perform existing authorized attendance operations for that section.
+- Access relevant section-specific schedules or data according to current CR permissions.
+- Export the existing permitted attendance records.
+- Perform other existing CR functions within that appointment's scope.
+
+A CR must not access another section by changing a URL, section ID or frontend state.
+
+7.4 CR Revocation and Student Transfer
+
+When Admin revokes a CR appointment:
+
+- Revoke only that appointment.
+- Remove the CR Panel access associated with that section.
+- Preserve the user's student account and Student Portal.
+- Preserve historical attendance and CR appointment history.
+- Do not delete the student's Auth account.
+
+If a student is transferred to another section, revalidate the appointment relationship.
+
+Do not automatically grant CR privileges in the destination section.
+
+Only an authorized Admin appointment can establish a new CR relationship.
+
+---
+
+PART 8 — CENTRAL SUBJECT CATALOGUE
+
+Implement a reusable Subject Catalogue.
+
+Subjects should be reusable academic definitions rather than separately recreated names for every section.
+
+Example catalogue:
+
+- PF Theory
+- PF Lab
+- Mathematics
+- English
+- Physics
+- Management
+
+Master Admin should be able to manage the catalogue through the existing Admin portal.
+
+Supported operations:
+
+- Create subject.
+- Edit subject metadata.
+- Activate or deactivate subject.
+- Search subjects.
+- View where a subject is offered, where supported.
+
+Subject metadata may include:
+
+- Subject name.
+- Subject code.
+- Description.
+- Credit hours, if applicable.
+- Status.
+- Created and updated metadata.
+
+Prevent accidental duplicate subject identities according to the existing academic rules.
+
+Do not hardcode the catalogue in the frontend.
+
+---
+
+PART 9 — SECTION-SPECIFIC SUBJECT OFFERINGS
+
+A subject in the catalogue is not automatically assigned to every class or section.
+
+Create a separate concept:
+
+Section Subject Offering
+
+This represents a subject actually offered in a specific section and academic context.
+
+Example:
+
+- BSSE — Section A — PF Theory
+- BSSE — Section A — Mathematics
+- BSSE — Section B — PF Theory
+- BSSE — Section B — English
+
+Even when two offerings reference the same catalogue subject, they must have separate offering identities.
+
+This is essential because their teacher assignments, invitations, schedules, permissions and academic records may differ.
+
+9.1 Admin: Manage Subjects Within a Section
+
+Navigation example:
+
+Classes → BSSE → Section A → Manage Subjects
+
+Admin should be able to:
+
+- View actual subjects offered in the selected section.
+- Add a subject from the central catalogue.
+- Edit offering-specific metadata.
+- Activate or deactivate an offering.
+- View its assigned teacher.
+- Manage its teacher invitation.
+- View relevant teaching assignment details.
+
+When adding a subject, Admin should select from the real Subject Catalogue.
+
+Creating a section-subject offering must not automatically create a teacher account or grant teacher access.
+
+9.2 Subject Offering Uniqueness
+
+Prevent duplicate active offerings of the same catalogue subject within the same section and academic context unless the existing academic model explicitly supports multiple distinct course instances.
+
+Every offering must have its own stable ID.
+
+All teacher assignment and invitation relationships must reference that offering ID.
+
+Do not rely only on subject name.
+
+---
+
+PART 10 — UNIQUE TEACHER INVITATION FOR EACH SECTION-SUBJECT OFFERING
+
+This part must integrate with the existing Multi-Subject Teaching System.
+
+Each Section Subject Offering must have its own independent teacher invitation.
+
+Example:
+
+Class| Section| Subject| Invitation
+BSSE| A| PF Theory| Invitation A
+BSSE| B| PF Theory| Invitation B
+BSSE| A| Mathematics| Invitation C
+BSSE| C| English| Invitation D
+
+Even when subject names are identical, invitations must remain tied to the exact section-subject offering.
+
+A teacher who redeems the BSSE Section A Mathematics invitation must not receive access to BSSE Section B Mathematics.
+
+10.1 Admin: Generate Invitation
+
+Inside each Section Subject Offering, provide:
+
+Teacher Invitation
+
+Admin should be able to:
+
+- Generate an invitation.
+- View its active status.
+- Set expiration.
+- Configure maximum successful uses.
+- Optionally bind it to a specific teacher email.
+- Revoke it.
+- Regenerate it safely.
+- View redemption history.
+
+Recommended default:
+
+- Single-use.
+- Configurable expiry.
+- Optional email restriction.
+- One primary teacher assignment per offering by default.
+
+If the existing architecture supports multiple/co-teachers, preserve that capability where appropriate, but do not introduce unrestricted multiple teachers accidentally.
+
+Each invitation must clearly display its intended academic destination:
+
+- Institution.
+- Class.
+- Section.
+- Subject.
+- Academic session or batch, where applicable.
+
+Do not show an ambiguous invitation that identifies only the subject name.
+
+10.2 Secure Credential Generation
+
+Invitation credentials must be generated using a cryptographically secure random generator.
+
+Invitation security requirements:
+
+- Invitation code must be sufficiently unpredictable.
+- Invitation password must be independently generated or configured through a secure mechanism.
+- Never store the password in plaintext.
+- Store only an appropriate secure password hash.
+- Use trusted backend verification.
+- Apply rate limiting and abuse protection.
+- Never log credentials or expose them in browser console output.
+- Do not place invitation secrets in URLs.
+- Do not allow frontend code to bypass credential validation.
+- Ensure only authorized Admins can create and revoke invitations.
+
+Use an appropriate modern password-hashing approach available in the existing backend environment.
+
+10.3 Teacher: Add Another Subject
+
+Integrate with the existing Teacher Portal menu option:
+
+Add Another Subject
+
+Do not create a duplicate invitation redemption page if the previous Multi-Subject Teaching implementation already provides one.
+
+Teacher enters:
+
+- Invitation Code.
+- Invitation Password.
+
+After verification, display:
+
+You are joining:
+
+- Class: BSSE
+- Section: A
+- Subject: Mathematics
+
+Show the actual details retrieved from the trusted backend.
+
+Teacher must confirm before redemption is finalized.
+
+10.4 Invitation Redemption
+
+The trusted backend must:
+
+1. Identify the authenticated Firebase UID.
+2. Verify the user's current eligibility for the Teacher role.
+3. Validate the invitation code and password.
+4. Validate expiry and status.
+5. Check remaining redemption allowance.
+6. Apply any teacher email restriction.
+7. Retrieve the authoritative section-subject offering.
+8. Verify that the offering and its parent class/section are active and eligible.
+9. Prevent duplicate active assignments.
+10. Prevent unauthorized assignment ownership.
+11. Atomically consume the invitation and create the teacher assignment.
+12. Record the redemption audit event.
+
+The assignment must reference the exact:
+
+- Teacher UID.
+- Section Subject Offering ID.
+- Class ID.
+- Section ID.
+- Subject ID.
+- Academic scope, where applicable.
+
+The backend must not trust client-supplied subject/class/section values.
+
+Use a Firestore transaction or equivalent atomic backend operation to prevent concurrent redemption and duplicate assignments.
+
+---
+
+PART 11 — MULTI-SUBJECT TEACHER SYSTEM INTEGRATION
+
+The existing Multi-Subject Teaching System must remain intact and be extended to support the new academic structure.
+
+Maintain this architecture:
+
+One Teacher Account → One Teacher Role → Multiple Section-Subject Assignments → One Global Subject Switcher.
+
+Each assignment represents one specific section-subject offering.
+
+A teacher may manage:
+
+- BSSE — Section A — PF Theory
+- BSSE — Section B — Mathematics
+- BSCS — Section A — English
+
+All assignments remain linked to one authenticated teacher UID.
+
+11.1 Global Subject Switcher
+
+The existing Teacher Portal Subject Switcher must display assignments with enough information to distinguish them.
+
+Each option should include:
+
+- Subject.
+- Class.
+- Section.
+- Relevant academic session, where needed.
+
+Example:
+
+Currently Managing:
+
+Physics
+BSSE — Semester 1 — Section A
+
+Switch Subject
+
+The teacher must be able to switch between every valid active assignment without logging in again.
+
+The selection must update the global subject context across all relevant Teacher Portal pages.
+
+11.2 Subject-Level Data Isolation
+
+A teacher must only access data linked to their active section-subject assignments.
+
+For example, a teacher assigned to:
+
+BSSE — Section A — PF Theory
+
+must not automatically access:
+
+BSSE — Section B — PF Theory.
+
+All subject-specific data must be scoped correctly:
+
+- Students.
+- Assignments.
+- Submissions.
+- Documents.
+- Grades.
+- Timetable.
+- Attendance-related teacher operations.
+- Other subject management features.
+
+11.3 Independent Subject Revocation
+
+Preserve the previously specified Smart Subject Revocation behaviour.
+
+If Admin revokes one section-subject assignment:
+
+- Revoke only the selected assignment.
+- Do not revoke the teacher's other assignments.
+- Remove the revoked assignment from the Subject Switcher.
+- Automatically switch to another active assignment if the current one is revoked.
+- Keep the Teacher Portal session active while at least one authorized assignment remains.
+- Do not show a revocation notice while other valid assignments remain.
+- Show the appropriate subject-access revocation state only after the teacher has zero active assignments, unless the entire Teacher role is separately revoked.
+
+Preserve historical academic data.
+
+Revoking an assignment must not delete the section-subject offering, teacher profile, or teacher's unrelated assignments.
+
+---
+
+PART 12 — TEACHER PROFILE IMAGE INTEGRATION
+
+Preserve compatibility with the existing Teacher Profile Image System.
+
+Teacher identity must continue to be resolved by canonical Firebase UID.
+
+When students view a subject, scheduled class or teacher information:
+
+- Display the correctly assigned teacher's name.
+- Display their current profile image where applicable.
+- Resolve the image through the existing Cloudinary-backed profile image service.
+- Do not duplicate image URLs in every section-subject record.
+- Do not use subject names as teacher identity.
+- Preserve the existing student/teacher photo visibility policies.
+
+A teacher assigned to several offerings should use the same current profile image everywhere that teacher is authorized to appear.
+
+Do not break existing Cloudinary upload, update, replacement or image caching functionality.
+
+---
+
+PART 13 — FIRESTORE DATA ARCHITECTURE
+
+Inspect the existing database before introducing or changing collections.
+
+Reuse suitable existing structures.
+
+The following is a conceptual model, not a mandatory replacement for existing collections.
+
+13.1 Academic Classes
+
+"academicClasses/{classId}"
+
+Potential fields:
+
+- name
+- fullName
+- classCode
+- academicSessionId, where applicable
+- status
+- registrationStatus
+- createdAt
+- createdBy
+- updatedAt
+- updatedBy
+- archivedAt
+
+13.2 Sections
+
+"sections/{sectionId}"
+
+Potential fields:
+
+- classId
+- name
+- sectionCode, where applicable
+- academicSessionId, where applicable
+- status
+- registrationStatus
+- createdAt
+- createdBy
+- updatedAt
+- updatedBy
+- archivedAt
+
+13.3 Subject Catalogue
+
+"subjectCatalog/{subjectId}"
+
+Potential fields:
+
+- name
+- code
+- description
+- creditHours, where applicable
+- status
+- createdAt
+- updatedAt
+
+13.4 Section Subject Offerings
+
+"sectionSubjects/{sectionSubjectId}"
+
+Potential fields:
+
+- institutionId
+- classId
+- sectionId
+- subjectId
+- academicSessionId, where applicable
+- status
+- createdAt
+- createdBy
+- updatedAt
+- updatedBy
+
+13.5 Student Enrollments
+
+"studentEnrollments/{enrollmentId}"
+
+Potential fields:
+
+- studentUid
+- institutionId
+- classId
+- sectionId
+- academicSessionId, where applicable
+- status
+- registrationStatus
+- enrolledAt
+- approvedAt
+- approvedBy
+- transferredAt
+- previousEnrollmentId, where applicable
+
+13.6 Section CR Appointments
+
+"sectionCRAppointments/{appointmentId}"
+
+Potential fields:
+
+- studentUid
+- institutionId
+- classId
+- sectionId
+- status
+- appointedAt
+- appointedBy
+- revokedAt
+- revokedBy
+- replacedBy, where applicable
+
+13.7 Teacher Assignments
+
+"teacherAssignments/{assignmentId}"
+
+Potential fields:
+
+- teacherUid
+- institutionId
+- sectionSubjectId
+- classId
+- sectionId
+- subjectId
+- academicSessionId, where applicable
+- status
+- invitationId
+- assignedAt
+- assignedBy
+- revokedAt
+- revokedBy
+
+13.8 Subject Invitations
+
+"subjectInvitations/{invitationId}"
+
+Potential fields:
+
+- institutionId
+- sectionSubjectId
+- classId
+- sectionId
+- subjectId
+- invitationCodeHash
+- invitationPasswordHash
+- boundTeacherEmail, where applicable
+- expiresAt
+- maxUses
+- usedCount
+- status
+- createdAt
+- createdBy
+- revokedAt
+- revokedBy
+
+These fields are illustrative.
+
+Use the existing naming conventions, relationships and collection structure where they are already correct.
+
+Do not blindly duplicate the proposed collections.
+
+13.9 Data Integrity Requirements
+
+- Firebase UID must be canonical user identity.
+- Every section must belong to exactly one class.
+- Every section-subject offering must reference an existing subject and section.
+- Every student enrollment must reference an existing class and section relationship.
+- Every CR appointment must reference an eligible student and an exact section.
+- Every teacher assignment must reference an exact section-subject offering.
+- Every invitation must reference its exact target offering.
+- All critical IDs must be server-validated.
+- Use consistent timestamps.
+- Maintain audit history.
+- Prevent duplicate active relationships.
+- Add required Firestore indexes.
+
+Where practical, enforce important relationship invariants inside trusted backend transactions instead of relying on client-side checks.
+
+---
+
+PART 14 — SECURITY RULES & AUTHORIZATION
+
+This system introduces several independent permission boundaries.
+
+Security must be enforced at every relevant backend operation and Firestore access.
+
+Review the entire existing Security Rules configuration before modifying it.
+
+Do not replace existing rules with permissive authenticated-user access.
+
+14.1 Master Admin
+
+Only an authorized Master Admin may:
+
+- Create or manage academic classes.
+- Create or manage sections.
+- Manage the Subject Catalogue.
+- Create section-subject offerings.
+- Appoint or revoke CRs.
+- Generate or revoke subject invitations.
+- Perform authorized student transfers.
+- Manage related academic configuration.
+
+Verify Admin authorization through the existing authoritative backend and role architecture.
+
+Do not rely solely on frontend route visibility.
+
+14.2 Student
+
+Students may:
+
+- Read classes and sections available for registration.
+- Select a valid class and its valid sections.
+- Read their own enrollment.
+- View their authorized Student Portal information.
+- Access only permitted class and section information.
+- Read the subjects and teachers relevant to their active enrollment.
+
+Students must not:
+
+- Create their own enrollment records through unrestricted direct writes.
+- Assign themselves a CR role.
+- Change their authoritative class or section without an authorized transfer.
+- Read another section's private student information.
+- Create teacher assignments.
+- Redeem Admin-only operations.
+
+Registration-specific read access must expose only safe public academic metadata.
+
+Do not expose private invitations, hashes, administrative notes or internal user information through public queries.
+
+14.3 CR
+
+CR authorization must be checked against the current active CR appointment and enrollment eligibility.
+
+A CR may only operate within the exact assigned section.
+
+Changing a section ID in a request or URL must not provide additional permissions.
+
+14.4 Teacher
+
+Teacher authorization must be based on:
+
+- Authenticated Firebase UID.
+- Current Teacher role.
+- Active teacher assignment.
+- Exact section-subject offering.
+- Institution and academic scope.
+
+A teacher cannot:
+
+- Create their own assignment.
+- Modify assignment ownership.
+- Give themselves a subject.
+- Change their own role.
+- Access other section-subject offerings without an active assignment.
+- Redeem invitations on behalf of another UID.
+- Access another teacher's private information.
+
+The selected Subject Switcher item is a UI preference, not an authorization token.
+
+14.5 Revocation
+
+Revoked appointments and assignments must lose their associated access.
+
+New reads and writes to protected resources must be rejected according to the project's authorization design.
+
+Do not allow stale listeners, cached role snapshots or delayed updates to restore revoked access.
+
+Preserve unrelated permissions for other assignments and roles.
+
+---
+
+PART 15 — ARCHIVE, DEACTIVATION & DATA PRESERVATION
+
+Academic structures often have historical dependencies.
+
+Do not implement destructive deletion as the default.
+
+Use controlled status transitions such as:
+
+- Active
+- Inactive
+- Archived
+
+Where the existing model uses other status names, follow its conventions consistently.
+
+Class Deactivation / Archival
+
+Before archiving a class:
+
+- Check its sections.
+- Check active enrollments.
+- Check subject offerings.
+- Check teacher assignments.
+- Check attendance and academic dependencies.
+- Warn Admin about relevant dependencies.
+- Preserve historical information.
+
+Section Deactivation / Archival
+
+Before archiving a section:
+
+- Check active students.
+- Check CR appointments.
+- Check subject offerings.
+- Check teacher assignments.
+- Check timetable and attendance records.
+
+Preserve historical data.
+
+Subject Offering Deactivation
+
+Deactivating a section-subject offering must prevent new inappropriate teaching access and new operations according to policy.
+
+Preserve:
+
+- Assignments.
+- Submissions.
+- Grades.
+- Documents.
+- Historical timetable.
+- Historical assignment records.
+
+Do not delete the central Subject Catalogue entry merely because one section stops offering it.
+
+Invitation Revocation
+
+Revoking an invitation must not revoke an already redeemed teacher assignment unless Admin explicitly performs that separate operation.
+
+Invitation state and assignment state must be independent.
+
+---
+
+PART 16 — ADMIN USER EXPERIENCE & INTERFACE DESIGN
+
+Create a coherent and professional Academic Management experience.
+
+Follow the existing AWKUM ClassHub design system.
+
+Recommended navigation:
+
+Academic Management
+
+- Classes
+- Subjects
+- CR Management
+
+Inside each class:
+
+- Overview
+- Sections
+
+Inside each section:
+
+- Overview
+- Students
+- CR Management
+- Subjects
+
+Inside each section-subject offering:
+
+- Offering Details
+- Teacher Assignment
+- Invitation Management
+
+Do not make the navigation excessively deep if the current portal uses a more compact pattern.
+
+Use clear breadcrumbs so Admin always knows the current context.
+
+Examples:
+
+Academic Management → Classes → BSSE → Section A → Subjects → PF Theory
+
+UI/UX Requirements
+
+- Professional institutional appearance.
+- Clear hierarchy.
+- Minimal visual noise.
+- Reuse existing components.
+- Responsive desktop and mobile layouts.
+- Accessible dialogs and forms.
+- Meaningful loading, success, empty and error states.
+- Clear confirmation before destructive or permission-changing operations.
+- Search and filter where useful.
+- No fake metrics.
+- No hardcoded sample classes or sections.
+- No excessive decorative cards.
+- No generic AI dashboard redesign.
+- No unnecessary animation.
+
+All controls must perform their real advertised operation.
+
+Do not present disabled or decorative actions as completed features.
+
+---
+
+PART 17 — STUDENT REGISTRATION USER EXPERIENCE
+
+Keep registration simple.
+
+Recommended form sequence:
+
+1. Existing required identity and account fields.
+2. Select Class.
+3. Select Section.
+4. Existing remaining registration fields.
+5. Submit Registration.
+
+Do not overwhelm students with irrelevant academic administration details.
+
+The Class and Section fields must be connected dynamically.
+
+Use dependent loading states that prevent accidental selections from stale data.
+
+Example:
+
+Student selects BSSE.
+
+Application loads only BSSE sections.
+
+Student chooses Section A.
+
+Application retains the exact classId and sectionId for secure backend validation.
+
+The form should clearly communicate when registration is unavailable.
+
+Do not use class and section display names as the sole stored identifiers.
+
+---
+
+PART 18 — REAL-TIME DATA SYNCHRONIZATION
+
+The relevant portals must reflect authorized Firestore changes.
+
+Examples:
+
+- Admin creates a class.
+- Admin adds a section.
+- Admin opens or closes registration.
+- Admin creates a subject offering.
+- Admin appoints a CR.
+- Admin revokes a CR.
+- Admin generates an invitation.
+- Teacher redeems an invitation.
+- Admin revokes a teacher assignment.
+- Student enrollment is transferred.
+
+Requirements:
+
+- Use the existing real-time data architecture appropriately.
+- Avoid unnecessary listeners.
+- Avoid one listener for every small visual component.
+- Unsubscribe from obsolete listeners.
+- Handle stale asynchronous responses.
+- Prevent race conditions.
+- Do not restore revoked records through stale snapshots.
+- Use authoritative server state for permission decisions.
+- Provide appropriate synchronization and error states.
+
+Do not introduce excessive Firestore reads or writes.
+
+---
+
+PART 19 — PERFORMANCE & MAINTAINABILITY
+
+Build this as a maintainable feature rather than a collection of disconnected pages.
+
+Where appropriate, implement or extend reusable services for:
+
+- Academic Class Management.
+- Section Management.
+- Subject Catalogue.
+- Section Subject Offerings.
+- Student Enrollment.
+- CR Appointment Management.
+- Teacher Assignment Management.
+- Invitation Generation and Redemption.
+- Academic Context Resolution.
+
+Use the existing state-management and service architecture.
+
+Do not invent a new global state architecture unnecessarily.
+
+Requirements:
+
+- Strong TypeScript typing where applicable.
+- Reusable validation.
+- Centralized error handling.
+- Correct transaction boundaries.
+- Appropriate Firestore indexes.
+- Efficient list loading and pagination where needed.
+- No N+1 reads.
+- Correct async cancellation or stale-response protection.
+- Stable identifiers.
+- Minimal dependencies.
+- No unnecessary code duplication.
+
+---
+
+PART 20 — EXISTING DATA COMPATIBILITY & MIGRATION SAFETY
+
+This is a critical requirement.
+
+The existing AWKUM ClassHub may already contain students, classes, subjects, attendance, teacher assignments, CR records and other academic data.
+
+Before changing schemas:
+
+1. Inspect actual existing records and collection structures.
+2. Identify which records already have valid class and section relationships.
+3. Identify legacy records that lack a section relationship.
+4. Determine whether current class and subject structures can be extended safely.
+5. Prepare a backward-compatible migration plan if required.
+
+Do not invent section assignments for existing students.
+
+Do not automatically place all existing students into Section A or any other section.
+
+Do not overwrite existing class/subject relationships.
+
+Do not delete historical data.
+
+Where legacy records lack sufficient information, preserve them and create an Admin-reviewable reconciliation path instead of guessing.
+
+Do not execute destructive migration against production data during development.
+
+Any migration must be idempotent, documented and testable on a safe environment.
+
+---
+
+PART 21 — TESTING & ACCEPTANCE CRITERIA
+
+Do not stop after creating UI components.
+
+Test the complete connected workflow.
+
+Use Firebase Emulator and the existing test infrastructure where available.
+
+Test A — Create Academic Class
+
+Admin creates BSSE.
+
+Expected:
+
+- Class is persisted in Firestore.
+- It appears in Admin's Classes list.
+- It is available for student registration only when its registration settings allow it.
+
+Test B — Create Multiple Sections
+
+Admin adds Sections A, B and C under BSSE.
+
+Expected:
+
+- All sections reference the exact BSSE class ID.
+- They appear only under BSSE.
+- Duplicate identities are prevented appropriately.
+
+Test C — Dynamic Registration
+
+Student selects BSSE.
+
+Expected:
+
+- Only BSSE's active and registration-available sections appear.
+
+Student selects BSCS instead.
+
+Expected:
+
+- Previously selected BSSE section is cleared.
+- Only BSCS sections appear.
+
+Test D — No Sections Available
+
+Student selects a class that has no eligible sections.
+
+Expected:
+
+- Registration cannot complete without a valid section.
+- A clear unavailable message appears.
+
+Test E — Student Registration Integrity
+
+Student registers for BSSE, Section A.
+
+Expected:
+
+- Backend verifies class-section relationship.
+- An enrollment is created against the correct authenticated UID, class ID and section ID.
+- Student Portal resolves the correct academic context.
+
+Test F — Unauthorized Enrollment Manipulation
+
+Student manually changes the class or section ID in a request.
+
+Expected:
+
+- Backend rejects invalid or unauthorized relationships.
+
+Test G — Independent CR Appointments
+
+Admin appoints Ali as CR of BSSE Section A and Ahmed as CR of BSSE Section B.
+
+Expected:
+
+- Each appointment is independent.
+- Both CRs can access only their assigned sections.
+- Existing Student Portal access remains intact.
+
+Test H — CR Revocation
+
+Admin revokes the CR appointment in Section A.
+
+Expected:
+
+- Only that section-specific appointment is revoked.
+- CR Panel access for that appointment disappears.
+- The student's Student Portal remains accessible.
+- Section B's CR appointment remains unchanged.
+
+Test I — Central Subject Catalogue
+
+Admin creates PF Theory in the catalogue.
+
+Expected:
+
+- It becomes available for section offerings.
+- No teacher assignment is created automatically.
+
+Test J — Section Subject Isolation
+
+Admin adds PF Theory to BSSE Section A and Section B.
+
+Expected:
+
+- Two independent section-subject offerings exist.
+- Their assignments and permissions remain separate.
+
+Test K — Unique Invitation Redemption
+
+Admin generates an invitation for BSSE Section A PF Theory.
+
+A teacher redeems it.
+
+Expected:
+
+- The assignment references the exact section-subject offering.
+- The teacher appears in the appropriate assignment.
+- The global Subject Switcher displays the correct class, section and subject.
+
+Test L — Invitation Isolation
+
+Teacher redeems BSSE Section A PF Theory invitation.
+
+Expected:
+
+- Teacher cannot automatically access BSSE Section B PF Theory.
+- Changing frontend IDs or URLs does not grant access.
+
+Test M — Multiple Section-Subject Assignments
+
+Teacher joins:
+
+- BSSE Section A PF Theory.
+- BSSE Section B Mathematics.
+- BSCS Section A English.
+
+Expected:
+
+- All are available through one Teacher Portal account.
+- Global Subject Switcher distinguishes all three assignments.
+- Data remains isolated.
+
+Test N — Independent Assignment Revocation
+
+Admin revokes only BSSE Section A PF Theory.
+
+Expected:
+
+- Only that assignment is revoked.
+- The teacher automatically switches to another active assignment if required.
+- No full revocation notice appears while other assignments remain active.
+- Historical records remain intact.
+
+Test O — Zero Active Teacher Assignments
+
+Admin revokes the teacher's last active assignment.
+
+Expected:
+
+- Appropriate subject-access revocation state appears.
+- Teacher profile and historical records remain preserved.
+- This operation does not automatically delete the Firebase Auth account.
+
+Test P — Archive Safety
+
+Admin attempts to archive a section with historical academic records.
+
+Expected:
+
+- Dependencies are checked.
+- Destructive hard deletion is not performed.
+- Historical information remains accessible according to permissions.
+
+Test Q — Existing Portal Regression
+
+Test:
+
+- Master Admin portal.
+- Student Portal.
+- Teacher Portal.
+- CR Panel.
+- Attendance.
+- Assignment creation.
+- Submissions.
+- Timetable.
+- Documents.
+- Teacher profile images.
+- Student profile images.
+- Existing invitation redemption.
+- Existing role revocation.
+
+Expected:
+
+- Existing functionality continues working.
+- No accidental role escalation.
+- No incorrect section or subject access.
+
+Test R — Concurrency and Reliability
+
+Test simultaneous:
+
+- Section creation.
+- Invitation redemption.
+- CR appointment changes.
+- Teacher assignment revocation.
+- Student registration attempts.
+
+Expected:
+
+- Transactions preserve relationship integrity.
+- Duplicate records are prevented.
+- Errors do not produce false success states.
+- Stale responses do not restore outdated UI state.
+
+Also execute:
+
+- TypeScript checks.
+- Lint checks.
+- Production build.
+- Unit tests.
+- Integration tests.
+- Firebase Emulator Security Rules tests.
+- Relevant backend transaction tests.
+
+Fix errors introduced by the implementation.
+
+Do not claim a test passed unless it actually ran.
+
+---
+
+PART 22 — DOCUMENTATION
+
+Update the existing technical documentation.
+
+Document:
+
+1. Academic class architecture.
+2. Section architecture and class relationships.
+3. Dynamic registration workflow.
+4. Student enrollment data model.
+5. CR appointment model and section permissions.
+6. Central Subject Catalogue.
+7. Section Subject Offering architecture.
+8. Teacher invitation lifecycle.
+9. Teacher assignment relationships.
+10. Subject Switcher integration.
+11. Subject-specific revocation behaviour.
+12. Firestore indexes.
+13. Security Rules and backend authorization.
+14. Migration requirements.
+15. Testing and deployment prerequisites.
+
+Do not create duplicate documentation files if equivalent documentation already exists.
+
+Keep the architecture and actual implementation synchronized.
+
+---
+
+PART 23 — IMPLEMENTATION ORDER
+
+Implement in a dependency-aware sequence.
+
+Recommended sequence:
+
+Phase 1 — Architecture and Data Foundation
+
+- Inspect existing schema.
+- Define compatible class and section models.
+- Establish required relationships.
+- Implement backend validation and Security Rules.
+
+Phase 2 — Admin Academic Structure
+
+- Classes Management.
+- Sections Management.
+- Class details and section navigation.
+
+Phase 3 — Student Registration
+
+- Dynamic class selection.
+- Dependent section selection.
+- Secure enrollment creation.
+- Student Portal academic context.
+
+Phase 4 — Section CR Management
+
+- CR appointment interface.
+- Eligibility validation.
+- Section-scoped permissions.
+- Existing CR Panel integration.
+
+Phase 5 — Subject Catalogue and Offerings
+
+- Central Subject Catalogue.
+- Section-specific subject offerings.
+- Independent offering management.
+
+Phase 6 — Teacher Invitations
+
+- Unique invitations per offering.
+- Secure redemption.
+- Teacher assignment creation.
+
+Phase 7 — Existing Teacher System Integration
+
+- Global Subject Switcher.
+- Section-aware assignment context.
+- Automatic fallback and independent revocation.
+- Existing teacher profile identity and image integration.
+
+Phase 8 — Verification
+
+- Security tests.
+- Relationship integrity tests.
+- Complete portal regression tests.
+- Documentation.
+- Actual implementation report.
+
+Do not treat these phases as independent isolated systems. Each phase must use the same authoritative data model and backend relationships.
+
+You may adjust the order when the existing project architecture requires it, but preserve the dependency order and verify each integration.
+
+---
+
+PART 24 — FINAL IMPLEMENTATION REPORT
+
+When implementation is complete, provide a technically accurate report containing:
+
+1. Existing architecture inspected.
+2. Academic class management implemented.
+3. Section management implemented.
+4. Dynamic Student Registration implemented.
+5. Student enrollment relationships implemented.
+6. Section-wise CR management implemented.
+7. Subject Catalogue and section-subject offerings implemented.
+8. Unique teacher invitation workflow implemented.
+9. Multi-Subject Teacher integration completed.
+10. Global Subject Switcher integration completed.
+11. Assignment revocation and automatic fallback preserved or updated.
+12. Firestore schema and index changes.
+13. Backend operations and Security Rules changes.
+14. Existing files modified and new files created.
+15. Tests actually executed and their results.
+16. Migration requirements.
+17. Required Firebase Functions, indexes or configuration deployment steps.
+18. Any unresolved blocker or limitation.
+
+Clearly distinguish:
+
+- Implemented locally.
+- Tested successfully.
+- Requires Firebase deployment.
+- Requires data migration.
+- Not implemented or blocked.
+
+Never claim that a feature is production-ready if its backend, security rules or required Firebase deployment has not been verified.
+
+---
+
+FINAL EXECUTION INSTRUCTION
+
+Implement the complete Academic Structure Management System inside the EXISTING AWKUM ClassHub project.
+
+Do not merely prepare a plan, create screenshots, or provide sample code.
+
+Inspect the actual application, extend its current architecture, implement the Firestore data relationships, connect real Admin workflows, update the existing registration process, implement section-specific CR appointments, establish section-subject offerings, and connect secure teacher invitations to the existing Multi-Subject Teaching System.
+
+Preserve all existing student, teacher, CR and Master Admin functionality.
+
+Do not introduce fake records or hardcoded academic options.
+
+Do not perform destructive production migrations or deploy without authorization.
+
+THE FINAL EXPECTED WORKFLOW:
+
+1. Master Admin creates an academic class such as BSSE.
+2. Master Admin opens BSSE and creates as many sections as required.
+3. Active classes automatically become available on the Student Registration page.
+4. When a student selects BSSE, only BSSE's available sections appear.
+5. Student selects a section and registers into that exact class-section relationship.
+6. Master Admin appoints an independent CR for each section.
+7. Master Admin manages subjects through a central catalogue and adds independent subject offerings inside each section.
+8. Every section-subject offering receives its own unique teacher invitation credentials.
+9. Teacher redeems the invitation through the existing Teacher Portal and becomes authorized for that exact section-subject offering.
+10. The teacher manages all authorized assignments through one account and the existing Global Subject Switcher.
+11. Admin can independently revoke any CR appointment or teacher assignment without damaging unrelated sections, subjects, accounts or historical academic data.
+
+The result must be one unified, secure and scalable academic management architecture — not a collection of disconnected features.

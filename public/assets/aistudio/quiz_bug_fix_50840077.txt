@@ -1,0 +1,1045 @@
+CRITICAL BUG FIX & IMPLEMENTATION TASK
+
+AWKUM ClassHub — Firestore 403 Permission Errors in Quiz Management and Temporary Student Assistant Submission
+
+Act as a senior Firebase engineering and application debugging team consisting of:
+
+- Senior Firebase / Firestore Engineer
+- Backend and Cloud Functions Engineer
+- Authentication and Authorization Engineer
+- Firestore Security Rules Specialist
+- Frontend Engineer
+- Database Architect
+- Application Security Engineer
+- QA and Testing Engineer
+
+Your task is to identify, reproduce, diagnose, fix, and thoroughly verify two critical Firestore permission errors affecting the existing AWKUM ClassHub Quiz Management System.
+
+This is an urgent bug-fixing task involving actual application functionality.
+
+Do not merely explain the errors, suggest possible solutions, or modify the frontend to hide them.
+
+Inspect the actual codebase, identify the exact root causes, implement the appropriate fixes, and verify that both workflows work correctly.
+
+---
+
+PART 1 — EXACT BUGS TO INVESTIGATE
+
+There are currently TWO separate failures.
+
+BUG 1 — TEACHER CANNOT OPEN THE QUIZ SECTION
+
+When an authorized teacher opens:
+
+Teacher Portal → Quizzes
+
+The application displays:
+
+"Firestore list failed (403):"
+
+{
+  "error": {
+    "code": 403,
+    "message": "Missing or insufficient permissions.",
+    "status": "PERMISSION_DENIED"
+  }
+}
+
+Expected behaviour:
+
+- An authenticated authorized teacher opens the Quiz section.
+- The application retrieves quizzes belonging to the teacher's authorized section-subject assignments.
+- The teacher sees their actual created quizzes.
+- The teacher can create a new quiz if the selected assignment is active.
+- The teacher must not receive a Firestore permission error when accessing their own authorized Quiz Management data.
+
+The failure occurs while attempting to list or retrieve quiz records.
+
+Investigate the actual Firestore query and authorization path instead of assuming that the Rules are correct.
+
+BUG 2 — STUDENT ASSISTANT CANNOT SUBMIT MARKS TO TEACHER
+
+The existing workflow is:
+
+1. Teacher creates a quiz.
+2. Teacher selects an eligible student as a temporary Quiz Mark Entry Assistant.
+3. The selected student receives "Manage Quiz" in their Student Portal hamburger menu.
+4. Student opens the assigned quiz.
+5. Student enters marks for the quiz roster.
+6. Student clicks Submit Marks.
+7. The application attempts to save the submitted marks and update the assistant task.
+8. Firestore rejects the write.
+
+The application displays:
+
+"Firestore write failed (403):"
+
+{
+  "error": {
+    "code": 403,
+    "message": "Missing or insufficient permissions.",
+    "status": "PERMISSION_DENIED"
+  }
+}
+
+Expected behaviour:
+
+- The authorized assistant can submit marks for the exact assigned quiz.
+- The backend validates the active temporary task.
+- Valid marks are saved against the correct quiz and student records.
+- The assistant task changes to Submitted.
+- The teacher receives the submission in their Quiz Dashboard.
+- The student's temporary Manage Quiz access is removed.
+- The assistant's permanent Student or CR role remains unchanged.
+- The teacher can review, correct and finalize the marks.
+
+Important: Fixing the teacher's quiz list permission does not automatically fix assistant submission. Diagnose and test these two operations separately.
+
+---
+
+PART 2 — CRITICAL INSTRUCTION: RULES ARE ALREADY DEPLOYED
+
+The latest Firestore Security Rules have already been deployed to Firebase, but both errors continue.
+
+Do not assume that simply redeploying the same rules will resolve the problem.
+
+Do not blindly add unrestricted read/write permissions.
+
+Do not replace the existing Rules with:
+
+"allow read, write: if request.auth != null;"
+
+Do not add a broad wildcard permission for all authenticated users.
+
+Do not disable authentication or authorization to make the errors disappear.
+
+Instead, determine exactly why the currently deployed Rules reject these operations.
+
+Investigate all of the following possibilities:
+
+1. Incorrect collection paths.
+2. Incorrect nested collection paths.
+3. Rules missing for the actual collection or subcollection being accessed.
+4. Rules referencing incorrect field names.
+5. Rules expecting a different document schema from the actual data.
+6. Teacher UID mismatch.
+7. Incorrect ownership fields.
+8. Incorrect "sectionSubjectOfferingId" relationships.
+9. Incorrect teacher role lookup.
+10. Stale or incorrectly loaded Firebase Authentication state.
+11. Firestore queries that do not satisfy the deployed Security Rules.
+12. Querying an unauthorized collection instead of the intended teacher-scoped collection.
+13. Student assistant writes being blocked because only teachers are currently authorized.
+14. Incorrect task ownership or helper UID validation.
+15. Missing authorization checks for task-specific updates.
+16. A Firestore batch or transaction containing one unauthorized write, causing the complete operation to fail.
+17. App code using a different Firebase project than the project receiving the Rules deployment.
+18. Backend operations running under an incorrect or missing authenticated context.
+19. A mismatch between Firebase SDK operations and Firestore REST API requests.
+20. Incorrect production/staging Firebase configuration.
+21. Incorrect custom claims or role synchronization.
+22. Incorrect handling of server timestamps, document creation or update validation.
+
+These are diagnostic possibilities, not assumed root causes.
+
+Inspect actual implementation and identify the exact cause of each 403.
+
+---
+
+PART 3 — FIRST DIAGNOSTIC PHASE: TRACE THE ACTUAL FAILED OPERATIONS
+
+Before editing Security Rules, locate the exact frontend and backend code responsible for both failures.
+
+3.1 Teacher Quiz List Failure
+
+Find:
+
+- Teacher Quiz page component.
+- Quiz list service or Firestore repository.
+- Actual query function.
+- Collection path.
+- Query filters.
+- OrderBy operations.
+- Pagination logic.
+- Authentication state dependency.
+- Role and assignment lookup.
+- Firestore Security Rules matching the queried path.
+
+Determine:
+
+- Which collection is being listed?
+- Is it a root collection or subcollection?
+- What is the actual document schema?
+- Which UID is being used?
+- Is the query filtered using the authenticated teacher UID?
+- Is it filtered by active assignment?
+- Does the query contain the required academic scope?
+- Does its actual query satisfy the deployed Security Rules?
+
+Trace the entire operation from the UI action to the Firestore request.
+
+Do not assume that the intended query matches the actual runtime query.
+
+3.2 Assistant Submission Failure
+
+Find:
+
+- Student Portal Manage Quiz page.
+- Active temporary task retrieval.
+- Assistant marks-entry service.
+- Save Draft operation.
+- Submit Marks handler.
+- Quiz result write function.
+- Assistant task update function.
+- Final submission transaction or batch.
+- Firestore Security Rules for every affected document path.
+
+Identify every individual Firestore operation performed during submission.
+
+For example:
+
+1. Reading the assistant task.
+2. Reading the quiz.
+3. Reading the quiz roster.
+4. Updating individual result records.
+5. Updating the task status.
+6. Updating quiz marking status.
+7. Recording submission metadata.
+8. Creating an audit record.
+
+Determine exactly which operation is rejected.
+
+Do not assume the final task update is the only failing write.
+
+If the submission uses "writeBatch", "runTransaction", or multiple parallel operations, inspect all participating document paths.
+
+One denied write may cause the whole batch or transaction to fail.
+
+Build a precise operation-to-rule diagnostic map.
+
+---
+
+PART 4 — VERIFY FIREBASE PROJECT AND RULES ALIGNMENT
+
+This step is mandatory because the latest Rules have already been deployed.
+
+Inspect:
+
+- Firebase project ID in the application.
+- Firebase configuration.
+- Environment variables.
+- Build configuration.
+- Firebase CLI project aliases, where available.
+- Active Firebase deployment target.
+- Firestore database instance.
+- Rules file actually included in deployment.
+- Actual match paths in the currently deployed Rules.
+- Whether development and production configurations differ.
+
+Verify that the application and deployed Rules are targeting the same Firebase project and Firestore database.
+
+If the Firebase CLI is available and authorized, inspect the active deployment configuration and use the appropriate Firebase Rules deployment commands only when necessary and authorized.
+
+Do not modify the wrong Firebase project.
+
+Do not claim that deployed Rules were inspected through Firebase Console or CLI unless the verification was actually performed.
+
+If deployed Rules cannot be retrieved in the current environment, explicitly report that limitation and compare the available local Rules with the confirmed deployment configuration where possible.
+
+Authentication verification
+
+Inspect whether all relevant Firestore requests execute with a valid Firebase authenticated session.
+
+If Firebase Firestore SDK is used:
+
+- Verify "auth.currentUser" is available.
+- Verify the authenticated UID is correct.
+- Verify listeners run after authentication initialization.
+- Verify auth state changes correctly.
+- Verify the application does not use stale user objects.
+
+If Firestore REST API is used:
+
+- Verify the request includes the appropriate fresh Firebase Authentication ID token.
+- Verify the token belongs to the currently authenticated user.
+- Do not rely on the Firebase API key as user authentication.
+- Do not send an expired or incorrect token.
+- Do not log or expose ID tokens.
+
+If backend Cloud Functions or server-side services are used:
+
+- Verify the callable/request authentication context.
+- Verify the actual authenticated UID.
+- Inspect the server service account and required IAM permissions where relevant.
+- Distinguish Firestore Security Rules failures from backend IAM or service authentication failures.
+
+Do not treat every HTTP 403 as the same failure without examining its origin.
+
+---
+
+PART 5 — FIX BUG 1: TEACHER QUIZ LIST AUTHORIZATION
+
+The teacher must be able to list and retrieve quizzes that belong to their current authorized academic assignments.
+
+Preserve the Multi-Subject Teaching architecture.
+
+A teacher has:
+
+- One Firebase UID.
+- One Teacher role.
+- Multiple independent active section-subject assignments.
+- One Teacher Portal.
+- One Global Subject Switcher.
+
+Quiz ownership and access must be resolved through the exact section-subject offering and teacher assignment.
+
+5.1 Correct ownership relationship
+
+Inspect the actual quiz document schema.
+
+Verify which authoritative fields identify:
+
+- Quiz owner.
+- Teacher UID.
+- Institution.
+- Class.
+- Section.
+- Subject.
+- Section Subject Offering ID.
+- Creation date.
+- Quiz status.
+
+The teacher's access must be verified against the authenticated UID and current active assignment.
+
+If the quiz record currently uses one ownership field while Rules expect another, reconcile the actual schema safely.
+
+Do not simply add arbitrary fields to make the query pass.
+
+Update the authoritative service, schema, write logic and Rules consistently.
+
+5.2 Firestore list/query authorization
+
+This is particularly important.
+
+Firestore Security Rules do not act as filters that remove unauthorized query results.
+
+A query must be structured so the Rules can determine that every potentially returned document is authorized.
+
+Inspect whether the current query lists all quizzes and attempts to filter results in frontend code.
+
+That approach must be replaced if it cannot satisfy the required authorization.
+
+Use the correct secure query design, such as:
+
+- Query only quizzes associated with the authenticated teacher UID and authorized assignments.
+- Query a safe teacher-specific collection where the existing schema supports it.
+- Query using the exact assignment relationships and necessary constraints.
+- Or retrieve a trusted backend-generated teacher quiz projection if direct queries cannot safely express the authorization model.
+
+Do not read the entire institution's quiz collection and filter results in JavaScript.
+
+Do not expand access to all teachers or students merely to fix the list error.
+
+5.3 Multi-assignment query behaviour
+
+The teacher may manage the same subject across different classes and sections.
+
+The Quiz page must correctly resolve quizzes for:
+
+- The currently selected assignment.
+- Other active assignments according to the existing Quiz Dashboard navigation and scope.
+- Historical quizzes that the teacher remains authorized to view.
+
+For current-assignment filtering, use the exact active "sectionSubjectOfferingId".
+
+Do not query using subject name or code alone.
+
+Do not mix identical subjects from different sections.
+
+If the current UI lists quizzes across multiple assignments, enforce access for every returned record.
+
+5.4 Teacher list operations
+
+After fixing permissions, verify:
+
+- Opening Quizzes.
+- Loading quiz list.
+- Opening an individual quiz.
+- Loading its roster.
+- Viewing marking progress.
+- Opening teacher review.
+- Loading assistant information.
+- Accessing finalized results.
+
+All actual operations must remain scoped to authorized quiz records.
+
+---
+
+PART 6 — FIX BUG 2: STUDENT ASSISTANT SUBMISSION AUTHORIZATION
+
+The student assistant must be able to submit marks through a narrowly scoped temporary permission.
+
+However, the assistant must not receive permanent teacher access.
+
+The existing temporary task-based permission architecture must remain intact.
+
+6.1 Verify the task authorization model
+
+Inspect the actual temporary task document.
+
+Verify:
+
+- Task ID.
+- Quiz ID.
+- Teacher UID.
+- Helper UID.
+- Institution ID.
+- Class ID.
+- Section ID.
+- Subject ID.
+- Section Subject Offering ID.
+- Task status.
+- Assigned timestamp.
+- Expiration timestamp.
+- Submission timestamp.
+- Revocation timestamp.
+
+Verify that these actual field names match the Firestore Rules and frontend/backend implementation.
+
+Do not assume they are consistent.
+
+Identify any spelling, naming, type or path mismatch.
+
+6.2 Assistant identity validation
+
+The backend must derive the helper UID from the authenticated Firebase request.
+
+Do not trust a helper UID supplied by the frontend.
+
+The backend must verify:
+
+1. The user is authenticated.
+2. The authenticated UID matches the assigned helper UID.
+3. The task belongs to the requested quiz.
+4. The task belongs to the correct teacher.
+5. The task is Active.
+6. The task has not expired.
+7. The task has not been revoked.
+8. The quiz is not finalized or archived.
+9. The quiz belongs to the expected academic offering.
+10. The requested student results belong to the quiz's authoritative roster.
+11. The assistant is not modifying their own result.
+12. Each submitted mark is within valid limits.
+
+6.3 Preferred architecture: secure backend submission
+
+Inspect the existing application architecture and prefer a trusted backend submission operation if direct student writes cannot be securely expressed through Firestore Rules.
+
+A suitable logical operation could be:
+
+"submitQuizMarkEntryTask"
+
+This operation must:
+
+1. Verify Firebase authentication.
+2. Derive the helper UID.
+3. Retrieve the current task.
+4. Verify its ownership and active state.
+5. Verify expiry and revocation.
+6. Retrieve the authoritative quiz.
+7. Verify the quiz is still editable.
+8. Retrieve the quiz roster.
+9. Validate each submitted result.
+10. Verify that the result belongs to the exact roster.
+11. Reject the helper's own result.
+12. Preserve existing teacher-entered marks.
+13. Reject unauthorized overwrites.
+14. Save valid assistant results.
+15. Record the helper UID and entry method.
+16. Mark the task Submitted.
+17. Record submittedAt using a server timestamp.
+18. Update the quiz workflow status to Awaiting Teacher Review.
+19. Record an audit event.
+20. Return the authoritative submission result.
+
+Use a Firestore transaction or safe batch/chunked processing according to roster size and data volume.
+
+Ensure the operation is idempotent.
+
+A repeated request after a successful submission must not duplicate marks or reactivate the task.
+
+6.4 Important Admin SDK consideration
+
+If Cloud Functions or a trusted server uses the Firebase Admin SDK, remember that Admin SDK operations bypass Firestore Security Rules.
+
+Therefore, every permission check must be implemented explicitly inside the trusted backend.
+
+Do not assume that calling Admin SDK automatically makes the operation secure.
+
+Do not create a callable endpoint that accepts arbitrary student UIDs, quiz IDs or section IDs without validating all relationships.
+
+6.5 If direct Firestore writes are retained
+
+Only retain direct client-side writes if the existing architecture supports a secure, narrowly scoped rule implementation.
+
+Rules must independently verify:
+
+- Authenticated helper UID.
+- Active task.
+- Unexpired task.
+- Correct quiz relationship.
+- Correct offering/class/section relationship.
+- Exact roster membership.
+- Allowed result fields only.
+- Valid mark values.
+- No self-mark modification.
+- No teacher-owned result overwrite.
+- No finalized quiz modification.
+
+Use appropriate "request.resource.data.diff(resource.data).affectedKeys().hasOnly(...)" validation.
+
+Do not grant general student write permission to the quiz result collection.
+
+Do not allow assistants to modify:
+
+- Quiz name.
+- Total marks.
+- Class.
+- Section.
+- Subject.
+- Teacher UID.
+- Quiz ownership.
+- Finalization status.
+- Result publication status.
+
+The student must only receive the authority to perform the specific allowed mark-entry operation.
+
+---
+
+PART 7 — IDENTIFY AND FIX THE SUBMISSION TRANSACTION FAILURE
+
+The current Submit Marks button may perform multiple writes.
+
+Inspect the exact implementation.
+
+Determine whether it updates:
+
+- Individual quiz result documents.
+- The temporary task document.
+- The quiz document.
+- Submission metadata.
+- Audit logs.
+- Entry progress counters.
+
+If any single operation in a batch is unauthorized, the entire batch may fail.
+
+Fix the actual denied operation rather than weakening all writes.
+
+If the current client writes directly to multiple collections, consider moving the entire submission flow into a trusted backend operation so validation and state changes are coordinated.
+
+For large rosters, implement a safe submission strategy:
+
+- Validate all records before writing.
+- Use deterministic result document identities.
+- Use controlled chunks if the batch exceeds Firestore write limits.
+- Use an operation ID or idempotency key.
+- Track operation progress safely.
+- Ensure the task is not marked Submitted before all required valid marks have been saved.
+- Prevent incomplete submissions from falsely appearing successful.
+- Make failed operations safely retryable.
+
+If a chunked write partially succeeds, the retry must not overwrite teacher marks, duplicate results or double-submit the task.
+
+The teacher should never see a false Awaiting Review status if the actual submission is incomplete.
+
+---
+
+PART 8 — REPAIR FIRESTORE SECURITY RULES
+
+Inspect the entire current "firestore.rules" file.
+
+Do not patch only the visible error message.
+
+Map actual application operations to their required rules.
+
+Create an authorization matrix such as:
+
+Operation| Teacher| Assigned Student Assistant| Unrelated Student
+List authorized quizzes| Allowed| Denied| Denied
+View authorized quiz| Allowed| Task-limited| Denied
+View authorized roster| Allowed| Task-limited| Denied
+Enter teacher marks| Allowed| Denied| Denied
+Enter assistant marks| Teacher authority| Task-limited| Denied
+Submit assistant task| Teacher authority| Own active task only| Denied
+Finalize results| Allowed| Denied| Denied
+Reopen finalized quiz| Authorized teacher| Denied| Denied
+Export full results| Authorized teacher| Denied| Denied
+
+This matrix must reflect the actual existing permission architecture.
+
+Rules implementation requirements
+
+- Preserve all existing working rules.
+- Use specific collection paths.
+- Avoid broad wildcards that unintentionally grant access.
+- Validate ownership.
+- Validate active teacher assignment.
+- Validate section-subject relationships.
+- Validate task ownership and status.
+- Validate document fields.
+- Restrict permitted field changes.
+- Protect finalized records.
+- Preserve CR and ordinary Student restrictions.
+- Do not expose all quiz results to assistants.
+
+If a trusted backend submission architecture is implemented, ensure the corresponding frontend cannot bypass it through direct writes.
+
+The Firestore Rules must reject direct unauthorized assistant writes while the trusted backend performs the validated submission.
+
+Do not leave an insecure alternative write path active.
+
+---
+
+PART 9 — FIRESTORE DATA SCHEMA CONSISTENCY
+
+Inspect actual quiz, result and temporary task records.
+
+Compare every field used in:
+
+1. Quiz creation.
+2. Quiz listing.
+3. Quiz detail retrieval.
+4. Assistant task creation.
+5. Assistant task retrieval.
+6. Marks saving.
+7. Assistant submission.
+8. Teacher review.
+9. Finalization.
+10. PDF and image export.
+
+Ensure frontend, backend and Rules use consistent field names, types, document paths and relationships.
+
+Investigate common mismatches such as:
+
+- "teacherUid" versus "createdBy".
+- "helperUid" versus "studentUid".
+- "sectionSubjectOfferingId" versus "subjectAssignmentId".
+- "quizId" versus a nested document ID.
+- "status" versus "taskStatus".
+- String timestamp versus Firestore Timestamp.
+- Missing nullable fields.
+- Document path versus stored document ID.
+
+These are examples to inspect, not assumptions about the current project.
+
+Do not add redundant fields simply to satisfy one rule if the existing schema has a correct authoritative relationship elsewhere.
+
+Use stable document IDs and server-controlled timestamps.
+
+If the actual schema must change, update all affected services and Rules consistently.
+
+Preserve existing quiz and result records.
+
+Do not reset the Quiz database.
+
+---
+
+PART 10 — FRONTEND ERROR HANDLING
+
+The current application displays raw Firestore permission errors.
+
+Improve error handling after the actual authorization bug has been corrected.
+
+Requirements:
+
+- Keep developer diagnostics useful.
+- Show teachers a clear, professional error message.
+- Show assistants an understandable submission error.
+- Do not expose sensitive internal security details.
+- Do not falsely report success.
+- Do not silently discard unsaved marks.
+- Prevent repeated submissions while a request is processing.
+- Properly restore controls after failure.
+- Allow safe retries where appropriate.
+- Keep current task state synchronized.
+- Preserve locally entered in-memory values until the server confirms persistence.
+
+Do not simply catch and suppress 403 errors.
+
+Do not replace real data with mock data when a request fails.
+
+For diagnostic logging, include useful non-sensitive information such as:
+
+- Operation name.
+- Collection or document path.
+- Authenticated UID where safe for internal logs.
+- Relevant assignment/task identifiers.
+- Failure category.
+- Request correlation ID.
+
+Never log:
+
+- Firebase ID tokens.
+- Invitation passwords.
+- Password hashes.
+- Private credentials.
+- Excessive student personal information.
+
+---
+
+PART 11 — PRESERVE COMPLETE QUIZ WORKFLOW
+
+Both bug fixes must integrate with the existing full Quiz System.
+
+Verify that these functions continue working:
+
+Teacher
+
+- Open Quiz section.
+- List quizzes.
+- Create quiz.
+- Load enrolled student roster.
+- Enter marks.
+- Save drafts.
+- Assign student assistant.
+- Review submitted marks.
+- Correct marks.
+- Finalize results.
+- Automatically assign zero to remaining blank marks.
+- Reopen through authorized correction workflow.
+- Export professional PDF.
+- Export high-resolution result images.
+
+Student assistant
+
+- Receive Manage Quiz.
+- Open exact assigned quiz.
+- Load sanitized permitted roster.
+- Enter marks.
+- Save draft where supported.
+- Submit marks.
+- Lose temporary access after submission.
+
+Ordinary Student and CR
+
+- No unauthorized Quiz Management access.
+- Existing CR Panel permissions remain unchanged.
+- A CR may act as an assistant only when explicitly assigned by an authorized teacher.
+
+Existing role and subject architecture
+
+Preserve:
+
+- One teacher account.
+- Multiple section-subject assignments.
+- Global Subject Switcher.
+- Exact class/section/subject identity.
+- Independent assignment revocation.
+- Automatic subject fallback.
+- Existing student and teacher profile images.
+- Historical quiz results.
+
+---
+
+PART 12 — ROOT-CAUSE VERIFICATION WITH FIREBASE EMULATOR
+
+Testing must reproduce both failures before applying fixes wherever the available environment permits.
+
+Do not treat successful frontend rendering as proof of Firestore authorization.
+
+Use Firebase Emulator and the project's real Security Rules test setup.
+
+Test A — Teacher Quiz List
+
+Set up:
+
+- One authenticated teacher.
+- One active Teacher role.
+- One active section-subject assignment.
+- At least one quiz owned by that authorized teacher.
+
+Expected:
+
+1. Teacher logs in.
+2. Teacher opens Quizzes.
+3. Actual Firestore list query succeeds.
+4. Authorized quizzes are returned.
+5. Unrelated teachers' quizzes remain inaccessible.
+
+Test B — Teacher Multiple Assignments
+
+One teacher has:
+
+- BSSE Section A PF101.
+- BSSE Section B PF101.
+
+Expected:
+
+- Quiz list for each selected assignment loads correctly.
+- Quizzes are separated by offering ID.
+- Same subject code does not create cross-section access.
+
+Test C — Unrelated Teacher
+
+Another teacher attempts to list the first teacher's quizzes.
+
+Expected: Denied.
+
+Test D — Active Assistant Retrieval
+
+An authorized student has an active temporary task.
+
+Expected:
+
+- Their Manage Quiz task loads correctly.
+- They only access the permitted quiz workspace.
+
+Test E — Assistant Submission
+
+Assistant submits valid marks.
+
+Expected:
+
+- All valid permitted writes succeed.
+- Task changes to Submitted.
+- Teacher receives the submission.
+- Manage Quiz disappears.
+
+Test F — Unrelated Student Submission
+
+An unrelated student attempts to submit marks.
+
+Expected: Denied.
+
+Test G — Expired Task
+
+An assistant with an expired task attempts to submit.
+
+Expected: Denied.
+
+Test H — Revoked Task
+
+Teacher revokes the assistant task.
+
+Assistant attempts to submit.
+
+Expected: Denied.
+
+Test I — Wrong Quiz
+
+Assistant attempts to change the quiz ID to another quiz.
+
+Expected: Denied.
+
+Test J — Wrong Student Record
+
+Assistant submits an unauthorized student UID not included in the roster.
+
+Expected: Denied.
+
+Test K — Self-Marking
+
+Assistant attempts to change their own marks.
+
+Expected: Denied.
+
+Test L — Teacher-Owned Result Protection
+
+Teacher has already entered a student's marks.
+
+Assistant attempts to overwrite that result.
+
+Expected:
+
+- Assistant update rejected.
+- Teacher-entered result preserved.
+
+Test M — Finalized Quiz
+
+Assistant or teacher attempts a normal mark update after finalization.
+
+Expected: Denied unless an authorized reopening workflow is completed.
+
+Test N — Partial Submission and Retry
+
+Simulate network failure during submission.
+
+Expected:
+
+- No false success.
+- No duplicate results.
+- Task is not prematurely marked Submitted.
+- Already successful operations can be safely reconciled.
+- Retry completes without overwriting teacher-owned entries.
+
+Test O — Result Privacy
+
+An assistant attempts to list the entire "quizResults" collection.
+
+Expected: Denied.
+
+An assistant accesses their exact authorized submission workspace.
+
+Expected: Only permitted data is available.
+
+Test P — Direct Firestore Bypass
+
+Attempt to bypass the intended backend and directly write protected result fields.
+
+Expected: Denied by Firestore Security Rules.
+
+---
+
+PART 13 — ADDITIONAL TECHNICAL VERIFICATION
+
+After implementation, execute:
+
+- Firestore Rules unit tests.
+- Firebase Authentication integration tests.
+- Teacher Quiz list tests.
+- Student assistant submission tests.
+- Backend authorization tests.
+- Transaction and idempotency tests.
+- Concurrent submission tests.
+- TypeScript checks.
+- Lint checks.
+- Production build.
+- Relevant existing end-to-end tests.
+
+Verify both failures independently:
+
+Teacher list 403 → Fixed and verified.
+
+Assistant submission 403 → Fixed and verified.
+
+Do not report one as fixed merely because the other now works.
+
+Also test that unrelated users continue to receive permission denial where appropriate.
+
+This is an important security regression check.
+
+---
+
+PART 14 — DEPLOYMENT ALIGNMENT
+
+Because the user has already deployed the latest Firestore Rules, do not automatically assume another deployment is needed.
+
+After inspecting the implementation, report whether the fix requires:
+
+- Frontend code changes.
+- Firestore Rules changes.
+- Cloud Functions changes.
+- Firestore index changes.
+- Firebase configuration changes.
+- A backend deployment.
+- A Rules deployment.
+
+If Rules or Functions change:
+
+1. Prepare the exact required deployment files.
+2. Verify the Firebase project target.
+3. Verify the active Firebase configuration.
+4. Provide the exact deployment command.
+5. Do not deploy to production without authorization.
+6. Do not claim deployment success unless it actually occurred.
+
+If the Rules were already correctly deployed and the actual issue was a bad query, stale authentication context or incorrect field/path, fix that real issue instead of unnecessarily changing Rules.
+
+---
+
+PART 15 — FINAL IMPLEMENTATION REPORT
+
+After completing the fix, provide a specific technical report.
+
+Include:
+
+1. Teacher Quiz List 403
+
+- Exact failed query.
+- Exact collection/path.
+- Actual root cause.
+- Why the deployed Rules rejected the operation.
+- Files and services changed.
+- Corrected query and authorization logic.
+- Test result.
+
+2. Assistant Submission 403
+
+- Exact failed write operation.
+- Exact document path or collection.
+- Whether the problem was task authorization, result writes, task status update, batch/transaction logic or another cause.
+- Actual root cause.
+- Files and services changed.
+- Corrected backend and Rules logic.
+- Test result.
+
+3. Security changes
+
+- Rules changed.
+- Backend operations added or modified.
+- Teacher permissions.
+- Student assistant permissions.
+- Unrelated student/CR access restrictions preserved.
+
+4. Verification
+
+- Emulator tests executed.
+- Authorization tests.
+- Transaction tests.
+- TypeScript and lint results.
+- Production build result.
+- Regression tests.
+
+5. Deployment requirements
+
+- Whether new Rules deployment is required.
+- Whether Cloud Function deployment is required.
+- Whether indexes are required.
+- Whether configuration changes are required.
+
+6. Remaining blockers
+
+Clearly report any test or integration that could not be verified.
+
+Do not invent test results.
+
+---
+
+FINAL EXECUTION INSTRUCTION
+
+Fix both Firestore 403 errors at their actual root causes.
+
+Do not simply redeploy the same Rules.
+
+Do not make Firestore publicly readable or writable.
+
+Do not grant every authenticated student permission to write quiz results.
+
+Do not grant the temporary student assistant a permanent Teacher role.
+
+Inspect the actual runtime Firestore paths, queries, authenticated UIDs, collection schemas, role assignments, backend operations and deployed Rules alignment.
+
+Make the teacher's Quiz Management list work using correctly authorized queries.
+
+Make the student assistant's marks submission work through a secure, task-scoped authorization workflow.
+
+Preserve all existing Quiz functionality, academic assignments, Student and CR roles, Teacher Portal, Multi-Subject Teaching, and historical result records.
+
+FINAL SUCCESS CRITERIA:
+
+1. An authorized teacher opens Teacher Portal → Quizzes without the Firestore 403 list error.
+2. The teacher sees only quizzes they are authorized to manage.
+3. The teacher creates and manages quizzes normally.
+4. A teacher can assign an eligible student or CR temporary mark-entry access.
+5. The student receives Manage Quiz in their Student Portal.
+6. The assistant can save and submit valid marks for the exact assigned quiz.
+7. The submission operation succeeds without a Firestore 403 error.
+8. The assistant task becomes Submitted.
+9. The student's temporary Manage Quiz option disappears.
+10. The teacher can review the submitted marks and complete missing entries.
+11. Unrelated students cannot read or modify the quiz results.
+12. Expired, revoked or completed assistant tasks cannot be reused.
+13. Direct unauthorized Firestore writes remain blocked.
+14. The existing automatic zero, teacher finalization, PDF export and image export workflows continue functioning.
+
+Fix the actual authorization and data-flow problem, not merely the error message.

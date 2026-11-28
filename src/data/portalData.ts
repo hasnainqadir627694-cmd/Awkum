@@ -1,5 +1,8 @@
+import type { ProfileImageMetadata } from './adminData';
+
 export interface StudentProfile {
   id: string;
+  uid?: string;
   name: string;
   email: string;
   department: string;
@@ -13,6 +16,7 @@ export interface StudentProfile {
   emergencyContact: string;
   address: string;
   avatarUrl: string;
+  profileImage?: ProfileImageMetadata | null;
   fatherName?: string;
 }
 
@@ -24,6 +28,12 @@ export interface SubjectInfo {
   creditHours: string;
   teacher: string;
   teacherEmail: string;
+  teacherUid?: string;
+  assignedClass?: string;
+  classId?: string;
+  className?: string;
+  sectionId?: string;
+  sectionName?: string;
   room: string;
   iconName: 'code' | 'terminal' | 'monitor' | 'briefcase' | 'book' | 'calculator' | 'atom';
   color: string;
@@ -42,6 +52,8 @@ export interface ScheduleItem {
   day: 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri';
   dateNum: number;
   teacher: string;
+  teacherUid?: string;
+  teacherEmail?: string;
   status: 'upcoming' | 'in-progress' | 'completed';
   startsIn?: string;
 }
@@ -58,6 +70,13 @@ export interface DocumentItem {
   id: string;
   subjectId: string;
   subjectName: string;
+  subjectCode?: string;
+  assignmentId?: string;
+  classId?: string;
+  className?: string;
+  sectionId?: string;
+  sectionName?: string;
+  targetClass?: string;
   title: string;
   category: 'Lecture Notes' | 'Lab Manual' | 'Slides' | 'Past Papers' | 'Lectures' | 'Lab Work' | 'Others' | string;
   fileType: 'pdf' | 'pptx' | 'docx' | 'zip' | 'ppt' | 'doc' | string;
@@ -72,6 +91,8 @@ export interface DocumentItem {
   previewSnippet: string[];
   date?: string;
 }
+
+export type AssignmentSubmissionMode = 'online' | 'physical';
 
 export interface AssignmentItem {
   id: string;
@@ -95,6 +116,17 @@ export interface AssignmentItem {
   voiceInstructionDuration?: number; // duration in seconds
   voiceInstructionDurationFormatted?: string; // e.g. "01:25"
   allowLate?: boolean;
+  /** Submission mode: 'online' (students submit in portal) or 'physical' (hardcopy in class, teacher-controlled) */
+  submissionMode?: AssignmentSubmissionMode;
+  /** Explicit boolean mirror for Firestore security rules & UI checks (defaults to true for legacy assignments) */
+  allowOnlineSubmission?: boolean;
+  /** Optional classroom hand-in note for physical/hardcopy assignments */
+  physicalInstructions?: string;
+  /** True once teacher clicks "Finalize & Publish Results" on a physical assignment */
+  resultsFinalized?: boolean;
+  resultsFinalizedAt?: string;
+  resultsFinalizedBy?: string;
+  resultsFinalizedByUid?: string;
   status: 'todo' | 'submitted' | 'overdue' | 'graded' | 'active' | 'closed';
   submissionDate?: string;
   submittedContent?: string;
@@ -104,9 +136,20 @@ export interface AssignmentItem {
   totalStudents?: number;
   grade?: string | number;
   teacherFeedback?: string;
+  /** Per-student physical submission metadata merged into Student Portal view */
+  submissionType?: AssignmentSubmissionMode;
+  submittedPhysically?: boolean;
+  autoZeroed?: boolean;
+  publishedToStudent?: boolean;
   createdDate?: string;
   teacherEmail?: string;
   teacherUid?: string;
+  subjectCode?: string;
+  assignmentId?: string;
+  classId?: string;
+  className?: string;
+  sectionId?: string;
+  sectionName?: string;
   targetClass?: string;
   isLate?: boolean;
 }
@@ -115,7 +158,7 @@ export interface NotificationItem {
   id: string;
   title: string;
   subject?: string;
-  category: 'Assignments' | 'Uploads' | 'Schedule' | 'Notices';
+  category: 'Assignments' | 'Uploads' | 'Schedule' | 'Cancellations' | 'Notices' | 'Marks' | 'Attendance';
   message: string;
   timestamp: string;
   read: boolean;
@@ -132,11 +175,27 @@ export interface NoticeItem {
   title: string;
   subjectId?: string;
   subjectName?: string;
+  subjectCode?: string;
+  assignmentId?: string;
+  classId?: string;
+  className?: string;
+  sectionId?: string;
+  sectionName?: string;
+  targetClass?: string;
   department: string;
   date: string;
   urgent: boolean;
   content: string;
   postedBy?: string;
+  authorUid?: string;
+  authorName?: string;
+  authorRole?: 'admin' | 'teacher' | 'cr' | 'gr';
+  audienceRoles?: Array<'student' | 'cr' | 'gr' | 'teacher'>;
+  teacherAudienceMode?: 'enrolled_students' | 'students_and_cr' | 'cr_only' | 'gr_only' | 'cr_and_gr_only';
+  targetGender?: 'all' | 'male' | 'female';
+  pinPriority?: 'cr_top' | 'normal';
+  createdAtMs?: number;
+  category?: string;
 }
 
 // Clean initial student baseline for new enrollments
@@ -154,7 +213,8 @@ export const INITIAL_STUDENT: StudentProfile = {
   phone: '',
   emergencyContact: '',
   address: 'Garden Campus, Mardan, Khyber Pakhtunkhwa',
-  avatarUrl: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&q=80&w=400',
+  avatarUrl: '',
+  profileImage: null,
 };
 
 // Dynamic subjects baseline - populated from Master Admin curriculum in Firestore

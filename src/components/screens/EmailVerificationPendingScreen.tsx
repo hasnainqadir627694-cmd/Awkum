@@ -9,7 +9,6 @@ import {
   ShieldCheck,
   Send,
   Clock,
-  Sparkles,
 } from 'lucide-react';
 import { AwkumEmblem } from '../common/AwkumLogo';
 import { auth } from '../../lib/firebase';
@@ -17,8 +16,17 @@ import { sendEmailVerification, signOut } from 'firebase/auth';
 import { AdminUser, UserRole } from '../../data/adminData';
 import { checkEmailVerificationStatus } from '../../lib/authService';
 
+export interface PendingVerificationContext {
+  intent?: 'teacher' | 'student';
+  subjectName?: string;
+  subjectCode?: string;
+  classSectionLabel?: string;
+  academicSession?: string;
+}
+
 interface EmailVerificationPendingScreenProps {
   email: string;
+  pendingContext?: PendingVerificationContext | null;
   onVerificationSuccess?: (user: AdminUser, role: UserRole) => void;
   onVerified?: () => void;
   onSignOut?: () => void;
@@ -27,6 +35,7 @@ interface EmailVerificationPendingScreenProps {
 
 export const EmailVerificationPendingScreen: React.FC<EmailVerificationPendingScreenProps> = ({
   email,
+  pendingContext,
   onVerificationSuccess,
   onVerified,
   onSignOut,
@@ -37,7 +46,10 @@ export const EmailVerificationPendingScreen: React.FC<EmailVerificationPendingSc
   const [resendCooldown, setResendCooldown] = useState(60);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>({
     type: 'info',
-    text: `An official verification link has been sent to ${email}.`,
+    text:
+      pendingContext?.intent === 'teacher'
+        ? `Your subject invitation is reserved. An official verification link has been sent to ${email}.`
+        : `An official verification link has been sent to ${email}.`,
   });
 
   // Cooldown countdown timer
@@ -59,10 +71,15 @@ export const EmailVerificationPendingScreen: React.FC<EmailVerificationPendingSc
         await auth.currentUser.reload();
         if (auth.currentUser.emailVerified) {
           const res = await checkEmailVerificationStatus();
-          if (res.isVerified) {
-            if (onVerified) onVerified();
-            if (onVerificationSuccess && res.user && res.role) {
+          if (res.isVerified && res.error) {
+            setStatusMessage({ type: 'error', text: res.error });
+            return;
+          }
+          if (res.isVerified && res.user && res.role) {
+            if (onVerificationSuccess) {
               onVerificationSuccess(res.user, res.role);
+            } else if (onVerified) {
+              onVerified();
             }
           }
         }
@@ -93,19 +110,35 @@ export const EmailVerificationPendingScreen: React.FC<EmailVerificationPendingSc
       if (auth.currentUser.emailVerified) {
         setStatusMessage({
           type: 'success',
-          text: 'Email verified successfully! Initializing your portal access...',
+          text:
+            pendingContext?.intent === 'teacher'
+              ? 'Email verified! Finalizing your Teacher Portal assignment...'
+              : 'Email verified successfully! Initializing your portal access...',
         });
 
         const res = await checkEmailVerificationStatus();
-        if (res.isVerified) {
+        if (res.isVerified && res.error) {
+          setIsChecking(false);
+          setStatusMessage({
+            type: 'error',
+            text: res.error,
+          });
+          return;
+        }
+        if (res.isVerified && res.user && res.role) {
           setTimeout(() => {
-            if (onVerified) onVerified();
             if (onVerificationSuccess && res.user && res.role) {
               onVerificationSuccess(res.user, res.role);
+            } else if (onVerified) {
+              onVerified();
             }
-          }, 800);
+          }, 500);
         } else {
           setIsChecking(false);
+          setStatusMessage({
+            type: 'error',
+            text: res.error || 'Email verified, but account provisioning could not be completed. Please try again or contact administration.',
+          });
         }
       } else {
         setIsChecking(false);
@@ -209,12 +242,37 @@ export const EmailVerificationPendingScreen: React.FC<EmailVerificationPendingSc
           {/* Heading */}
           <div className="space-y-1.5">
             <h2 className="text-xl sm:text-2xl font-bold text-[#38271C]">
-              Verify Your Email Address
+              {pendingContext?.intent === 'teacher'
+                ? 'Verify Your Faculty Email Address'
+                : 'Verify Your Email Address'}
             </h2>
             <p className="text-xs text-[#806A56] leading-relaxed max-w-sm mx-auto">
-              To protect university academic records and ensure authentic student enrollment, access to AWKUM ClassHub is strictly restricted to verified email accounts.
+              {pendingContext?.intent === 'teacher'
+                ? 'Your subject invitation is reserved for this account. Verify your email to activate your Teacher Portal directly.'
+                : 'To protect university academic records and ensure authentic enrollment, access to AWKUM ClassHub is strictly restricted to verified email accounts.'}
             </p>
           </div>
+
+          {pendingContext?.intent === 'teacher' && (pendingContext.subjectName || pendingContext.subjectCode) && (
+            <div className="p-3 bg-[#FAF4EC] border border-[#E6D8C7] rounded-2xl text-left space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-[#668064]">
+                  Reserved Subject Teacher Assignment
+                </span>
+                {pendingContext.subjectCode && (
+                  <span className="px-2 py-0.5 bg-[#493222] text-[#FFF9F1] font-mono text-[10px] font-bold rounded">
+                    {pendingContext.subjectCode}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs font-bold text-[#38271C]">{pendingContext.subjectName}</p>
+              {pendingContext.classSectionLabel && (
+                <p className="text-[11px] font-semibold text-[#806A56]">
+                  {pendingContext.classSectionLabel}
+                </p>
+              )}
+            </div>
+          )}
 
           {/* Target Email Address Pill */}
           <div className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#F8F0E5] border border-[#E6D8C7] rounded-2xl text-xs font-mono font-semibold text-[#38271C] max-w-full break-all">
@@ -292,9 +350,8 @@ export const EmailVerificationPendingScreen: React.FC<EmailVerificationPendingSc
 
           {/* Quick Troubleshooting Guide */}
           <div className="border-t border-[#E6D8C7] pt-4 text-left space-y-2">
-            <h3 className="text-[11px] font-bold text-[#38271C] flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-              <span>Next Steps:</span>
+            <h3 className="text-[11px] font-bold text-[#38271C]">
+              Next Steps:
             </h3>
             <ul className="text-[11px] text-[#806A56] space-y-1 pl-4 list-disc">
               <li>Open your email inbox and search for <strong>Abdul Wali Khan University</strong> or <strong>Firebase</strong>.</li>

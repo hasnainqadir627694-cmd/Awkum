@@ -40,10 +40,9 @@ export class BrandService {
 
     if (!db) return;
 
-    // Attach real-time listeners on all branding document paths for complete UI parity
+    // Attach real-time listeners on authorized branding document paths
     const docPaths = [
       { collection: 'config', docName: 'branding' },
-      { collection: 'pages', docName: 'branding_settings' },
       { collection: 'branding', docName: 'settings' },
     ];
 

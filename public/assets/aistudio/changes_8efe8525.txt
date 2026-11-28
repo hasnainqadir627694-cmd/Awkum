@@ -1,0 +1,1030 @@
+MASTER IMPLEMENTATION PROMPT — AWKUM CLASSHUB
+
+DASHBOARD FACULTY COUNT FIX + DIRECT TEACHER LOGIN + ROLE ROUTING + PERMANENT REVOCATION EXPERIENCE + LOGIN PERFORMANCE OPTIMIZATION
+
+PRIMARY OBJECTIVE
+
+Perform a complete audit, debugging, and implementation of the existing AWKUM ClassHub authentication, role detection, login routing, teacher authorization, revocation handling, and dashboard faculty statistics.
+
+The current application has several problems:
+
+1. The dashboard displays a fake or inaccurate Faculty counter.
+2. After teacher verification and login, multiple portals temporarily appear before the correct Teacher Portal eventually opens.
+3. Teachers sometimes encounter CR confirmation dialogs, Student Portal screens, or generic Teacher Portal screens before reaching their actual registered subject management portal.
+4. A revoked teacher can be incorrectly routed to Student Portal, effectively changing their role from Teacher to Student.
+5. There is no proper dedicated revoked-teacher login page.
+6. The login process is unnecessarily slow and performs inefficient or repeated role checks.
+7. Any changes must preserve the stability and functionality of the entire website.
+
+The purpose is to establish a single, reliable, server-authoritative authentication and role-routing workflow.
+
+NON-NEGOTIABLE PRINCIPLES
+
+- Firebase Authentication UID is the user's identity.
+- Firestore is the authoritative source for application roles, permissions, subject assignments, and revocation state.
+- A user's portal must be determined before rendering any protected portal.
+- A teacher must open only their actual authorized Teacher Portal.
+- A revoked teacher must never be automatically converted into a Student.
+- An account with a revoked Teacher role must receive the dedicated Teacher Access Revoked screen unless an administrator explicitly establishes a different authorized role through a separate workflow.
+- No fake Faculty counts.
+- No hardcoded role fallback.
+- No localStorage role authorization.
+- No default Student Portal routing when a role is missing.
+- No unnecessary delays, multiple portal flashes, or conflicting authentication listeners.
+- Do not break existing application functionality.
+
+Work directly in the existing AWKUM ClassHub source code. Do not create a new project, unnecessarily replace the Firebase architecture, reset production data, or remove unrelated features.
+
+---
+
+PHASE 1 — COMPLETE AUDIT BEFORE IMPLEMENTATION
+
+Before making any changes, inspect the existing project and identify the actual causes of each problem.
+
+Audit:
+
+- Firebase Authentication initialization.
+- Auth state listeners.
+- Email verification workflow.
+- User profile creation.
+- Firestore role records.
+- Teacher registration and invitation redemption.
+- Teacher UID-to-subject assignment mapping.
+- Student role assignment.
+- CR role assignment.
+- Master Admin authorization.
+- Existing route guards and portal-selection logic.
+- Role detection hooks and contexts.
+- Default role values.
+- Application bootstrap and initialization sequence.
+- Login screen components.
+- Teacher Portal components.
+- Student Portal components.
+- CR Portal components.
+- Realtime Firestore listeners.
+- Local state and cached role information.
+- Custom claims, if used.
+- Teacher revocation and revocation-history logic.
+- Dashboard Faculty counter implementation.
+
+Search the entire project for every location where the application:
+
+- Determines a user's role.
+- Chooses a portal after login.
+- Redirects to Student Portal.
+- Redirects to Teacher Portal.
+- Opens CR confirmation dialogs.
+- Displays all portal navigation options.
+- Defaults an unknown user to Student.
+- Creates or updates teacher profiles.
+- Reads teacher subject assignments.
+- Restores previously revoked roles.
+- Computes Faculty or teacher counts.
+- Shows loading screens or role-selection interfaces.
+
+Identify duplicate authentication listeners and competing role-resolution functions.
+
+Do not assume the first discovered routing function is the only one controlling portal access.
+
+Root-cause reporting
+
+Determine the actual reason for:
+
+- Multiple portals appearing during login.
+- CR confirmation dialogs appearing for teachers.
+- The temporary generic Teacher Portal.
+- Incorrect Student Portal routing.
+- The slow login experience.
+- The inaccurate Faculty counter.
+
+Fix the actual sources of these issues rather than applying frontend-only hiding or artificial delays.
+
+---
+
+PHASE 2 — FIX THE DASHBOARD FACULTY COUNTER
+
+Remove the fake Faculty counter and replace it with an accurate count of actual active assigned teachers.
+
+2.1 Correct counting definition
+
+The dashboard metric should be named:
+
+Active Assigned Teachers
+
+Count only distinct teacher UIDs that satisfy all these conditions:
+
+1. The teacher has a valid authenticated account.
+2. Their registered email-verification requirement is satisfied where applicable.
+3. Their Teacher role is currently ACTIVE in the authoritative Firestore role records.
+4. They have at least one valid ACTIVE subject assignment.
+5. Their current subject assignment points to a valid subject.
+6. Their account is not revoked, suspended, or otherwise unauthorized.
+
+2.2 Exclude these records
+
+Do not count:
+
+- Revoked teachers.
+- Teachers whose assignments are inactive.
+- Teachers who have not completed registration.
+- Teachers who have not completed required email verification.
+- Invitation records that have not been claimed.
+- Orphan teacher profiles without active assignments.
+- Duplicate records belonging to the same Firebase UID.
+- Unassigned teacher profiles.
+- Fake or placeholder records.
+
+2.3 Unique teacher counting
+
+A teacher assigned to three subjects must count as one active assigned teacher, not three.
+
+Count unique authenticated Firebase UIDs.
+
+Do not simply count subject-assignment documents.
+
+If the application also needs the number of assignments, that must be a separate metric with a distinct label.
+
+2.4 Real Firestore data
+
+Retrieve the count from authoritative Firestore records.
+
+Use an efficient server-side query or a properly maintained aggregate where suitable.
+
+Do not hardcode a number or retain the old fake Faculty value as a fallback.
+
+After:
+
+- A teacher becomes active.
+- A teacher is assigned a subject.
+- A teacher is revoked.
+- A subject assignment is removed.
+- A teacher is reassigned.
+
+The metric must update according to actual Firestore data.
+
+Use realtime synchronization or a safe authoritative aggregate update mechanism.
+
+If Firestore is unavailable, show an unavailable/loading state rather than a fabricated count.
+
+2.5 Accuracy testing
+
+Verify:
+
+- One active teacher with one subject = 1.
+- One active teacher with multiple subjects = 1.
+- Two active teachers = 2.
+- One revoked teacher plus one active teacher = 1.
+- One invited but unregistered teacher = 0.
+- One unassigned teacher = 0.
+- Duplicate profile records for the same UID do not inflate the count.
+
+---
+
+PHASE 3 — IMPLEMENT ONE CENTRALIZED AUTHENTICATION AND ROLE-RESOLUTION SYSTEM
+
+This is the most important architectural correction.
+
+The current behavior suggests that different parts of the application are independently deciding which portal a user should enter.
+
+Replace this conflicting behavior with one centralized and authoritative authentication bootstrap/role-resolution process.
+
+Use the existing project architecture where possible. Do not create multiple competing role providers.
+
+3.1 Authentication sequence
+
+Implement this exact logical sequence:
+
+Step 1 — Firebase Authentication
+
+Authenticate the user through the existing login system.
+
+Use Firebase Authentication to establish the authenticated user's UID and current verification status.
+
+Step 2 — Authoritative user-role lookup
+
+After authentication, fetch the user's current role and authorization information from the actual Firestore server data.
+
+Use the actual existing canonical user-role document and subject assignment structure.
+
+Do not determine the role from:
+
+- Gmail address alone.
+- Display name.
+- LocalStorage.
+- SessionStorage.
+- Previously saved browser role.
+- Old React state.
+- An invitation code alone.
+- The presence of a teacher profile.
+- A student enrollment document alone.
+
+Step 3 — Revocation check
+
+Before selecting any portal, check whether the account has an active revocation or access restriction.
+
+A revoked Teacher role must never be treated as a Student role simply because Teacher access is no longer active.
+
+Step 4 — Validate active role
+
+Determine which application role is currently authorized:
+
+- Master Admin.
+- Teacher.
+- CR.
+- Student.
+- No Active Role.
+
+For Teacher accounts, also validate the active canonical subject assignment.
+
+Step 5 — Determine the final destination
+
+Select exactly one authorized destination.
+
+Step 6 — Render only that destination
+
+Do not mount or initialize unrelated portals during authentication.
+
+Do not show the portal selection interface unless the user genuinely has multiple independently authorized roles and the existing application explicitly requires a selection.
+
+3.2 Centralized role state
+
+Establish a clear internal authorization state, adapting it to the existing data model:
+
+- AUTHENTICATING
+- LOADING_AUTHORIZATION
+- AUTHORIZED_ADMIN
+- AUTHORIZED_TEACHER
+- AUTHORIZED_CR
+- AUTHORIZED_STUDENT
+- TEACHER_REVOKED
+- NO_ACTIVE_ROLE
+- ACCESS_DENIED
+- AUTH_ERROR
+
+Do not treat a missing role document during loading as a Student role.
+
+Do not treat an unresolved or failed Firestore request as an authorization decision.
+
+Never default to Student Portal merely because another role cannot be found.
+
+3.3 Single source of routing decisions
+
+The centralized authorization resolver must be the single authority for deciding the authenticated user's portal.
+
+Remove conflicting routing decisions from individual portal components.
+
+Do not allow:
+
+- Login page to select one portal.
+- A second authentication listener to select another portal.
+- A dashboard component to redirect again.
+- An old user-context hook to restore a previous role.
+
+All protected routes must use the same authorization state.
+
+---
+
+PHASE 4 — FIX TEACHER FIRST-LOGIN AND DIRECT SUBJECT PORTAL ROUTING
+
+The verified teacher's first login must be direct and predictable.
+
+Current problem
+
+A verified teacher currently experiences something similar to:
+
+1. Multiple portals appear.
+2. A CR confirmation dialog appears.
+3. Student Portal appears.
+4. A generic or informal Teacher Portal appears.
+5. The application eventually reaches the correct registered subject management portal.
+
+This entire sequence is incorrect.
+
+Required behavior
+
+When a newly registered teacher has completed the required verification and their subject assignment is finalized:
+
+1. Teacher submits their login credentials.
+2. Firebase Authentication confirms identity.
+3. The system obtains the authenticated Firebase UID.
+4. The centralized resolver fetches the current authorized role from Firestore.
+5. The system confirms that the Teacher role is active.
+6. The system validates the teacher's exact canonical subject assignment.
+7. The system opens the actual Teacher Portal for that registered subject.
+
+There must be no intermediate Student Portal, CR Portal, unrelated Admin Portal, or generic Teacher Portal.
+
+4.1 Direct subject-specific management portal
+
+Open the teacher's actual assigned subject management interface.
+
+The interface must resolve its data from the authenticated teacher UID and authoritative subject assignment.
+
+Display only the authorized subjects assigned to that teacher.
+
+If one active subject is assigned, open that subject directly without a selection screen.
+
+If multiple independently authorized subject assignments exist, display only those assigned subjects in a compact teacher-specific subject selector.
+
+Do not show all application subjects.
+
+Do not show unrelated teacher assignments.
+
+Do not use subject names or invitation text from local state as authorization.
+
+4.2 Eliminate incorrect CR dialogs
+
+CR confirmation dialogs must only appear for genuine authorized CR workflows.
+
+A user with a Teacher role must never encounter a CR-specific confirmation dialog during ordinary login or portal initialization.
+
+Identify which condition currently triggers these dialogs and fix it.
+
+Do not merely hide the dialog using CSS.
+
+4.3 Eliminate generic Teacher Portal transitions
+
+Inspect whether the application currently has multiple teacher dashboard or portal components.
+
+Determine why the generic or temporary Teacher Portal appears before the actual subject management portal.
+
+Use the existing correct subject management portal as the single authorized teacher destination.
+
+Remove accidental redirects between old and new teacher portal components.
+
+Do not create another temporary teacher interface.
+
+4.4 No portal flashing
+
+During authorization loading, display one neutral branded loading screen.
+
+Do not render:
+
+- Student Portal.
+- Teacher Portal.
+- CR Portal.
+- Admin Portal.
+- Portal switcher.
+- CR confirmation dialog.
+
+Only mount the final authorized portal after role resolution is complete.
+
+---
+
+PHASE 5 — FIX REVOKED TEACHER MISCLASSIFICATION
+
+This is a critical security and role-integrity requirement.
+
+Currently, after an administrator revokes a teacher, that teacher may log in and be routed into Student Portal.
+
+This incorrectly turns a revoked teacher account into an apparent Student account.
+
+This behavior must be completely eliminated.
+
+5.1 Revocation takes priority
+
+Before checking whether an account can enter Student Portal, check the authoritative revocation state.
+
+A revoked teacher must not be automatically converted into Student because:
+
+- Their Teacher role is inactive.
+- Their subject assignment was removed.
+- Their teacher profile still exists.
+- The Student Portal is configured as a default route.
+- A role resolver fails to find an active Teacher role.
+- An enrollment document exists without an independently authorized Student role.
+- An old cached Student role appears in local application state.
+
+A revoked Teacher must never be treated as a Student through fallback logic.
+
+5.2 No automatic role conversion
+
+Do not perform any automatic operation like:
+
+- Teacher inactive → Student active.
+- Teacher assignment missing → Student role.
+- Teacher profile exists → Student fallback.
+- Teacher login error → Student Portal.
+- Unknown role → Student Portal.
+
+Role transitions must only happen through explicit authorized role-management workflows.
+
+5.3 Independent Student role exception
+
+If the application supports genuine multi-role users, an independently authorized Student role must be explicitly granted through the Master Admin's approved workflow.
+
+Never infer this permission from the removal or revocation of a Teacher role.
+
+For an account that has been formally revoked and is not explicitly reassigned another role, show the Teacher Access Revoked page.
+
+The default outcome after teacher revocation must be denied portal access, not Student Portal.
+
+5.4 Preserve the revocation record
+
+Do not delete or overwrite the revoked Teacher role record when the user logs in again.
+
+Do not reconstruct an active Teacher or Student role from an old profile.
+
+Do not let an old invitation or subject-assignment record reactivate the teacher.
+
+Only a fresh, explicitly authorized administrator action may establish a new role or assignment.
+
+---
+
+PHASE 6 — CREATE A DEDICATED TEACHER ACCESS REVOKED PAGE
+
+Implement a professional, branded screen specifically for users whose Teacher access has been revoked.
+
+This page must appear after successful Firebase authentication and authoritative revocation verification.
+
+It must not be confused with:
+
+- Generic No Active Role Assigned.
+- Normal login errors.
+- Email verification errors.
+- Student Portal.
+- An incomplete registration page.
+
+6.1 Page content
+
+Use the title:
+
+Teacher Access Revoked
+
+Suggested message:
+
+"Your Teacher access to AWKUM ClassHub has been revoked by the Master Administrator.
+
+You currently do not have authorization to access Teacher Portal or its assigned subject management features.
+
+Your account and historical academic records have been preserved.
+
+If you believe this action was made by mistake or need further assistance, please contact the university administration."
+
+6.2 Dynamic details
+
+Where authorized and appropriate, show:
+
+- Account email.
+- Revocation date.
+- Previously assigned subject or subjects.
+- Current access status.
+- Configured university support/contact information.
+
+Do not expose internal database IDs, private administrator data, or unnecessary personal information.
+
+If the historical subject or revocation date cannot be verified, do not fabricate it. Show only the confirmed information.
+
+6.3 Page actions
+
+Provide:
+
+- Sign Out.
+- Contact Administration, if a valid configured contact method exists.
+
+Do not provide:
+
+- Enter Teacher Portal.
+- Enter Student Portal.
+- Request automatic role conversion.
+- Restore Teacher access.
+- Bypass the authorization check.
+
+The page should look professional, minimal, responsive, and consistent with AWKUM ClassHub branding.
+
+6.4 Repeated login behavior
+
+Whenever a revoked teacher authenticates again:
+
+1. Authenticate using the existing Firebase Authentication account.
+2. Fetch the latest authoritative revocation state from Firestore.
+3. Confirm that Teacher access remains revoked.
+4. Open Teacher Access Revoked.
+5. Deny all Teacher Portal and Student Portal access unless the Master Admin has explicitly established another independent role through the approved process.
+
+The revoked state must remain persistent across:
+
+- Browser refresh.
+- New sessions.
+- Device changes.
+- Application reinstall.
+- PWA installation.
+- Sign-out and sign-in.
+
+Do not rely on local browser storage to remember that a user is revoked.
+
+---
+
+PHASE 7 — OPTIMIZE THE LOGIN EXPERIENCE
+
+The current login process is slow and appears to perform excessive or sequential role checks.
+
+Optimize the complete authentication and authorization bootstrap without weakening any security checks.
+
+7.1 Audit login performance
+
+Measure or inspect:
+
+- Number of Firebase Authentication operations.
+- Number of duplicate auth-state listeners.
+- Number of Firestore reads during login.
+- Whether the application downloads complete user or subject collections.
+- Whether portal data is loaded before authorization is resolved.
+- Whether multiple role checks run sequentially unnecessarily.
+- Whether old components trigger additional redirects.
+- Whether realtime listeners are repeatedly attached and detached.
+- Whether unnecessary profile requests duplicate existing information.
+- Whether a loading state is artificially delayed.
+- Whether old cached role state causes extra redirects.
+
+Identify the actual reasons for slow login.
+
+7.2 Optimize initial login bootstrap
+
+Use one centralized login bootstrap process.
+
+The preferred sequence:
+
+1. Firebase Authentication signs in the user.
+2. Obtain the authenticated UID.
+3. Perform the minimum required server-authoritative Firestore reads to resolve the current role and revocation state.
+4. Validate teacher assignment when the role is Teacher.
+5. Determine the final portal.
+6. Render only that portal.
+7. Load only the data required by that portal.
+
+Avoid fetching all four portals' information during login.
+
+Do not load:
+
+- Every subject.
+- Every student.
+- Every teacher.
+- Every CR record.
+- All attendance history.
+- All assignments.
+- All notifications.
+
+before role selection.
+
+Fetch additional portal data after authorization, using properly scoped queries.
+
+7.3 Efficient role resolution
+
+If the existing Firestore model allows it, resolve the current role, role status, and relevant assignment references from a small number of authoritative documents.
+
+Do not introduce a duplicate role document merely for performance without examining the existing schema.
+
+If a server-side access-resolution function is more appropriate, use the existing trusted backend architecture where available.
+
+The resolver must validate the actual authenticated UID and must not trust a UID or role sent by the frontend.
+
+7.4 Remove duplicate listeners
+
+Use one central authentication state listener wherever possible.
+
+Ensure:
+
+- It is initialized once.
+- It is cleaned up correctly.
+- A previous account's asynchronous results cannot update a newly logged-in account.
+- Role resolution is not repeated unnecessarily.
+- Duplicate redirects cannot occur.
+- Unrelated portals are not mounted during login.
+
+7.5 Remove artificial delays
+
+Remove unnecessary:
+
+- setTimeout-based redirects.
+- Multiple loading transitions.
+- Arbitrary 2–4 second portal delays.
+- Repeated loading animations.
+- Sequential checks that can safely be consolidated.
+
+Do not reduce loading time by skipping verification or security checks.
+
+Never route the user before authorization is confirmed just to make the interface appear faster.
+
+7.6 Server-authoritative data
+
+Follow the existing Firestore-only application architecture.
+
+Use server-authoritative Firestore reads for the initial role decision.
+
+Do not use localStorage, sessionStorage, or persistent local business data as the authority for role routing.
+
+A cached role must never override a new revocation.
+
+7.7 Loading screen
+
+While authentication and authorization are being resolved, display one minimal AWKUM-branded loading state.
+
+The loading screen should:
+
+- Be visually stable.
+- Avoid showing portal content.
+- Avoid repeated navigation.
+- Avoid blinking or flashing.
+- Disappear immediately after a valid authorization decision is available.
+
+Do not introduce an artificial fixed minimum delay.
+
+---
+
+PHASE 8 — CENTRALIZED ROUTE AND PORTAL GUARD PROTECTION
+
+Inspect and repair all route guards and navigation entry points.
+
+The same centralized authorization decision must control:
+
+- Initial login destination.
+- Direct URLs.
+- Browser refresh.
+- PWA navigation.
+- Deep links.
+- Internal portal navigation.
+- Realtime role changes.
+
+Teacher route rules
+
+A Teacher route is allowed only when:
+
+- Firebase authentication is valid.
+- The email-verification requirement is satisfied.
+- Teacher role is explicitly ACTIVE.
+- The assignment is valid and ACTIVE.
+- The current authenticated UID matches the assignment.
+- The requested subject is within the teacher's authorized scope.
+
+Student route rules
+
+A Student route is allowed only when an independently authorized Student role exists.
+
+Do not use Student Portal as a fallback for failed Teacher resolution.
+
+CR route rules
+
+CR routes are allowed only for valid, explicitly authorized CR assignments.
+
+Admin route rules
+
+Master Admin routes must retain the existing Admin authorization model and restrictions.
+
+Revoked route rules
+
+A revoked teacher must always be blocked from Teacher Portal protected functionality.
+
+Opening an old bookmarked Teacher URL must show Teacher Access Revoked, not a generic Teacher screen.
+
+Changing route parameters must not expose another teacher's subject.
+
+Frontend guards are for correct UX. Firebase Security Rules and trusted backend authorization remain the actual security boundaries.
+
+---
+
+PHASE 9 — PRESERVE ALL OTHER APPLICATION FUNCTIONALITY
+
+This is a strict requirement.
+
+Do not let these fixes damage unrelated AWKUM ClassHub functionality.
+
+Preserve:
+
+- Master Admin login and dashboard.
+- Master Admin user and role management.
+- Teacher invitation generation.
+- Teacher email verification.
+- Subject-specific teacher registration.
+- CR registration and authorization.
+- Student registration and login.
+- Student Portal functionality.
+- CR Portal functionality.
+- Teacher subject management.
+- Study material uploads.
+- Assignment creation and publication.
+- Student submission workflow.
+- Teacher grading and feedback.
+- Weekly timetable and schedule system.
+- Subject-wise attendance.
+- Attendance PNG and PDF exporters.
+- Teacher WhatsApp integration.
+- Subject-wise revoked teacher history.
+- Existing Firebase Authentication accounts.
+- Existing Firestore records.
+- Existing Firebase Storage files.
+- Application branding and PWA functionality.
+- Mobile and desktop responsiveness.
+
+Do not:
+
+- Reset any Firestore collection.
+- Delete valid teacher profiles.
+- Delete student accounts.
+- Convert revoked teachers into students.
+- Automatically grant roles.
+- Remove existing subject assignments unrelated to the target teacher.
+- Replace the entire login system unnecessarily.
+- Break unrelated application routes.
+
+Use small, coordinated, backward-compatible modifications.
+
+---
+
+PHASE 10 — SECURITY AND ROLE INTEGRITY
+
+Review Firestore Security Rules, Storage Rules, and trusted backend authorization.
+
+Enforce:
+
+- Current active role verification.
+- Exact UID identity.
+- Valid subject assignment.
+- Revocation state.
+- Email verification where required.
+- Restricted portal access.
+- Student data isolation.
+- CR class/section isolation.
+- Teacher subject isolation.
+- Admin role protection.
+
+Never rely only on frontend role conditions or hidden navigation.
+
+If a teacher is revoked:
+
+- Revoke or update relevant active authorization claims when appropriate.
+- Enforce current Firestore role state in privileged requests.
+- Prevent stale claims or tokens from restoring teacher access.
+- Preserve unrelated roles and permissions.
+- Keep the revoked state authoritative.
+
+Do not disable or delete the entire Firebase Authentication account for ordinary Teacher role revocation.
+
+A revoked teacher should remain able to authenticate if their Firebase account is active, but they must see Teacher Access Revoked and have no unauthorized portal access.
+
+---
+
+PHASE 11 — COMPREHENSIVE TESTING AND ACCEPTANCE CRITERIA
+
+Create and execute appropriate tests using the existing project test framework.
+
+Do not declare completion based only on the UI appearing correct.
+
+TEST A — Dashboard Faculty Counter
+
+Verify:
+
+- Only active assigned teachers are counted.
+- Revoked teachers are excluded.
+- Teachers without assignments are excluded.
+- Teachers with multiple subjects count once.
+- Duplicate records do not inflate the count.
+- Registration and assignment changes update the count correctly.
+
+TEST B — Teacher First Login
+
+Use a genuine verified test teacher with a valid active subject assignment.
+
+Verify the exact login sequence:
+
+1. Login page.
+2. Minimal branded authorization loading state.
+3. Authoritative Firestore role resolution.
+4. Direct entry into the exact registered subject management portal.
+
+Confirm:
+
+- No Student Portal flashes.
+- No CR confirmation dialog.
+- No unrelated portal menu.
+- No generic temporary Teacher Portal.
+- No incorrect intermediate redirect.
+- No unrelated subject appears.
+
+Capture or inspect actual navigation events where possible.
+
+TEST C — Repeated Teacher Login
+
+Sign out and log in again.
+
+Verify that the same verified teacher opens the same authorized registered subject portal directly.
+
+Refresh the page and open the installed PWA if applicable.
+
+The application must not cycle through different portals.
+
+TEST D — Revoked Teacher Login
+
+1. Log in as a valid teacher.
+2. Revoke the teacher through Master Admin.
+3. Confirm the authoritative revocation record.
+4. Sign out.
+5. Log in again with the same Gmail and password.
+6. Resolve the current Firestore role.
+
+Expected:
+
+- Firebase Authentication may succeed because the account is preserved.
+- Teacher Access Revoked page appears.
+- Teacher Portal does not open.
+- Student Portal does not open.
+- CR Portal does not open.
+- No generic fallback portal appears.
+- No role is automatically converted.
+- Revocation remains effective after refresh and repeated login.
+
+TEST E — Existing Logged-In Teacher Revocation
+
+Keep the teacher logged into an open Teacher Portal session.
+
+Revoke their access from another Admin session.
+
+Verify:
+
+- Teacher authorization is revoked.
+- Protected actions fail.
+- Existing Teacher Portal data is cleared or becomes inaccessible.
+- User is directed to Teacher Access Revoked.
+- Old subject URLs no longer work.
+- Direct Firestore/backend operations are denied.
+
+TEST F — Role Resolution Failure
+
+Simulate:
+
+- Firestore unavailable.
+- Missing user role document.
+- Invalid subject assignment.
+- Expired or invalid authorization.
+- Email not verified.
+- Permission denied.
+- Temporary network failure.
+
+Expected:
+
+- No Student Portal fallback.
+- No generic Teacher Portal.
+- No unauthorized access.
+- Clear loading/error/no-role state appropriate to the actual failure.
+
+Do not confuse a temporary network failure with a permanently revoked role.
+
+TEST G — Regression
+
+Verify all four portals still function correctly for their legitimate users.
+
+Run:
+
+- Build.
+- Type checks.
+- Authentication tests.
+- Role-routing tests.
+- Firestore security tests.
+- Relevant integration tests.
+- End-to-end login tests.
+- Existing feature regression tests.
+
+Distinguish actual executed tests from tests merely written or proposed.
+
+---
+
+PHASE 12 — PERFORMANCE MEASUREMENT AND FINAL VERIFICATION
+
+Measure the login workflow before and after optimization where possible.
+
+Evaluate:
+
+- Time from login submission to Firebase Authentication completion.
+- Time required for authoritative role resolution.
+- Firestore reads required for initial routing.
+- Time from authenticated state to correct portal rendering.
+- Number of unnecessary redirects.
+- Number of duplicate authentication listeners.
+- Number of portal components initialized during login.
+
+Do not invent performance numbers or claim improvement without actual measurements.
+
+The required UX is:
+
+- One authentication process.
+- One authoritative role-resolution process.
+- One final portal destination.
+- No unnecessary intermediate portals.
+- No artificial delay.
+- No redundant loading screens.
+
+After implementation, inspect browser console errors, Firebase permission errors, routing loops, and listener cleanup.
+
+---
+
+PHASE 13 — FINAL IMPLEMENTATION REPORT
+
+Provide an accurate completion report containing:
+
+1. Root causes
+
+Explain the actual reasons for:
+
+- Fake Faculty counter.
+- Multiple portal flashing.
+- CR confirmation dialog appearing during teacher login.
+- Temporary generic Teacher Portal.
+- Revoked teacher entering Student Portal.
+- Slow login process.
+
+2. Implemented fixes
+
+Describe the actual changes to:
+
+- Faculty counting.
+- Centralized role resolution.
+- Teacher first-login routing.
+- Revocation precedence.
+- Teacher Access Revoked page.
+- Authentication performance.
+- Route guards.
+- Security authorization.
+
+3. Files changed
+
+List actual files created, modified, and removed.
+
+4. Firebase changes
+
+List actual:
+
+- Firestore records or schema modifications.
+- Security Rules.
+- Backend functions.
+- Custom claims changes, if applicable.
+- Indexes.
+- Migration requirements.
+
+5. Actual test results
+
+Report:
+
+- Faculty count verification.
+- Teacher direct-login verification.
+- Portal flashing verification.
+- Revoked teacher login verification.
+- Existing session revocation verification.
+- Student and CR routing regression verification.
+- Authentication performance observations.
+- Security and build results.
+
+6. Deployment status
+
+Clearly state which frontend and backend changes were actually deployed.
+
+Do not claim deployment or test success unless confirmed.
+
+7. Remaining blockers
+
+List all incomplete or unverified behavior and the exact next steps.
+
+---
+
+FINAL NON-NEGOTIABLE DIRECTIVE
+
+Fix the existing AWKUM ClassHub authentication and role-routing system at its actual root cause.
+
+The final behavior must be:
+
+ACTIVE VERIFIED TEACHER:
+
+Login → Authoritative Firestore role check → Directly open the correct registered subject management portal.
+
+No Student Portal, no CR dialog, no generic Teacher Portal, no unnecessary portal selection.
+
+REVOKED TEACHER:
+
+Login → Authoritative Firestore revocation check → Teacher Access Revoked page.
+
+Never automatically convert a revoked teacher into a Student.
+
+ACTIVE STUDENT:
+
+Login → Authoritative Student role check → Directly open Student Portal.
+
+ACTIVE CR:
+
+Login → Authoritative CR assignment check → Directly open CR Portal.
+
+ACTIVE MASTER ADMIN:
+
+Login → Authoritative Admin role check → Directly open Master Admin Portal.
+
+DASHBOARD FACULTY COUNTER:
+
+Display only the number of distinct verified teachers who currently have at least one valid active subject assignment.
+
+Do not use hardcoded or demo counts.
+
+The application must resolve the role first and render only the appropriate portal afterward.
+
+Do not sacrifice authorization, verification, or security to make login appear faster.
+
+Do not modify unrelated application functionality.
+
+Audit the real source code, fix all competing role checks, centralize authentication resolution, implement the correct destinations, run the complete regression tests, verify actual Firebase state, and report honestly what was implemented. Do not stop at cosmetic UI changes.

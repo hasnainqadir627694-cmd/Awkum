@@ -1,0 +1,106 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function requesterDocPath() {
+      return /databases/(default)/documents/users/$(request.auth.uid);
+    }
+
+    function hasRequesterDoc() {
+      return isSignedIn() && firestore.exists(requesterDocPath());
+    }
+
+    function requesterDoc() {
+      return firestore.get(requesterDocPath()).data;
+    }
+
+    function isMasterAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'hasnainbuilds724656@gmail.com' ||
+        firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid)) ||
+        (hasRequesterDoc() && requesterDoc().get('role', '') == 'master_admin')
+      );
+    }
+
+    function isActiveAccount() {
+      return !hasRequesterDoc() || requesterDoc().get('status', 'active') != 'suspended';
+    }
+
+    function targetDocPath(userId) {
+      return /databases/(default)/documents/users/$(userId);
+    }
+
+    function hasTargetDoc(userId) {
+      return firestore.exists(targetDocPath(userId));
+    }
+
+    function targetDoc(userId) {
+      return firestore.get(targetDocPath(userId)).data;
+    }
+
+    // Active unrevoked Teacher accessing student within their taught academic scope
+    function isAuthorizedTeacherForTarget(userId) {
+      return hasRequesterDoc() &&
+        requesterDoc().get('teacherStatus', 'none') == 'active' &&
+        requesterDoc().get('role', '') == 'teacher' &&
+        requesterDoc().get('status', 'active') != 'suspended' &&
+        requesterDoc().get('assignedSubjects', []).size() > 0 &&
+        hasTargetDoc(userId) &&
+        targetDoc(userId).get('role', 'student') != 'master_admin' &&
+        targetDoc(userId).get('teacherStatus', 'none') != 'active' &&
+        (
+          !requesterDoc().keys().hasAny(['assignedClasses']) ||
+          requesterDoc().assignedClasses.size() == 0 ||
+          'all' in requesterDoc().assignedClasses ||
+          'All' in requesterDoc().assignedClasses ||
+          targetDoc(userId).get('assignedClass', '') in requesterDoc().assignedClasses
+        );
+    }
+
+    // Active unrevoked CR accessing a student strictly within their assigned class/section
+    function isAuthorizedCRForTarget(userId) {
+      return hasRequesterDoc() &&
+        requesterDoc().get('crStatus', 'none') == 'active' &&
+        requesterDoc().get('role', '') != 'teacher' &&
+        requesterDoc().get('status', 'active') != 'suspended' &&
+        requesterDoc().get('assignedClass', '') != '' &&
+        hasTargetDoc(userId) &&
+        targetDoc(userId).get('assignedClass', '') == requesterDoc().get('assignedClass', '');
+    }
+
+    // Student Profile Images: strict Staff-Only + Owner access, zero public URLs
+    match /profile-images/{userId}/{fileName} {
+      allow read: if isSignedIn() && isActiveAccount() && (
+        request.auth.uid == userId ||
+        isMasterAdmin() ||
+        isAuthorizedTeacherForTarget(userId) ||
+        isAuthorizedCRForTarget(userId)
+      );
+
+      allow create, update: if isSignedIn() &&
+        request.auth.uid == userId &&
+        isActiveAccount() &&
+        fileName.matches('^avatar_[0-9]+\\.(webp|jpg)$') &&
+        request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 524288 &&
+        request.resource.contentType in ['image/webp', 'image/jpeg'] &&
+        request.resource.metadata != null &&
+        request.resource.metadata.ownerUid == request.auth.uid;
+
+      allow delete: if isSignedIn() && (
+        (request.auth.uid == userId && isActiveAccount()) ||
+        isMasterAdmin()
+      );
+    }
+
+    // Default deny everything else
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,4 +1,3 @@
-import React from 'react';
 import {
   CalendarCheck,
   History,
@@ -12,137 +11,289 @@ import {
   FileSpreadsheet,
   ChevronRight,
   Calendar,
+  Megaphone,
+  MessageCircle,
 } from 'lucide-react';
 import { AttendanceSession } from '../../lib/attendanceService';
 import { ScheduleItem } from '../../data/portalData';
+import { RepresentativeRoleType, StudentGender, normalizeStudentGender } from '../../data/adminData';
 import { downloadAttendancePDF } from '../../lib/pdfReportService';
+import { shareAttendanceOnWhatsApp } from '../../lib/attendanceImageService';
 
 interface CRDashboardViewProps {
   assignedClass: string;
+  classNameLabel?: string;
+  sectionNameLabel?: string;
   todaySession: AttendanceSession | null;
+  todaySubjectSessions?: AttendanceSession[];
   totalEnrolled: number;
   recentSessions: AttendanceSession[];
   nextClass: ScheduleItem | undefined;
-  onNavigateTab: (tab: 'dashboard' | 'attendance' | 'schedule' | 'students' | 'history' | 'weekly' | 'monthly' | 'notify') => void;
+  representativeMode?: RepresentativeRoleType;
+  genderScope?: StudentGender;
+  onNavigateTab: (tab: 'dashboard' | 'attendance' | 'schedule' | 'students' | 'history' | 'weekly' | 'monthly' | 'notify' | 'coordination') => void;
+  onSelectSessionToMark?: (session: AttendanceSession) => void;
   onNotifyTeacherClick: (classItem: ScheduleItem) => void;
+  onOpenAssignAssistant?: () => void;
 }
 
 export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
   assignedClass,
+  classNameLabel,
+  sectionNameLabel,
   todaySession,
+  todaySubjectSessions = [],
   totalEnrolled,
   recentSessions,
   nextClass,
+  representativeMode = 'cr',
+  genderScope,
   onNavigateTab,
+  onSelectSessionToMark,
   onNotifyTeacherClick,
+  onOpenAssignAssistant,
 }) => {
-  const isRecordedToday = !!todaySession && todaySession.finalized;
+  const isGR = representativeMode === 'gr';
+  const resolvedGenderScope: StudentGender = genderScope || (isGR ? 'female' : 'male');
+  const repShort = isGR ? 'GR' : 'CR';
+  const groupLabel = isGR ? 'Girls' : 'Boys';
+
+  const getScopedTrackSummary = (sess: AttendanceSession) => {
+    const track = resolvedGenderScope === 'female' ? sess.femaleTrack : sess.maleTrack;
+    if (track) {
+      return {
+        finalized: Boolean(track.finalized),
+        presentCount: track.presentCount ?? 0,
+        absentCount: track.absentCount ?? 0,
+        totalEnrolled: track.totalEnrolled ?? 0,
+        attendancePercentage: track.attendancePercentage ?? 0,
+      };
+    }
+    const scopedRecords = Object.values(sess.records || {}).filter(
+      (r) => normalizeStudentGender(r.gender, 'male') === resolvedGenderScope
+    );
+    if (scopedRecords.length > 0) {
+      const present = scopedRecords.filter((r) => r.status === 'present').length;
+      const absent = scopedRecords.length - present;
+      const pct = Math.round((present / scopedRecords.length) * 100);
+      return {
+        finalized: Boolean(sess.finalized),
+        presentCount: present,
+        absentCount: absent,
+        totalEnrolled: scopedRecords.length,
+        attendancePercentage: pct,
+      };
+    }
+    return {
+      finalized: !isGR && Boolean(sess.finalized && !sess.femaleTrack),
+      presentCount: !isGR ? sess.presentCount : 0,
+      absentCount: !isGR ? sess.absentCount : 0,
+      totalEnrolled: !isGR ? sess.totalEnrolled : 0,
+      attendancePercentage: !isGR ? sess.attendancePercentage : 0,
+    };
+  };
+
+  const cleanSec = (sectionNameLabel || '').replace(/^section\s+/i, '').trim();
+  const crScopeBadge =
+    classNameLabel && cleanSec
+      ? `${classNameLabel} · Section ${cleanSec}`
+      : assignedClass || 'Assigned Section';
+
+  const handleMarkSubjectSession = (sess: AttendanceSession) => {
+    if (onSelectSessionToMark) {
+      onSelectSessionToMark(sess);
+    }
+    onNavigateTab('attendance');
+  };
 
   return (
     <div className="space-y-4 pb-20">
       {/* 1. Header Banner */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="px-2.5 py-0.5 bg-[#493222] text-[#FFF9F1] text-[10px] font-bold rounded-md uppercase tracking-wider">
-              CR Workspace
+              {isGR ? 'GR Portal' : 'CR Workspace'}
             </span>
-            <span className="px-2.5 py-0.5 bg-[#EAF2E9] text-[#668064] text-[10px] font-bold rounded-md">
-              {assignedClass}
+            <span className="px-2.5 py-0.5 bg-[#EAF2E9] text-[#4E694C] text-[10px] font-bold rounded-md border border-[#C5DEC3]">
+              {crScopeBadge}
+            </span>
+            <span className="px-2.5 py-0.5 bg-[#F8F0E5] text-[#493222] text-[10px] font-bold rounded-md border border-[#D8C7B4]">
+              {groupLabel} Track
             </span>
           </div>
           <h1 className="text-xl font-bold text-[#38271C] mt-1 tracking-tight">
-            Class Representative Dashboard
+            {isGR ? 'GR Portal Dashboard' : 'Class Representative Dashboard'}
           </h1>
           <p className="text-xs text-[#806A56]">
-            Daily whole-class attendance and teacher notifications
+            {classNameLabel && cleanSec
+              ? `Managing ${groupLabel} attendance for ${classNameLabel}, Section ${cleanSec} · Official reports & notices`
+              : `${groupLabel}-scoped attendance marking, PDF reports & class coordination`}
           </p>
         </div>
 
         {/* Live sync pill */}
         <div className="flex items-center gap-1.5 px-3 py-1 bg-white border border-[#E6D8C7] rounded-full text-xs font-semibold text-[#668064] self-start sm:self-auto">
           <span className="w-2 h-2 rounded-full bg-[#668064] animate-pulse" />
-          <span>Roster Synchronized</span>
+          <span>Timetable Synchronized</span>
         </div>
       </div>
 
-      {/* 2. Today's Attendance Status Hero Card */}
-      <div
-        className={`relative overflow-hidden rounded-3xl p-5 shadow-sm border transition-all ${
-          isRecordedToday
-            ? 'bg-gradient-to-br from-[#FFF9F1] via-[#F8F0E5] to-[#EFE3D3] border-[#C5DEC3]'
-            : 'bg-gradient-to-br from-[#3D2719] via-[#493222] to-[#2B1B11] text-[#FFF9F1] border-[#38271C]'
-        }`}
-      >
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2 mb-2">
-              <span
-                className={`px-2.5 py-0.5 text-[10px] font-bold rounded-full ${
-                  isRecordedToday
-                    ? 'bg-[#EAF2E9] text-[#668064]'
-                    : 'bg-[#C84B31] text-white animate-pulse'
-                }`}
-              >
-                {isRecordedToday ? 'Today Finalized' : 'Attendance Pending'}
-              </span>
-              <span className={`text-xs ${isRecordedToday ? 'text-[#806A56]' : 'text-[#E6D8C7]'}`}>
-                {new Date().toLocaleDateString('en-US', {
-                  weekday: 'short',
-                  month: 'short',
-                  day: 'numeric',
-                })}
-              </span>
-            </div>
+      {/* 2. Today's Subject Classes & Attendance Activity */}
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between px-1">
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-[#806A56]">
+              Today's Subject Classes & Attendance
+            </span>
+            <span className="px-2 py-0.5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-full text-[10px] font-bold text-[#493222]">
+              {todaySubjectSessions.length} {todaySubjectSessions.length === 1 ? 'Class' : 'Classes'}
+            </span>
+          </div>
+          <span className="text-xs text-[#806A56] font-medium">
+            {new Date().toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })}
+          </span>
+        </div>
 
-            <h2
-              className={`text-lg sm:text-xl font-bold tracking-tight ${
-                isRecordedToday ? 'text-[#38271C]' : 'text-[#FFF9F1]'
-              }`}
-            >
-              {isRecordedToday
-                ? `${todaySession?.presentCount} of ${todaySession?.totalEnrolled} Students Present`
-                : 'Attendance has not been recorded today'}
-            </h2>
-
-            <p
-              className={`text-xs mt-1 max-w-md leading-relaxed ${
-                isRecordedToday ? 'text-[#806A56]' : 'text-[#E6D8C7]/80'
-              }`}
-            >
-              {isRecordedToday
-                ? `Official daily session recorded with ${todaySession?.attendancePercentage}% attendance. Printable A4 PDF report generated.`
-                : `Ensure all enrolled students in ${assignedClass} are marked before 05:00 PM.`}
+        {todaySubjectSessions.length === 0 ? (
+          <div className="p-6 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl text-center space-y-1.5">
+            <Calendar className="w-8 h-8 mx-auto text-[#806A56]/50" />
+            <h3 className="font-bold text-xs text-[#38271C]">No classes scheduled for today</h3>
+            <p className="text-[11px] text-[#806A56]">
+              Check the Weekly Schedule tab to inspect the full timetable or add timetable entries.
             </p>
           </div>
+        ) : (
+          <div className="space-y-2.5">
+            {todaySubjectSessions.map((sess) => {
+              const scopedStats = getScopedTrackSummary(sess);
+              const isFinalized = scopedStats.finalized;
+              const isPending = !isFinalized && (sess.status === 'pending' || sess.status === 'done');
 
-          {isRecordedToday && todaySession && (
-            <button
-              onClick={() => downloadAttendancePDF(todaySession)}
-              className="px-3 py-2 bg-white hover:bg-[#F8F0E5] border border-[#D8C7B4] text-[#493222] rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer shrink-0"
-              title="Download PDF Report"
-            >
-              <FileDown className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Download PDF</span>
-            </button>
-          )}
-        </div>
+              return (
+                <div
+                  key={sess.id}
+                  className={`p-4 rounded-3xl border transition-all shadow-2xs ${
+                    isFinalized
+                      ? 'bg-white border-[#C5DEC3]'
+                      : isPending
+                      ? 'bg-[#FFFDF9] border-amber-300 ring-1 ring-amber-200'
+                      : 'bg-white border-[#E6D8C7]'
+                  }`}
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-3 min-w-0">
+                      {/* Time Slot Pill */}
+                      <div className="w-16 h-12 rounded-2xl bg-[#EFE3D3] text-[#493222] flex flex-col items-center justify-center shrink-0">
+                        <span className="text-[10px] font-bold tracking-tight">
+                          {sess.startTime || 'Slot'}
+                        </span>
+                        <span className="text-[9px] text-[#806A56]">
+                          {sess.endTime ? `to ${sess.endTime}` : ''}
+                        </span>
+                      </div>
 
-        {/* Primary Action Button inside Hero Card */}
-        <div className="mt-4 pt-3 border-t border-black/10 flex items-center justify-between">
-          <button
-            onClick={() => onNavigateTab('attendance')}
-            className={`py-2 px-4 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer shadow-xs ${
-              isRecordedToday
-                ? 'bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1]'
-                : 'bg-[#FFF9F1] hover:bg-white text-[#38271C]'
-            }`}
-          >
-            <CalendarCheck className="w-4 h-4" />
-            <span>{isRecordedToday ? 'Review / Amend Today' : 'Mark Today\'s Attendance Now'}</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
-        </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 bg-[#493222] text-[#FFF9F1] rounded uppercase tracking-wider">
+                            {sess.subjectCode || 'COURSE'}
+                          </span>
+                          <h3 className="font-bold text-sm text-[#38271C] truncate">
+                            {sess.subjectName}
+                          </h3>
+
+                          {/* Status Badge */}
+                          <span
+                            className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full flex items-center gap-1 ${
+                              isFinalized
+                                ? 'bg-[#EAF2E9] text-[#668064]'
+                                : isPending
+                                ? 'bg-amber-100 text-amber-800 animate-pulse'
+                                : 'bg-[#F8F0E5] text-[#806A56]'
+                            }`}
+                          >
+                            {isFinalized ? (
+                              <>
+                                <CheckCircle2 className="w-3 h-3" />
+                                <span>{scopedStats.presentCount}/{scopedStats.totalEnrolled} {groupLabel} Present ({scopedStats.attendancePercentage}%)</span>
+                              </>
+                            ) : isPending ? (
+                              <>
+                                <Clock className="w-3 h-3" />
+                                <span>{groupLabel} Attendance Pending</span>
+                              </>
+                            ) : (
+                              <>
+                                <Clock className="w-3 h-3" />
+                                <span>Starts at {sess.startTime}</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+
+                        <p className="text-xs text-[#806A56] mt-1 flex items-center gap-3">
+                          <span>Teacher: <strong className="text-[#38271C]">{sess.teacherName || 'Assigned Instructor'}</strong></span>
+                          <span>·</span>
+                          <span>Room: <strong className="text-[#38271C]">{sess.room || 'Classroom'}</strong></span>
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Action Buttons */}
+                    <div className="flex items-center gap-2 self-end sm:self-auto shrink-0">
+                      {isFinalized ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleMarkSubjectSession(sess)}
+                            className="px-3 py-1.5 bg-[#F8F0E5] hover:bg-[#EFE3D3] text-[#493222] text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                          >
+                            View Record
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const res = await shareAttendanceOnWhatsApp(sess, sess.teacherWhatsappNumber);
+                              alert(res.message);
+                            }}
+                            className="px-3 py-1.5 bg-[#EAF2E9] hover:bg-[#D5E8D3] text-[#1E6F3B] border border-[#C5DEC3] text-xs font-bold rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer active:scale-95"
+                            title="Share Attendance Report on WhatsApp with Teacher"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5 fill-current" />
+                            <span>WhatsApp</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => downloadAttendancePDF(sess)}
+                            className="px-3 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-2xs transition-colors flex items-center gap-1.5 cursor-pointer active:scale-95"
+                            title="Download Official Subject Attendance PDF"
+                          >
+                            <FileDown className="w-3.5 h-3.5" />
+                            <span>Subject PDF</span>
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleMarkSubjectSession(sess)}
+                          className={`px-4 py-2 rounded-xl text-xs font-bold shadow-xs transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
+                            isPending
+                              ? 'bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1]'
+                              : 'bg-[#FFF9F1] hover:bg-[#F3E9DD] text-[#493222] border border-[#E6D8C7]'
+                          }`}
+                        >
+                          <CalendarCheck className="w-3.5 h-3.5" />
+                          <span>{isPending ? 'Mark Attendance' : 'Open Session'}</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* 3. Four Main Quick Actions Grid */}
@@ -183,8 +334,8 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
             <div className="w-9 h-9 rounded-xl bg-[#EAF2E9] text-[#668064] flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
               <Users className="w-4 h-4" />
             </div>
-            <span className="font-bold text-xs text-[#38271C] block truncate">Students</span>
-            <span className="text-[10px] text-[#806A56] mt-0.5 block truncate">{totalEnrolled} enrolled</span>
+            <span className="font-bold text-xs text-[#38271C] block truncate">{groupLabel} Roster</span>
+            <span className="text-[10px] text-[#806A56] mt-0.5 block truncate">{totalEnrolled} {groupLabel.toLowerCase()}</span>
           </button>
 
           {/* Action 4: Notify Teacher */}
@@ -226,7 +377,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
           {/* Action 7: Monthly Report */}
           <button
             onClick={() => onNavigateTab('monthly')}
-            className="p-3.5 bg-[#FFF9F1] hover:bg-white border border-[#E6D8C7] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98 col-span-2 sm:col-span-1"
+            className="p-3.5 bg-[#FFF9F1] hover:bg-white border border-[#E6D8C7] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
           >
             <div className="w-9 h-9 rounded-xl bg-[#F0F5FA] text-[#2B6CB0] flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
               <FileSpreadsheet className="w-4 h-4" />
@@ -234,6 +385,32 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
             <span className="font-bold text-xs text-[#38271C] block truncate">Monthly Report</span>
             <span className="text-[10px] text-[#806A56] mt-0.5 block truncate">Full month & PDF</span>
           </button>
+
+          {/* Action 8: Pinned Class Announcements & Coordination */}
+          <button
+            onClick={() => onNavigateTab('coordination')}
+            className="p-3.5 bg-[#FFF9F1] hover:bg-white border border-[#D8C7B4] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
+          >
+            <div className="w-9 h-9 rounded-xl bg-[#493222] text-[#F3D8A8] flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
+              <Megaphone className="w-4 h-4" />
+            </div>
+            <span className="font-bold text-xs text-[#38271C] block truncate">Class Announcements</span>
+            <span className="text-[10px] text-[#668064] font-semibold mt-0.5 block truncate">Pin Top Notice &amp; Q&amp;A</span>
+          </button>
+
+          {/* Action 9: Assign Attendance Assistant */}
+          {onOpenAssignAssistant && (
+            <button
+              onClick={onOpenAssignAssistant}
+              className="p-3.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] border border-[#493222] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98 col-span-2 sm:col-span-1"
+            >
+              <div className="w-9 h-9 rounded-xl bg-amber-400 text-amber-950 flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
+                <CheckCircle2 className="w-4 h-4" />
+              </div>
+              <span className="font-bold text-xs text-[#FFF9F1] block truncate">Assign Assistant</span>
+              <span className="text-[10px] text-amber-300 font-semibold mt-0.5 block truncate">Delegate attendance</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -296,7 +473,9 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
           </div>
         ) : (
           <div className="divide-y divide-[#E6D8C7] bg-white rounded-xl border border-[#E6D8C7] overflow-hidden">
-            {recentSessions.slice(0, 3).map((s) => (
+            {recentSessions.slice(0, 3).map((s) => {
+              const scoped = getScopedTrackSummary(s);
+              return (
               <div key={s.id} className="p-3 flex items-center justify-between hover:bg-[#F8F0E5] transition-colors">
                 <div className="flex items-center gap-3">
                   <div className="w-8 h-8 rounded-lg bg-[#EFE3D3] text-[#493222] flex items-center justify-center font-bold text-xs">
@@ -305,12 +484,14 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="font-bold text-xs text-[#38271C]">{s.displayDate}</span>
-                      <span className="px-1.5 py-0.2 bg-[#EAF2E9] text-[#668064] text-[9px] font-bold rounded">
-                        {s.attendancePercentage}%
+                      <span className="px-1.5 py-0.2 bg-[#EAF2E9] text-[#668064] text-[9px] font-bold rounded tabular-nums">
+                        {scoped.finalized ? `${scoped.attendancePercentage}%` : 'Pending'}
                       </span>
                     </div>
                     <span className="text-[11px] text-[#806A56]">
-                      {s.presentCount} Present · {s.absentCount} Absent
+                      {scoped.finalized
+                        ? `${scoped.presentCount} Present · ${scoped.absentCount} Absent (${groupLabel})`
+                        : `${groupLabel} track not finalized yet`}
                     </span>
                   </div>
                 </div>
@@ -323,7 +504,8 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
                   <FileDown className="w-4 h-4" />
                 </button>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

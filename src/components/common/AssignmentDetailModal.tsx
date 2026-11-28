@@ -17,6 +17,9 @@ import {
 import { AssignmentItem } from '../../data/portalData';
 import { uploadToCloudinary } from '../../lib/cloudinary';
 import { VoiceInstructionPlayer } from './VoiceInstructionPlayer';
+import { UserAvatar } from './UserAvatar';
+import { useOptionalTeacherIdentity } from '../../contexts/TeacherIdentityContext';
+import { isPhysicalAssignment } from '../../lib/assignmentSubmissionPolicy';
 
 interface AssignmentDetailModalProps {
   assignment: AssignmentItem | null;
@@ -42,6 +45,7 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
   const [showConfirm, setShowConfirm] = useState(false);
   const [validationError, setValidationError] = useState('');
   const [isEditingSubmission, setIsEditingSubmission] = useState(false);
+  const teacherIdentity = useOptionalTeacherIdentity();
 
   // Reset local state whenever assignment prop changes
   useEffect(() => {
@@ -64,10 +68,11 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
     deadlineEpoch = new Date(`${assignment.dueDate}T23:59:59`).getTime();
   }
 
+  const isPhysical = isPhysicalAssignment(assignment);
   const isPastDeadline = deadlineEpoch > 0 && now > deadlineEpoch;
   const isClosed =
     assignment.status === 'closed' || (isPastDeadline && !assignment.allowLate);
-  const isLateAllowed = isPastDeadline && !!assignment.allowLate;
+  const isLateAllowed = !isPhysical && isPastDeadline && !!assignment.allowLate;
 
   const isSubmittedOrGraded =
     assignment.status === 'submitted' || assignment.status === 'graded';
@@ -83,6 +88,12 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
 
   const handleInitiateSubmit = () => {
     setValidationError('');
+    if (isPhysical) {
+      setValidationError(
+        'Online submission is disabled for this physical/hardcopy assignment. Please submit your hardcopy to your instructor in class.'
+      );
+      return;
+    }
     if (!answerText.trim() && !selectedFileName) {
       setValidationError(
         'Please provide a written response or upload a solution file before submitting.'
@@ -131,13 +142,41 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/60 backdrop-blur-xs">
-      <div className="relative w-full max-w-xl bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl shadow-2xl flex flex-col max-h-[92vh] overflow-hidden animate-in zoom-in-95">
+      <div className="relative w-full max-w-xl sm:max-w-2xl bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl shadow-2xl flex flex-col max-h-[92vh] overflow-hidden animate-in zoom-in-95">
         {/* Header */}
         <div className="flex items-center justify-between p-4 sm:p-5 border-b border-[#E6D8C7] bg-[#F8F0E5]">
           <div className="min-w-0 pr-2">
-            <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wider block">
-              {assignment.subjectName} · {assignment.teacher}
-            </span>
+            {(() => {
+              const teacherInput = {
+                teacherUid: assignment.teacherUid,
+                subjectId: assignment.subjectId,
+                teacherEmail: assignment.teacherEmail,
+                teacherName: assignment.teacher,
+              };
+              const resolvedTeacherName = teacherIdentity
+                ? teacherIdentity.resolveTeacherName(teacherInput)
+                : assignment.teacher;
+              const resolvedTeacherTarget = teacherIdentity
+                ? teacherIdentity.resolveTeacherTarget(teacherInput)
+                : null;
+              return (
+                <div className="flex items-center gap-1.5 mb-0.5 min-w-0">
+                  <UserAvatar
+                    name={resolvedTeacherName}
+                    target={resolvedTeacherTarget}
+                    viewer={teacherIdentity?.viewer}
+                    portalContext="student_portal"
+                    studentScopedSubjects={teacherIdentity?.studentScopedSubjects}
+                    size="xs"
+                    tone="warm"
+                    className="w-5 h-5 text-[9px]"
+                  />
+                  <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wider truncate">
+                    {assignment.subjectName} · {resolvedTeacherName}
+                  </span>
+                </div>
+              );
+            })()}
             <h3 className="text-base sm:text-lg font-extrabold text-[#38271C] truncate">
               {assignment.title}
             </h3>
@@ -178,16 +217,26 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
               </span>
               <span
                 className={`text-xs font-bold uppercase ${
-                  assignment.status === 'graded'
-                    ? 'text-[#493222]'
+                  isPhysical && assignment.status === 'graded' && assignment.autoZeroed
+                    ? 'text-[#C84B31]'
+                    : assignment.status === 'graded'
+                    ? 'text-[#446342]'
                     : assignment.status === 'submitted'
                     ? 'text-[#668064]'
+                    : isPhysical
+                    ? 'text-[#493222]'
                     : isClosed
                     ? 'text-[#C84B31]'
                     : 'text-amber-800'
                 }`}
               >
-                {assignment.status === 'graded'
+                {isPhysical
+                  ? assignment.status === 'graded'
+                    ? assignment.autoZeroed
+                      ? '0 · Not Submitted'
+                      : 'Graded (Physical)'
+                    : 'Hardcopy Only'
+                  : assignment.status === 'graded'
                   ? 'Graded'
                   : assignment.status === 'submitted'
                   ? 'Submitted'
@@ -198,21 +247,55 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
             </div>
           </div>
 
-          {/* Graded Feedback Banner if graded */}
+          {/* Physical Assignment Published Marks or Online Graded Feedback Banner */}
           {assignment.status === 'graded' && (
-            <div className="p-4 bg-[#EAF2E9] border border-[#C5DBC3] rounded-2xl space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-[#446342] flex items-center gap-1.5">
-                  <CheckCircle2 className="w-4 h-4 text-[#668064]" />
-                  <span>Evaluation & Marks</span>
+            <div
+              className={`p-4 rounded-2xl space-y-1.5 border ${
+                isPhysical && assignment.autoZeroed && !assignment.submittedPhysically
+                  ? 'bg-[#FDE8E4] border-[#F5C2B8]'
+                  : 'bg-[#EAF2E9] border-[#C5DBC3]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span
+                  className={`text-xs font-bold flex items-center gap-1.5 ${
+                    isPhysical && assignment.autoZeroed && !assignment.submittedPhysically
+                      ? 'text-[#C84B31]'
+                      : 'text-[#446342]'
+                  }`}
+                >
+                  {isPhysical && assignment.autoZeroed && !assignment.submittedPhysically ? (
+                    <AlertCircle className="w-4 h-4 text-[#C84B31]" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-[#668064]" />
+                  )}
+                  <span>
+                    {isPhysical
+                      ? assignment.autoZeroed && !assignment.submittedPhysically
+                        ? 'Physical Assignment — Not Submitted (Auto-Zero)'
+                        : 'Physical Assignment — Published Marks'
+                      : 'Evaluation & Marks'}
+                  </span>
                 </span>
-                <span className="text-xs font-mono font-bold text-[#446342] bg-white/80 px-2 py-0.5 rounded-md">
+                <span
+                  className={`text-xs font-mono font-extrabold px-2.5 py-0.5 rounded-md tabular-nums ${
+                    isPhysical && assignment.autoZeroed && !assignment.submittedPhysically
+                      ? 'bg-white/90 text-[#C84B31]'
+                      : 'bg-white/90 text-[#446342]'
+                  }`}
+                >
                   {assignment.grade} / {assignment.totalMarks} Marks
                 </span>
               </div>
               {assignment.teacherFeedback && (
-                <p className="text-xs text-[#446342] pt-1">
-                  <strong>Feedback:</strong> {assignment.teacherFeedback}
+                <p
+                  className={`text-xs pt-0.5 ${
+                    isPhysical && assignment.autoZeroed && !assignment.submittedPhysically
+                      ? 'text-[#9B3620]'
+                      : 'text-[#446342]'
+                  }`}
+                >
+                  <strong>Remarks:</strong> {assignment.teacherFeedback}
                 </p>
               )}
             </div>
@@ -274,8 +357,33 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
             </div>
           )}
 
-          {/* Already Submitted View */}
-          {isSubmittedOrGraded && !isEditingSubmission ? (
+          {/* Physical / Hardcopy Only Notice — Online Submission Completely Disabled */}
+          {isPhysical ? (
+            <div className="p-4 bg-[#F8F0E5] border border-[#D8C7B4] rounded-2xl space-y-2 shadow-2xs">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-xs font-extrabold text-[#493222] uppercase tracking-wide flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-[#C84B31]" />
+                  <span>Physical / Hardcopy Submission Required</span>
+                </span>
+                <span className="text-[10px] font-bold uppercase px-2 py-0.5 bg-white border border-[#D8C7B4] text-[#806A56] rounded-md">
+                  Online Upload Disabled
+                </span>
+              </div>
+              <p className="text-xs text-[#38271C] leading-relaxed">
+                Your instructor has configured this assignment for <strong>physical hardcopy submission in class</strong>. Online file uploads and text submissions are disabled.
+              </p>
+              {assignment.physicalInstructions && (
+                <div className="p-2.5 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#493222]">
+                  <strong>Hand-In Note:</strong> {assignment.physicalInstructions}
+                </div>
+              )}
+              {assignment.status !== 'graded' && (
+                <p className="text-[11px] font-semibold text-[#806A56] pt-0.5">
+                  Status: Awaiting instructor physical evaluation. Your official marks will appear here once finalized and published.
+                </p>
+              )}
+            </div>
+          ) : isSubmittedOrGraded && !isEditingSubmission ? (
             <div className="p-4 bg-white border border-[#668064]/30 rounded-2xl space-y-3 shadow-2xs">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-[#668064] flex items-center gap-1.5">
@@ -432,7 +540,7 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
             Close
           </button>
 
-          {(!isSubmittedOrGraded || isEditingSubmission) && !isClosed && (
+          {!isPhysical && (!isSubmittedOrGraded || isEditingSubmission) && !isClosed && (
             <button
               type="button"
               onClick={handleInitiateSubmit}

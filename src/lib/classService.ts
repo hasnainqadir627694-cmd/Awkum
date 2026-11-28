@@ -1,19 +1,46 @@
-import { db } from './firebase';
+import { auth, db } from './firebase';
 import {
   collection,
   doc,
   setDoc,
-  deleteDoc,
+  getDocs,
+  query,
+  where,
   onSnapshot,
   serverTimestamp,
 } from 'firebase/firestore';
 import { ClassSection } from '../data/adminData';
-import { recordAuditLog } from './authService';
+import { MASTER_ADMIN_EMAIL, recordAuditLog } from './authService';
+import {
+  auditClassDeletion,
+  executePermanentClassDeletion,
+} from './academicDeletionService';
+import { removeSubjectFromCache } from './subjectService';
 
 let classesCache: ClassSection[] = [];
 
+export function isArchivedClassRecord(data?: Record<string, any> | null): boolean {
+  if (!data) return false;
+  return data.isArchived === true || data.status === 'Archived' || data.deactivated === true;
+}
+
 export function getCachedClasses(): ClassSection[] {
-  return classesCache;
+  return classesCache.filter((c) => !isArchivedClassRecord(c));
+}
+
+export function resetClassesCache(): void {
+  classesCache = [];
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('classhub_classes_changed', { detail: [] }));
+  }
+}
+
+export function removeClassFromCache(classId: string): void {
+  const cleanId = classId.trim();
+  classesCache = classesCache.filter((c) => c.id !== cleanId);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('classhub_classes_changed', { detail: [...classesCache] }));
+  }
 }
 
 /**
@@ -23,7 +50,7 @@ export function getCachedClasses(): ClassSection[] {
 export function subscribeToClasses(
   onUpdate: (classes: ClassSection[]) => void
 ): () => void {
-  onUpdate([...classesCache]);
+  onUpdate(getCachedClasses());
 
   if (!db) {
     return () => {};
@@ -38,6 +65,9 @@ export function subscribeToClasses(
         snapshot.forEach((d) => {
           if (d.exists()) {
             const data = d.data();
+            if (isArchivedClassRecord(data)) {
+              return;
+            }
             list.push({
               id: d.id,
               class: data.class || '',
@@ -46,6 +76,7 @@ export function subscribeToClasses(
               assignedCR: data.assignedCR || null,
               assignedCREmail: data.assignedCREmail || undefined,
               status: data.status === 'Inactive' ? 'Inactive' : 'Active',
+              isArchived: false,
             });
           }
         });
@@ -57,7 +88,7 @@ export function subscribeToClasses(
       },
       (error) => {
         console.info('[Class Service] Classes listener notice:', error.message);
-        onUpdate([...classesCache]);
+        onUpdate(getCachedClasses());
       }
     );
 
@@ -106,6 +137,7 @@ export async function saveClassSection(
     assignedCR: classItem.assignedCR || null,
     assignedCREmail: classItem.assignedCREmail || undefined,
     status: classItem.status === 'Inactive' ? 'Inactive' : 'Active',
+    isArchived: false,
   };
 
   // Update memory cache immediately
@@ -125,7 +157,8 @@ export async function saveClassSection(
         totalStudents: Number(classItem.totalStudents) || 0,
         assignedCR: classItem.assignedCR || null,
         assignedCREmail: classItem.assignedCREmail || null,
-        status: classItem.status === 'Inactive' ? 'Inactive' : 'Active',
+        status: itemToSave.status,
+        isArchived: false,
         updatedAt: serverTimestamp(),
       });
 
@@ -149,49 +182,212 @@ export async function saveClassSection(
   return { success: true };
 }
 
+export interface ClassDependencyReport {
+  hasDependencies: boolean;
+  subjectsInClassCount: number;
+  enrolledStudentsCount: number;
+  attendanceSessionsCount: number;
+  schedulesCount: number;
+  activeCRCount: number;
+  assignmentsCount: number;
+  documentsCount: number;
+  noticesCount: number;
+  announcementsCount: number;
+  questionsCount: number;
+  legacyStudentsCount: number;
+  totalDependencies: number;
+}
+
 /**
- * Safely deactivates or removes a class section if no dependent academic records exist
+ * Authoritatively audits all dependencies in the permanent deletion blast radius for a class/section.
  */
-export async function removeClassSection(
+export async function checkClassDependencies(
+  classId: string,
+  className?: string,
+  section?: string
+): Promise<ClassDependencyReport> {
+  const result: ClassDependencyReport = {
+    hasDependencies: false,
+    subjectsInClassCount: 0,
+    enrolledStudentsCount: 0,
+    attendanceSessionsCount: 0,
+    schedulesCount: 0,
+    activeCRCount: 0,
+    assignmentsCount: 0,
+    documentsCount: 0,
+    noticesCount: 0,
+    announcementsCount: 0,
+    questionsCount: 0,
+    legacyStudentsCount: 0,
+    totalDependencies: 0,
+  };
+
+  if (!classId) return result;
+
+  if (auth?.currentUser) {
+    try {
+      const serverReport = await auditClassDeletion(classId);
+      return {
+        hasDependencies: serverReport.hasDependencies,
+        subjectsInClassCount: serverReport.subjectsInClassCount,
+        enrolledStudentsCount: serverReport.enrolledStudentsCount,
+        attendanceSessionsCount: serverReport.attendanceSessionsCount,
+        schedulesCount: serverReport.schedulesCount,
+        activeCRCount: serverReport.activeCRCount,
+        assignmentsCount: serverReport.assignmentsCount,
+        documentsCount: serverReport.documentsCount,
+        noticesCount: serverReport.noticesCount,
+        announcementsCount: serverReport.announcementsCount,
+        questionsCount: serverReport.questionsCount,
+        legacyStudentsCount: serverReport.legacyStudentsCount,
+        totalDependencies: serverReport.totalDependencies,
+      };
+    } catch (err) {
+      console.info('[Class Service] Server audit fallback notice:', err);
+    }
+  }
+
+  if (!db) return result;
+
+  const targetClass = classesCache.find((c) => c.id === classId);
+  const resolvedClass = (className || targetClass?.class || '').trim();
+  const resolvedSection = (section || targetClass?.section || '').trim();
+  const classKey = `${resolvedClass} ${resolvedSection}`.trim();
+
+  try {
+    const [usersSnap, attSnap, schedSnap, crSnap] = await Promise.all([
+      getDocs(collection(db, 'users')),
+      getDocs(collection(db, 'attendanceSessions')),
+      getDocs(collection(db, 'schedules')),
+      getDocs(query(collection(db, 'crAssignments'), where('status', '==', 'active'))),
+    ]);
+
+    let studentMatches = 0;
+    usersSnap.forEach((d) => {
+      const data = d.data();
+      if (data.status !== 'deleted' && data.deleted !== true) {
+        const uClass = (data.assignedClass || '').trim().toLowerCase();
+        if (
+          uClass === classKey.toLowerCase() ||
+          uClass === classKey.toLowerCase().replace(/\s+/g, '') ||
+          uClass === classId.toLowerCase()
+        ) {
+          studentMatches++;
+        }
+      }
+    });
+    result.enrolledStudentsCount = studentMatches;
+
+    let attMatches = 0;
+    attSnap.forEach((d) => {
+      const data = d.data();
+      const aClass = (data.classId || '').trim().toLowerCase();
+      if (
+        aClass === classKey.toLowerCase() ||
+        aClass === classKey.toLowerCase().replace(/\s+/g, '') ||
+        aClass === classId.toLowerCase()
+      ) {
+        attMatches++;
+      }
+    });
+    result.attendanceSessionsCount = attMatches;
+
+    let schedMatches = 0;
+    schedSnap.forEach((d) => {
+      const sId = d.id.toLowerCase();
+      if (
+        sId === classKey.toLowerCase() ||
+        sId === classKey.toLowerCase().replace(/\s+/g, '') ||
+        sId === classId.toLowerCase()
+      ) {
+        schedMatches++;
+      }
+    });
+    result.schedulesCount = schedMatches;
+
+    let crMatches = 0;
+    crSnap.forEach((d) => {
+      const data = d.data();
+      const cClass = (data.assignedClass || '').trim().toLowerCase();
+      if (
+        cClass === classKey.toLowerCase() ||
+        cClass === classKey.toLowerCase().replace(/\s+/g, '') ||
+        cClass === classId.toLowerCase()
+      ) {
+        crMatches++;
+      }
+    });
+    result.activeCRCount = crMatches;
+
+    result.totalDependencies =
+      result.enrolledStudentsCount +
+      result.attendanceSessionsCount +
+      result.schedulesCount +
+      result.activeCRCount;
+
+    result.hasDependencies = result.totalDependencies > 0;
+    return result;
+  } catch (err) {
+    console.info('[Class Service] Dependency audit notice:', err);
+    return result;
+  }
+}
+
+/**
+ * Permanently deletes an academic class/section and everything linked to it
+ * (class-scoped subjects, enrolled student & CR accounts, CR assignments,
+ * attendance sessions, timetables, assignments, documents, notices, and Q&A)
+ * after typed confirmation and Master Admin password re-authentication.
+ */
+export async function deleteClassSection(
   classId: string,
   adminEmail: string,
-  enrolledStudentsCount = 0
-): Promise<{ success: boolean; error?: string }> {
-  if (enrolledStudentsCount > 0) {
-    // If students are enrolled, soft-deactivate instead of destructive deletion to preserve academic integrity
-    const existing = classesCache.find((c) => c.id === classId);
-    if (existing) {
-      existing.status = 'Inactive';
-      if (db) {
-        await setDoc(doc(db, 'classes', classId), { status: 'Inactive', updatedAt: serverTimestamp() }, { merge: true });
-      }
-      await recordAuditLog({
-        action: 'Class Deactivated',
-        performedBy: adminEmail,
-        details: `Class ${existing.class} ${existing.section} marked Inactive (${enrolledStudentsCount} enrolled students preserved)`,
-        category: 'academic',
-        status: 'warning',
-      });
-      return { success: true };
-    }
+  securityConfirmation: {
+    confirmName: string;
+    adminPassword?: string;
+    useGoogleReauth?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  isPermanentlyDeleted?: boolean;
+  deletedDocumentsCount?: number;
+  deletedSubjectIds?: string[];
+  removedUserIds?: string[];
+  authUsersDeletedCount?: number;
+  error?: string;
+}> {
+  const cleanAdmin = (adminEmail || '').trim().toLowerCase();
+  if (!cleanAdmin || cleanAdmin !== MASTER_ADMIN_EMAIL.toLowerCase()) {
+    return { success: false, error: 'Unauthorized: Only Master Administrator can delete academic classes.' };
   }
 
-  // If no enrolled students, remove document
-  classesCache = classesCache.filter((c) => c.id !== classId);
-  if (db) {
-    try {
-      await deleteDoc(doc(db, 'classes', classId));
-      await recordAuditLog({
-        action: 'Class Removed',
-        performedBy: adminEmail,
-        details: `Removed unused class ID ${classId}`,
-        category: 'academic',
-        status: 'warning',
-      });
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Failed to delete class.' };
-    }
-  }
+  try {
+    const res = await executePermanentClassDeletion({
+      classId,
+      confirmName: securityConfirmation.confirmName,
+      adminPassword: securityConfirmation.adminPassword,
+      useGoogleReauth: securityConfirmation.useGoogleReauth,
+    });
 
-  return { success: true };
+    removeClassFromCache(classId);
+    for (const subjId of res.deletedSubjectIds || []) {
+      removeSubjectFromCache(subjId);
+    }
+
+    return {
+      success: true,
+      isPermanentlyDeleted: true,
+      deletedDocumentsCount: res.deletedDocumentsCount,
+      deletedSubjectIds: res.deletedSubjectIds,
+      removedUserIds: res.removedUserIds,
+      authUsersDeletedCount: res.authUsersDeletedCount,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Failed to permanently delete class section.',
+    };
+  }
 }
+
+export const removeClassSection = deleteClassSection;

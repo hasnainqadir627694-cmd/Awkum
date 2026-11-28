@@ -3,6 +3,13 @@
  * AWKUM ClassHub — Asia/Karachi Timezone Authority
  */
 
+import {
+  type AcademicCalendarContext,
+  type AcademicDateDecision,
+  evaluateAcademicCalendarDate,
+  isValidIsoDateString,
+} from './academicCalendarPolicy';
+
 export type WeekdayCode =
   | 'Mon'
   | 'Tue'
@@ -48,6 +55,7 @@ export interface RecurringScheduleEntry {
   subjectCode?: string;
   code?: string;
   room?: string;
+  teacherUid?: string;
   teacherName?: string;
   teacherEmail?: string;
   notes?: string;
@@ -80,12 +88,23 @@ export interface ScheduleOverrideItem {
   classId: string;
   date: string; // YYYY-MM-DD
   entryId: string;
-  type: 'cancelled' | 'rescheduled' | 'cancel' | 'reschedule';
+  type: 'cancelled' | 'rescheduled' | 'cancel' | 'reschedule' | 'restored';
   rescheduledStartTime?: string;
   rescheduledEndTime?: string;
   rescheduledRoom?: string;
   rescheduledTeacher?: string;
   reason?: string;
+  cancellationReason?: string | null;
+  cancellationNote?: string | null;
+  cancelledByUid?: string;
+  cancelledByName?: string;
+  cancelledAt?: string;
+  restoredAt?: string | null;
+  restoredByName?: string | null;
+  exceptionId?: string;
+  sectionId?: string;
+  academicClassId?: string;
+  subjectId?: string;
   createdAt?: string;
   createdBy?: any;
 }
@@ -93,6 +112,7 @@ export interface ScheduleOverrideItem {
 export interface ScheduledClassOccurrence {
   id: string;
   occurrenceId?: string;
+  exceptionId?: string;
   entryId: string;
   classId: string;
   date: string;
@@ -106,12 +126,17 @@ export interface ScheduledClassOccurrence {
   subjectCode?: string;
   code?: string;
   room?: string;
+  teacherUid?: string;
   teacherName?: string;
   teacherEmail?: string;
   status: 'scheduled' | 'cancelled' | 'rescheduled';
   isCancelled?: boolean;
   isRescheduled?: boolean;
+  wasRestored?: boolean;
   cancelReason?: string;
+  cancelNote?: string;
+  cancelledByName?: string;
+  cancelledAt?: string;
   rescheduleReason?: string;
   override?: ScheduleOverrideItem;
 }
@@ -135,6 +160,9 @@ export interface LiveScheduleState {
   countdown?: ScheduleCountdown;
   todayClasses?: ScheduledClassOccurrence[];
   todayOccurrences: ScheduledClassOccurrence[];
+  hasCancelledToday?: boolean;
+  allCancelledToday?: boolean;
+  calendarDecision?: AcademicDateDecision;
 }
 
 /**
@@ -372,20 +400,43 @@ export function validateScheduleDraft(
 
 /**
  * Resolves recurring schedule entries into concrete occurrences for a specific calendar date,
- * taking date-specific cancellations and reschedules into account.
+ * enforcing CR published status, schedule startDate/endDate bounds, optional Admin Academic
+ * Calendar rules (holidays, closures, semester breaks, semester bounds), and date-specific
+ * cancellations/reschedules.
  */
 export function getOccurrencesForDate(
   schedule?: RecurringSchedule | null,
   targetDate?: string,
-  overrides?: ScheduleOverrideItem[]
+  overrides?: ScheduleOverrideItem[],
+  calendarContext?: AcademicCalendarContext
 ): ScheduledClassOccurrence[] {
-  if (!schedule || !Array.isArray(schedule.items) || schedule.items.length === 0) {
+  if (!schedule || schedule.status === 'draft' || !Array.isArray(schedule.items) || schedule.items.length === 0) {
     return [];
   }
 
   const karachi = getKarachiDateTime();
   const dateStr = targetDate || karachi.date;
-  const targetDay = getWeekdayForDateString(dateStr);
+  if (!isValidIsoDateString(dateStr)) {
+    return [];
+  }
+
+  // Enforce institutional semester boundaries, schedule startDate/endDate, and active holidays/closures
+  const decision = evaluateAcademicCalendarDate({
+    date: dateStr,
+    schedule,
+    classId: calendarContext?.classId ?? null,
+    className: calendarContext?.className ?? null,
+    sectionId: calendarContext?.sectionId ?? null,
+    sectionName: calendarContext?.sectionName ?? null,
+    assignedClass: calendarContext?.assignedClass ?? schedule.classId,
+    settings: calendarContext?.settings ?? null,
+    entries: calendarContext?.entries ?? [],
+  });
+  if (!decision.eligible) {
+    return [];
+  }
+
+  const targetDay = decision.weekday || getWeekdayForDateString(dateStr);
 
   const dayEntries = schedule.items.filter((item) => normalizeWeekday(item.day) === targetDay);
   const relevantOverrides = (overrides || []).filter((o) => o.date === dateStr);
@@ -400,14 +451,23 @@ export function getOccurrencesForDate(
     let room = entry.room;
     let isCancelled = false;
     let isRescheduled = false;
+    let wasRestored = false;
     let cancelReason: string | undefined;
+    let cancelNote: string | undefined;
+    let cancelledByName: string | undefined;
+    let cancelledAt: string | undefined;
     let rescheduleReason: string | undefined;
 
     if (override) {
       if (override.type === 'cancel' || override.type === 'cancelled') {
         status = 'cancelled';
         isCancelled = true;
-        cancelReason = override.reason;
+        cancelReason = override.cancellationReason || override.reason || undefined;
+        cancelNote = override.cancellationNote || undefined;
+        cancelledByName =
+          override.cancelledByName ||
+          (typeof override.createdBy === 'object' ? override.createdBy?.name : undefined);
+        cancelledAt = override.cancelledAt || override.createdAt;
       } else if (override.type === 'reschedule' || override.type === 'rescheduled') {
         status = 'rescheduled';
         isRescheduled = true;
@@ -415,6 +475,9 @@ export function getOccurrencesForDate(
         if (override.rescheduledStartTime) startTime = override.rescheduledStartTime;
         if (override.rescheduledEndTime) endTime = override.rescheduledEndTime;
         if (override.rescheduledRoom) room = override.rescheduledRoom;
+      } else if (override.type === 'restored') {
+        status = 'scheduled';
+        wasRestored = true;
       }
     }
 
@@ -423,6 +486,7 @@ export function getOccurrencesForDate(
     occurrences.push({
       id: occurrenceId,
       occurrenceId,
+      exceptionId: override?.exceptionId || override?.id,
       entryId: entry.id,
       classId: schedule.classId,
       date: dateStr,
@@ -436,14 +500,19 @@ export function getOccurrencesForDate(
       subjectCode: entry.subjectCode || entry.code,
       code: entry.code || entry.subjectCode,
       room,
+      teacherUid: entry.teacherUid,
       teacherName: entry.teacherName,
       teacherEmail: entry.teacherEmail,
       status,
       isCancelled,
       isRescheduled,
+      wasRestored,
       cancelReason,
+      cancelNote,
+      cancelledByName,
+      cancelledAt,
       rescheduleReason,
-      override,
+      override: override?.type === 'restored' ? undefined : override,
     });
   }
 
@@ -459,10 +528,22 @@ export function getOccurrencesForDate(
 export function calculateLiveScheduleState(
   schedule?: RecurringSchedule | null,
   overrides?: ScheduleOverrideItem[],
-  refDate?: Date
+  refDate?: Date,
+  calendarContext?: AcademicCalendarContext
 ): LiveScheduleState {
   const karachi = getKarachiDateTime(refDate);
-  const todayOccurrences = getOccurrencesForDate(schedule, karachi.date, overrides);
+  const calendarDecision = evaluateAcademicCalendarDate({
+    date: karachi.date,
+    schedule: schedule || null,
+    classId: calendarContext?.classId ?? null,
+    className: calendarContext?.className ?? null,
+    sectionId: calendarContext?.sectionId ?? null,
+    sectionName: calendarContext?.sectionName ?? null,
+    assignedClass: calendarContext?.assignedClass ?? schedule?.classId ?? null,
+    settings: calendarContext?.settings ?? null,
+    entries: calendarContext?.entries ?? [],
+  });
+  const todayOccurrences = getOccurrencesForDate(schedule, karachi.date, overrides, calendarContext);
 
   if (todayOccurrences.length === 0) {
     return {
@@ -470,6 +551,7 @@ export function calculateLiveScheduleState(
       state: 'no_classes_today',
       todayClasses: [],
       todayOccurrences: [],
+      calendarDecision,
     };
   }
 
@@ -494,6 +576,10 @@ export function calculateLiveScheduleState(
       nextClass = occ;
     }
   }
+
+  const hasCancelledToday = todayOccurrences.some((occ) => occ.isCancelled || occ.status === 'cancelled');
+  const hadActiveClassesToday = todayOccurrences.some((occ) => !occ.isCancelled && occ.status !== 'cancelled');
+  const allCancelledToday = todayOccurrences.length > 0 && !hadActiveClassesToday;
 
   // Determine overall status
   if (currentClass) {
@@ -524,6 +610,8 @@ export function calculateLiveScheduleState(
       },
       todayClasses: todayOccurrences,
       todayOccurrences,
+      hasCancelledToday,
+      allCancelledToday,
     };
   }
 
@@ -552,14 +640,17 @@ export function calculateLiveScheduleState(
       },
       todayClasses: todayOccurrences,
       todayOccurrences,
+      hasCancelledToday,
+      allCancelledToday,
     };
   }
 
-  const hadClassesToday = todayOccurrences.some((occ) => !occ.isCancelled);
   return {
     status: 'completed',
-    state: hadClassesToday ? 'completed_today' : 'no_classes_today',
+    state: hadActiveClassesToday ? 'completed_today' : 'no_classes_today',
     todayClasses: todayOccurrences,
     todayOccurrences,
+    hasCancelledToday,
+    allCancelledToday,
   };
 }

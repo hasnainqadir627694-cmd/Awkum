@@ -7,8 +7,19 @@ import {
   AlertCircle,
   CheckCircle2,
   Radio,
+  ExternalLink,
 } from 'lucide-react';
 import { VoiceInstructionPlayer } from '../common/VoiceInstructionPlayer';
+import {
+  acquireMicrophoneStream,
+  classifyMicrophoneError,
+  detectMicrophonePolicyAllowed,
+  formatRecordingTime,
+  isEmbeddedInIframe,
+  MicrophoneErrorDiagnosis,
+  queryMicrophonePermissionState,
+  selectSupportedAudioMimeType,
+} from '../../lib/voiceRecorderUtils';
 
 interface VoiceRecorderProps {
   onAudioReady: (audioBlob: Blob | null, durationSeconds: number, durationFormatted: string) => void;
@@ -22,74 +33,154 @@ export const VoiceRecorder: React.FC<VoiceRecorderProps> = ({
   disabled = false,
 }) => {
   const [isRecording, setIsRecording] = useState(false);
+  const [isRequestingMic, setIsRequestingMic] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [audioUrl, setAudioUrl] = useState<string | null>(initialAudioUrl || null);
-  const [errorMessage, setErrorMessage] = useState<string>('');
-  const [isHolding, setIsHolding] = useState(false);
+  const [errorDiagnosis, setErrorDiagnosis] = useState<MicrophoneErrorDiagnosis | null>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
-  const timerIntervalRef = useRef<any>(null);
+  const timerIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const holdStartTimestampRef = useRef<number>(0);
+  const isHoldingRef = useRef<boolean>(false);
+  const isRequestingMicRef = useRef<boolean>(false);
+  const cancelledBeforeReadyRef = useRef<boolean>(false);
+  const recordingStartAtRef = useRef<number>(0);
+  const recordingSecondsRef = useRef<number>(0);
   const activeStreamRef = useRef<MediaStream | null>(null);
+  const audioUrlRef = useRef<string | null>(initialAudioUrl || null);
   const MAX_SECONDS = 180; // 3 minutes max
+
+  const revokeBlobUrlIfOwned = useCallback((url: string | null) => {
+    if (url && url.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revocation errors
+      }
+    }
+  }, []);
+
+  const releaseActiveStream = useCallback(() => {
+    if (activeStreamRef.current) {
+      activeStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      });
+      activeStreamRef.current = null;
+    }
+  }, []);
 
   // Cleanup on unmount
   useEffect(() => {
     return () => {
-      if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+      if (timerIntervalRef.current) {
+        clearInterval(timerIntervalRef.current);
+        timerIntervalRef.current = null;
+      }
       if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
         try {
           mediaRecorderRef.current.stop();
-        } catch {}
+        } catch {
+          // Ignore stop errors on unmount
+        }
       }
-      if (activeStreamRef.current) {
-        activeStreamRef.current.getTracks().forEach((t) => t.stop());
-      }
+      releaseActiveStream();
+      revokeBlobUrlIfOwned(audioUrlRef.current);
     };
+  }, [releaseActiveStream, revokeBlobUrlIfOwned]);
+
+  const stopRecording = useCallback(() => {
+    if (timerIntervalRef.current) {
+      clearInterval(timerIntervalRef.current);
+      timerIntervalRef.current = null;
+    }
+    isHoldingRef.current = false;
+
+    if (isRequestingMicRef.current) {
+      cancelledBeforeReadyRef.current = true;
+    }
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore stop errors
+      }
+    }
+    setIsRecording(false);
   }, []);
 
-  const formatTime = (totalSec: number) => {
-    const m = Math.floor(totalSec / 60);
-    const s = Math.floor(totalSec % 60);
-    return `${m}:${s < 10 ? '0' : ''}${s}`;
-  };
+  const startRecording = useCallback(async () => {
+    if (disabled || isRecording || isRequestingMicRef.current) return;
 
-  const startRecording = async () => {
-    if (disabled || isRecording) return;
-    setErrorMessage('');
+    setErrorDiagnosis(null);
+    cancelledBeforeReadyRef.current = false;
 
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setErrorMessage(
-        'Voice recording is not supported in this browser. Please use Chrome, Edge, or Firefox.'
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      const policyAllowed = detectMicrophonePolicyAllowed();
+      setErrorDiagnosis(
+        classifyMicrophoneError({
+          errName: policyAllowed === false ? 'SecurityError' : 'NotSupportedError',
+          errMessage:
+            policyAllowed === false
+              ? 'Disallowed by permissions policy.'
+              : 'Voice recording is not supported in this browser. Please use Chrome, Edge, or Firefox.',
+          isSecureContext: typeof window !== 'undefined' ? window.isSecureContext : true,
+          policyAllowed,
+          inIframe: isEmbeddedInIframe(),
+        })
       );
       return;
     }
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
+    if (typeof MediaRecorder === 'undefined') {
+      setErrorDiagnosis({
+        code: 'unsupported',
+        message:
+          'Audio recording (MediaRecorder) is unavailable in this browser. Please update or switch to Chrome, Edge, or Firefox.',
+        canOpenStandalone: false,
       });
+      return;
+    }
+
+    isRequestingMicRef.current = true;
+    setIsRequestingMic(true);
+
+    try {
+      const stream = await acquireMicrophoneStream(navigator.mediaDevices);
+
+      // If user released hold/cancelled while the permission prompt or mic open was in progress
+      if (cancelledBeforeReadyRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
       activeStreamRef.current = stream;
       audioChunksRef.current = [];
 
-      let mimeType = '';
-      if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported) {
-        if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
-          mimeType = 'audio/webm;codecs=opus';
-        } else if (MediaRecorder.isTypeSupported('audio/mp4')) {
-          mimeType = 'audio/mp4';
-        } else if (MediaRecorder.isTypeSupported('audio/ogg')) {
-          mimeType = 'audio/ogg';
-        }
-      }
+      const mimeType = selectSupportedAudioMimeType(
+        typeof MediaRecorder.isTypeSupported === 'function'
+          ? (candidate) => MediaRecorder.isTypeSupported(candidate)
+          : undefined
+      );
 
       const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
       mediaRecorderRef.current = recorder;
+
+      // Clear any prior preview audio only once the new recorder is ready
+      if (audioUrlRef.current) {
+        revokeBlobUrlIfOwned(audioUrlRef.current);
+        audioUrlRef.current = null;
+        setAudioUrl(null);
+      }
 
       recorder.ondataavailable = (event) => {
         if (event.data && event.data.size > 0) {
@@ -99,126 +190,164 @@ export const VoiceRecorder: React.FC<VoiceRecorderProps> = ({
 
       recorder.onstop = () => {
         const audioBlob = new Blob(audioChunksRef.current, {
-          type: mimeType || 'audio/webm',
+          type: mimeType || recorder.mimeType || 'audio/webm',
         });
+        const elapsedSec = Math.max(
+          1,
+          recordingSecondsRef.current ||
+            Math.round((Date.now() - recordingStartAtRef.current) / 1000)
+        );
+        const formatted = formatRecordingTime(elapsedSec);
         const url = URL.createObjectURL(audioBlob);
+
+        revokeBlobUrlIfOwned(audioUrlRef.current);
+        audioUrlRef.current = url;
+        recordingSecondsRef.current = elapsedSec;
+        setRecordingSeconds(elapsedSec);
         setAudioUrl(url);
+        onAudioReady(audioBlob, elapsedSec, formatted);
 
-        // Get final seconds
-        setRecordingSeconds((finalSec) => {
-          const formatted = formatTime(finalSec || 1);
-          onAudioReady(audioBlob, finalSec || 1, formatted);
-          return finalSec;
-        });
-
-        // Release hardware mic
-        stream.getTracks().forEach((track) => track.stop());
-        activeStreamRef.current = null;
+        releaseActiveStream();
       };
 
       recorder.start(200); // 200ms slices
-      setIsRecording(true);
+      recordingStartAtRef.current = Date.now();
+      recordingSecondsRef.current = 0;
       setRecordingSeconds(0);
+      setIsRecording(true);
 
       timerIntervalRef.current = setInterval(() => {
-        setRecordingSeconds((prev) => {
-          if (prev + 1 >= MAX_SECONDS) {
-            stopRecording();
-            return MAX_SECONDS;
-          }
-          return prev + 1;
-        });
-      }, 1000);
-    } catch (err: any) {
-      console.warn('[Voice Recorder] Microphone access issue:', err?.message || err);
-      const isPermissionDenied =
-        err?.name === 'NotAllowedError' ||
-        err?.name === 'PermissionDeniedError' ||
-        String(err).includes('Permission denied') ||
-        String(err).includes('NotAllowedError');
+        const elapsed = Math.floor((Date.now() - recordingStartAtRef.current) / 1000);
+        const clamped = Math.min(elapsed, MAX_SECONDS);
+        recordingSecondsRef.current = clamped;
+        setRecordingSeconds(clamped);
 
-      if (isPermissionDenied) {
-        setErrorMessage(
-          'Microphone permission is blocked. Please allow microphone access in your browser settings to record voice notes.'
-        );
-      } else {
-        setErrorMessage(
-          err?.message || 'Unable to access your microphone hardware. Please check audio settings.'
-        );
+        if (clamped >= MAX_SECONDS) {
+          stopRecording();
+        }
+      }, 250);
+    } catch (err: any) {
+      console.warn('[Voice Recorder] Microphone access issue:', err?.name, err?.message || err);
+      releaseActiveStream();
+
+      const [policyAllowed, permissionState] = await Promise.all([
+        Promise.resolve(detectMicrophonePolicyAllowed()),
+        queryMicrophonePermissionState(),
+      ]);
+
+      setErrorDiagnosis(
+        classifyMicrophoneError({
+          errName: err?.name,
+          errMessage: err?.message || String(err || ''),
+          isSecureContext: typeof window !== 'undefined' ? window.isSecureContext : true,
+          policyAllowed,
+          permissionState,
+          inIframe: isEmbeddedInIframe(),
+        })
+      );
+    } finally {
+      isRequestingMicRef.current = false;
+      setIsRequestingMic(false);
+    }
+  }, [
+    disabled,
+    isRecording,
+    onAudioReady,
+    releaseActiveStream,
+    revokeBlobUrlIfOwned,
+    stopRecording,
+  ]);
+
+  const discardAudio = useCallback(() => {
+    if (timerIntervalRef.current) {
+      clearInterval(timerIntervalRef.current);
+      timerIntervalRef.current = null;
+    }
+    isHoldingRef.current = false;
+    cancelledBeforeReadyRef.current = true;
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+      try {
+        // Prevent onstop from resurrecting discarded audio
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore stop errors
       }
     }
-  };
-
-  const stopRecording = useCallback(() => {
-    if (timerIntervalRef.current) {
-      clearInterval(timerIntervalRef.current);
-      timerIntervalRef.current = null;
-    }
-
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-      try {
-        mediaRecorderRef.current.stop();
-      } catch {}
-    }
-    setIsRecording(false);
-    setIsHolding(false);
-  }, []);
-
-  const discardAudio = () => {
-    if (timerIntervalRef.current) {
-      clearInterval(timerIntervalRef.current);
-      timerIntervalRef.current = null;
-    }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-      try {
-        mediaRecorderRef.current.stop();
-      } catch {}
-    }
-    if (activeStreamRef.current) {
-      activeStreamRef.current.getTracks().forEach((t) => t.stop());
-      activeStreamRef.current = null;
-    }
+    releaseActiveStream();
+    revokeBlobUrlIfOwned(audioUrlRef.current);
+    audioUrlRef.current = null;
+    recordingSecondsRef.current = 0;
 
     setIsRecording(false);
-    setIsHolding(false);
     setAudioUrl(null);
     setRecordingSeconds(0);
-    setErrorMessage('');
+    setErrorDiagnosis(null);
     onAudioReady(null, 0, '0:00');
-  };
+  }, [onAudioReady, releaseActiveStream, revokeBlobUrlIfOwned]);
 
   // WhatsApp-Style Hold to Record handlers
   const handlePointerDown = () => {
-    if (disabled || audioUrl) return;
+    if (disabled || audioUrl || isRecording || isRequestingMicRef.current) return;
     holdStartTimestampRef.current = Date.now();
-    setIsHolding(true);
-    startRecording();
+    isHoldingRef.current = true;
+    void startRecording();
   };
 
   const handlePointerUp = () => {
+    const wasHolding = isHoldingRef.current;
+    isHoldingRef.current = false;
+
     if (!isRecording) {
-      setIsHolding(false);
       return;
     }
-    // If hold was very short (< 400ms), let it continue recording so tap works as toggle
+    // If hold was short (< 400ms), let recording continue so tap works as toggle
     const duration = Date.now() - holdStartTimestampRef.current;
-    if (duration > 400 && isHolding) {
+    if (duration > 400 && wasHolding) {
       stopRecording();
     }
+  };
+
+  const handlePointerCancel = () => {
+    isHoldingRef.current = false;
   };
 
   return (
     <div className="space-y-3">
       {/* Error Message */}
-      {errorMessage && (
+      {errorDiagnosis && (
         <div className="p-3 bg-[#FDE8E4] border border-[#F5C2B8] text-[#C84B31] text-xs rounded-2xl flex items-start justify-between gap-2">
-          <div className="flex items-start gap-2">
+          <div className="flex items-start gap-2 min-w-0">
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span className="leading-relaxed">{errorMessage}</span>
+            <div className="space-y-1.5 min-w-0">
+              <span className="leading-relaxed block">{errorDiagnosis.message}</span>
+              <div className="flex items-center gap-3 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => void startRecording()}
+                  disabled={disabled || isRequestingMic}
+                  className="text-[11px] font-bold text-[#493222] hover:underline cursor-pointer disabled:opacity-50"
+                >
+                  Try Again
+                </button>
+                {errorDiagnosis.canOpenStandalone && typeof window !== 'undefined' && (
+                  <a
+                    href={window.location.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-[#493222] hover:underline"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Open App in New Tab</span>
+                  </a>
+                )}
+              </div>
+            </div>
           </div>
           <button
             type="button"
-            onClick={() => setErrorMessage('')}
+            onClick={() => setErrorDiagnosis(null)}
             className="text-[11px] font-bold text-[#806A56] hover:text-[#38271C] underline shrink-0 cursor-pointer"
           >
             Dismiss
@@ -241,8 +370,8 @@ export const VoiceRecorder: React.FC<VoiceRecorderProps> = ({
                 <Radio className="w-3.5 h-3.5 animate-pulse" />
                 <span>Recording Spoken Voice Instructions</span>
               </span>
-              <span className="text-xs font-mono font-bold text-[#493222]">
-                {formatTime(recordingSeconds)} / {formatTime(MAX_SECONDS)}
+              <span className="text-xs font-mono font-bold text-[#493222] tabular-nums">
+                {formatRecordingTime(recordingSeconds)} / {formatRecordingTime(MAX_SECONDS)}
               </span>
             </div>
 
@@ -253,7 +382,7 @@ export const VoiceRecorder: React.FC<VoiceRecorderProps> = ({
                   key={i}
                   className="w-1 bg-[#C84B31] rounded-full animate-pulse"
                   style={{
-                    height: `${Math.max(20, (h * (recordingSeconds % 3 + 1)) / 3)}%`,
+                    height: `${Math.max(20, (h * ((recordingSeconds % 3) + 1)) / 3)}%`,
                     animationDuration: `${0.4 + (i % 4) * 0.15}s`,
                   }}
                 />
@@ -292,8 +421,8 @@ export const VoiceRecorder: React.FC<VoiceRecorderProps> = ({
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={startRecording}
-                disabled={disabled}
+                onClick={() => void startRecording()}
+                disabled={disabled || isRequestingMic}
                 className="px-2.5 py-1 text-[11px] font-bold text-[#493222] hover:bg-[#F8F0E5] rounded-lg transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-50"
                 title="Discard and record fresh voice note"
               >
@@ -316,7 +445,7 @@ export const VoiceRecorder: React.FC<VoiceRecorderProps> = ({
           {/* Interactive Player with Scrubber */}
           <VoiceInstructionPlayer
             audioUrl={audioUrl}
-            durationFormatted={formatTime(recordingSeconds)}
+            durationFormatted={formatRecordingTime(recordingSeconds)}
             title="Spoken Assignment Instructions Preview"
             compact={false}
           />
@@ -327,8 +456,9 @@ export const VoiceRecorder: React.FC<VoiceRecorderProps> = ({
           <div
             onPointerDown={handlePointerDown}
             onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerCancel}
             className={`w-full p-4.5 bg-[#FFFDF9] hover:bg-[#FFF9F1] border-2 border-dashed border-[#D8C7B4] hover:border-[#493222] rounded-2xl transition-all cursor-pointer group select-none flex items-center justify-between gap-3 ${
-              disabled ? 'opacity-50 pointer-events-none' : ''
+              disabled || isRequestingMic ? 'opacity-60 pointer-events-none' : ''
             }`}
           >
             <div className="flex items-center gap-3.5">
@@ -337,25 +467,30 @@ export const VoiceRecorder: React.FC<VoiceRecorderProps> = ({
               </div>
               <div>
                 <span className="text-sm font-bold text-[#38271C] block group-hover:text-[#493222]">
-                  Hold or Tap to Record Spoken Instructions
+                  {isRequestingMic
+                    ? 'Connecting Microphone...'
+                    : 'Hold or Tap to Record Spoken Instructions'}
                 </span>
                 <span className="text-xs text-[#806A56] block">
-                  Speak instructions directly on the spot (up to 3 min). Upload button is disabled.
+                  Speak instructions directly on the spot (up to 3 min).
                 </span>
               </div>
             </div>
 
             <button
               type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onPointerUp={(e) => e.stopPropagation()}
+              onPointerCancel={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
-                startRecording();
+                void startRecording();
               }}
-              disabled={disabled}
-              className="px-3.5 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl flex items-center gap-1.5 shadow-2xs transition-all shrink-0 cursor-pointer active:scale-95"
+              disabled={disabled || isRequestingMic}
+              className="px-3.5 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl flex items-center gap-1.5 shadow-2xs transition-all shrink-0 cursor-pointer active:scale-95 disabled:opacity-50"
             >
               <Mic className="w-3.5 h-3.5" />
-              <span>Tap to Record</span>
+              <span>{isRequestingMic ? 'Starting...' : 'Tap to Record'}</span>
             </button>
           </div>
         </div>

@@ -4,9 +4,8 @@ import {
   initializeFirestore,
   getFirestore,
   Firestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
   memoryLocalCache,
+  setLogLevel,
 } from 'firebase/firestore';
 import { FIREBASE_CONFIG } from './firebaseConfig';
 
@@ -23,6 +22,11 @@ export const getActiveFirebaseConfig = (): FirebaseWebConfig => {
   return FIREBASE_CONFIG;
 };
 
+// Suppress transient 10s backend unreachable connection warnings from filling console
+try {
+  setLogLevel('error');
+} catch {}
+
 let app: FirebaseApp;
 let auth: Auth;
 let db: Firestore;
@@ -31,9 +35,11 @@ try {
   app = getApps().length === 0 ? initializeApp(FIREBASE_CONFIG) : getApp();
   auth = getAuth(app);
 
+  const isBrowser = typeof window !== 'undefined';
+
   try {
     db = initializeFirestore(app, {
-      experimentalForceLongPolling: true,
+      ...(isBrowser ? { experimentalForceLongPolling: true } : {}),
       ignoreUndefinedProperties: true,
       localCache: memoryLocalCache(),
     });

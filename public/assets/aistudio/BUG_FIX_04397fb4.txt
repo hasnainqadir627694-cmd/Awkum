@@ -1,0 +1,975 @@
+CRITICAL BUG FIX + PERMANENT IMPLEMENTATION — TEACHER REVOCATION REACTIVATION BUG AND SUBJECT-WISE REVOKED TEACHER HISTORY
+
+PRIMARY OBJECTIVE
+
+Fix the existing AWKUM ClassHub Teacher Revocation system.
+
+There is a recurring critical bug:
+
+When the Master Admin clicks Revoke Teacher Access, the teacher temporarily disappears or becomes revoked. However, after approximately 3–5 seconds, the same teacher becomes Active again in the Admin Panel.
+
+This behavior must be permanently fixed at its actual root cause.
+
+Do not apply a temporary frontend workaround, delayed refresh, timeout, local filtering, or optimistic UI update.
+
+The revoked teacher must remain revoked until an authorized administrator explicitly assigns or restores a valid Teacher role through the approved workflow.
+
+Additionally, implement a permanent Revoked Teachers History inside every subject's administration page. This history must show how many teachers have previously been revoked from that specific subject, who they were, when they were revoked, and which administrator performed the action.
+
+Required outcomes
+
+1. Identify and eliminate the actual cause of teacher reactivation.
+2. Establish one authoritative source of truth for active teacher authorization.
+3. Prevent background functions, duplicate records, stale listeners, and role synchronization processes from restoring revoked access.
+4. Immediately deny revoked teacher permissions.
+5. Preserve Firebase Authentication accounts and unrelated roles.
+6. Keep revoked teachers out of Active Teachers.
+7. Maintain a permanent, auditable revocation history.
+8. Add a separate revoked-teacher history to every subject.
+9. Show accurate revoked-teacher counts for each subject.
+10. Preserve existing subject data, documents, assignments, submissions, grades, and academic history.
+11. Test the complete workflow, including the exact 3–5 second reactivation scenario.
+
+Implement everything directly in the existing AWKUM ClassHub project.
+
+Do not create a new project or replace the existing architecture unnecessarily.
+
+---
+
+PHASE 1 — INVESTIGATE THE 3–5 SECOND REACTIVATION BUG
+
+Do not start by changing the Revoke button. First identify why the teacher becomes Active again.
+
+The temporary success followed by reactivation suggests that another operation or data source may be overwriting or misrepresenting the revoked state.
+
+Inspect the complete lifecycle of a teacher record.
+
+1.1 Trace every teacher status source
+
+Identify all documents, collections, and fields that can represent:
+
+- Teacher role status.
+- Global user role status.
+- Subject assignment status.
+- Teacher profile status.
+- Active teacher status.
+- Invitation status.
+- Registration status.
+- Firebase custom claims.
+- Any role cache or derived authorization state.
+
+Determine which records the Admin Panel uses to display Active Teachers.
+
+Find out whether different screens are reading teacher status from different collections.
+
+Identify duplicate, stale, legacy, or competing teacher-role records.
+
+1.2 Trace every operation that can write teacher status
+
+Search the entire codebase and backend for every operation that creates, updates, synchronizes, or restores a Teacher role.
+
+Inspect:
+
+- Revoke Teacher frontend handler.
+- Teacher registration workflow.
+- Invitation redemption workflow.
+- Teacher profile creation and update logic.
+- Subject assignment and reassignment logic.
+- User role synchronization functions.
+- Authentication onCreate and onUpdate triggers.
+- Firestore onCreate and onUpdate triggers.
+- Cloud Functions.
+- Scheduled background synchronization jobs.
+- Admin dashboard synchronization code.
+- Role restoration or recovery functionality.
+- Custom claims update operations.
+- Any migration or reconciliation process.
+- Any frontend code that automatically defaults an existing teacher profile to Active.
+
+Search for logic that:
+
+- Creates a Teacher role whenever a teacher profile document exists.
+- Sets a missing or undefined role status to Active.
+- Reconstructs active roles from subject assignment records.
+- Copies an outdated role value from an old collection to a newer collection.
+- Overwrites the user role document after a profile update.
+- Restores role data when an invitation or registration record is processed.
+- Treats a previously registered teacher as automatically active.
+
+Pay particular attention to delayed operations that may execute several seconds after the original revoke request.
+
+1.3 Inspect realtime behavior
+
+Inspect Firestore listeners and Admin Panel queries.
+
+Check whether:
+
+- Multiple listeners are attached to the same teacher record.
+- Old snapshots overwrite newer state.
+- A listener is reading a legacy teacher collection.
+- Cached documents are being treated as authoritative.
+- A frontend effect writes old teacher state back to Firestore.
+- A query includes revoked profiles because it only checks whether a teacher document exists.
+- A second collection reintroduces the revoked teacher into the Active Teachers list.
+
+Check listener cleanup and state synchronization.
+
+1.4 Establish the actual root cause
+
+Before completing the fix, identify:
+
+- Which exact record becomes Active again.
+- Which operation or code path changes it.
+- Which file, function, trigger, or query causes the behavior.
+- Whether the cause is a real database reactivation or only a misleading Admin UI query.
+- Why the issue occurs several seconds after revocation.
+
+Do not assume the cause without inspecting the implementation.
+
+Do not hide the bug by delaying the Admin Panel refresh for 5 or 10 seconds. Do not apply a frontend-only filter.
+
+Fix the operation that causes the reactivation or the inconsistent active-state calculation.
+
+---
+
+PHASE 2 — ESTABLISH ONE AUTHORITATIVE ROLE STATE
+
+Define one authoritative, trusted source for the user's active Teacher permission.
+
+Use Firebase Authentication UID as the permanent user identity.
+
+Do not use Gmail, display name, subject name, or arbitrary client-submitted identifiers as the authorization key.
+
+The system must distinguish:
+
+1. Firebase Authentication account existence.
+2. User application-role status.
+3. Teacher-role status.
+4. Individual subject assignment status.
+5. Historical revocation records.
+
+A teacher profile document existing in Firestore must never automatically mean that the user has an active Teacher role.
+
+An old subject assignment, registration document, invitation document, or stale custom claim must never restore a revoked role by itself.
+
+2.1 Authoritative states
+
+Use explicit, consistent role states, adapting them to the existing data model:
+
+- ACTIVE
+- REVOCATION_PENDING
+- REVOKED
+
+A suitable logical transition is:
+
+ACTIVE → REVOCATION_PENDING → REVOKED
+
+The system must deny Teacher access as soon as revocation begins, not wait for every secondary cleanup task to finish.
+
+Once the backend has confirmed the operation is complete, the final authoritative state must be REVOKED.
+
+Never automatically convert REVOKED back to ACTIVE because a background synchronization process encounters an old teacher profile.
+
+2.2 Permanent revocation protection
+
+Maintain a reliable revocation marker or equivalent authoritative state associated with the Firebase UID and relevant teacher assignment.
+
+The marker must prevent stale writers from accidentally restoring the revoked role.
+
+Where useful, maintain:
+
+- Role status.
+- Revocation timestamp.
+- Revocation operation ID.
+- Revocation generation/version.
+- Last authorized role change.
+- Current active assignment references.
+
+Every operation capable of creating or updating a teacher assignment must respect the latest revocation state.
+
+2.3 Remove conflicting sources of truth
+
+If multiple role collections are currently treated as authoritative:
+
+- Identify their actual purpose.
+- Select one authoritative authorization model.
+- Make other records either controlled mirrors, historical records, or non-authoritative profile data.
+- Ensure mirrors cannot reactivate a role.
+- Ensure the Admin Panel and backend security checks use the same authoritative access state.
+
+Do not create an unnecessary second or third teacher-role system.
+
+---
+
+PHASE 3 — FIX ALL BACKGROUND WRITERS AND ROLE SYNCHRONIZATION
+
+This phase is essential to stop the 3–5 second reactivation.
+
+Every backend function, trigger, scheduled task, registration process, and administrative operation that modifies a teacher role must follow the same rules.
+
+3.1 Protect all role writers
+
+Before changing a user's Teacher role to ACTIVE, every writer must verify:
+
+- The operation is explicitly authorized.
+- The user has a valid approved assignment or restoration request.
+- The operation is not based solely on an existing teacher profile.
+- The latest authoritative role state permits activation.
+- No unresolved revocation operation exists.
+- The subject assignment is valid and currently intended.
+
+Do not allow a generic profile synchronization function to reactivate a revoked teacher.
+
+Do not let a background reconciliation task treat a missing role field as permission to grant an active role.
+
+3.2 Protect delayed and concurrent operations
+
+A delayed old update must not overwrite a newer revocation.
+
+Use appropriate transactional checks, version/generation validation, stable operation IDs, or another concurrency-control mechanism compatible with the existing architecture.
+
+For example:
+
+- An old registration operation starts.
+- Admin revokes the teacher.
+- The old registration operation finishes several seconds later.
+
+The old operation must not restore Teacher access.
+
+Likewise:
+
+- A background role synchronization begins.
+- Admin revokes the teacher.
+- The synchronization completes afterward.
+
+The final result must remain REVOKED.
+
+3.3 Idempotent operations
+
+Repeated revocation requests must not:
+
+- Restore the teacher.
+- Duplicate history entries.
+- Create duplicate assignment records.
+- Duplicate subject-revocation counts.
+- Delete historical academic records.
+
+An already revoked teacher must remain revoked unless an explicit authorized reactivation workflow occurs.
+
+3.4 Avoid uncontrolled profile recreation
+
+If a teacher profile is still needed for historical academic records, preserve it.
+
+However, profile existence must never activate the Teacher role.
+
+Do not delete and recreate teacher profile documents to simulate revocation.
+
+---
+
+PHASE 4 — IMPLEMENT PERMANENT TEACHER REVOCATION
+
+Replace or repair the current Revoke Teacher operation using trusted backend authorization.
+
+4.1 Admin confirmation
+
+When Master Admin clicks Revoke Teacher Access, show a confirmation dialog.
+
+Title:
+
+Confirm Teacher Revocation
+
+Message:
+
+"This action will permanently remove this user's active Teacher Portal permissions and deactivate their current subject assignments. The user's Firebase account and historical academic records will be preserved."
+
+Show the affected subjects before confirmation.
+
+Actions:
+
+- Cancel
+- Confirm Revoke
+
+If the teacher is assigned to multiple subjects, display all affected subjects so the Admin understands the scope.
+
+4.2 Backend authorization
+
+Validate the current authenticated Admin UID and active Master Admin permissions.
+
+Resolve the target by Firebase UID.
+
+Verify:
+
+- The target exists.
+- The target has an active Teacher role.
+- The affected assignments belong to that teacher.
+- The administrator is allowed to revoke the role.
+
+Do not trust frontend-submitted role names, subject IDs, or user IDs without validating their authoritative references.
+
+4.3 Revocation execution
+
+When the Admin confirms:
+
+1. Generate or assign a stable revocation operation ID.
+2. Validate the current teacher role and all applicable subject assignments.
+3. Mark the Teacher role REVOCATION_PENDING immediately.
+4. Deny new Teacher Portal access and privileged operations.
+5. Deactivate the teacher's active subject assignments.
+6. Clear only subject references that still point to this teacher.
+7. Preserve existing documents, submissions, grades, feedback, and historical records.
+8. Update authoritative user role state.
+9. Update or remove only the relevant Teacher custom claim, if custom claims are used.
+10. Revoke refresh tokens where appropriate.
+11. Create permanent revocation history records.
+12. Confirm the final REVOKED state.
+13. Return a successful backend result to the Admin Panel.
+
+Use Firestore transactions, batches, or another appropriately coordinated method within actual platform limits.
+
+If external operations prevent one atomic transaction, implement a recoverable, idempotent state machine.
+
+The user must lose permission at the beginning of the revocation process rather than after all secondary tasks complete.
+
+4.4 Failure behavior
+
+If any critical part fails:
+
+- Keep the teacher's status non-authorized while revocation is pending.
+- Show the operation's actual status to the Admin.
+- Do not show a false success.
+- Do not allow background processes to restore the role.
+- Provide a safe retry or recovery mechanism.
+- Record enough operation information to investigate failures.
+
+Never leave the user authorized merely because a secondary cleanup task failed.
+
+---
+
+PHASE 5 — FIX THE ACTIVE TEACHERS ADMIN PANEL
+
+The Active Teachers list must reflect the authoritative backend role state.
+
+It must not be based only on:
+
+- Existence of a teacher profile.
+- Historical subject assignments.
+- A registration record.
+- A cached frontend flag.
+- An old custom claim.
+- A previously active teacher record.
+
+A teacher is eligible to appear in Active Teachers only if the authoritative Teacher role is currently ACTIVE and the applicable assignment requirements are satisfied.
+
+Required behavior
+
+After successful revocation:
+
+- The teacher disappears from Active Teachers.
+- The teacher does not reappear after 1 second.
+- The teacher does not reappear after 3–5 seconds.
+- The teacher does not reappear after a page refresh.
+- The teacher does not reappear after signing out and in.
+- The teacher does not reappear after background synchronization.
+- The teacher does not reappear after another Admin opens the dashboard.
+
+The Revoked Teachers view must contain the relevant historical record.
+
+Use a properly scoped Firestore query against authoritative status.
+
+If realtime listeners are used, they must reflect the same canonical state.
+
+Do not locally remove the teacher and then let an unrelated snapshot reinsert them.
+
+Do not create temporary frontend exclusions as the permanent fix.
+
+Visible statuses
+
+Support:
+
+- Active
+- Revocation Pending
+- Revoked
+
+Display a clear status while the backend is processing the operation.
+
+---
+
+PHASE 6 — IMPLEMENT PER-SUBJECT REVOKED TEACHERS HISTORY
+
+Add a new section or tab inside every subject's administration details:
+
+Teacher History
+
+This section must display the complete historical assignment and revocation history for that specific subject.
+
+It must not show a global mixed history from unrelated subjects.
+
+6.1 Subject summary
+
+At the top of each subject's Teacher History section, show:
+
+- Current assigned teacher, if one exists.
+- Current assignment status.
+- Total historical teacher assignments.
+- Total teacher revocation events for this subject.
+- Number of unique teachers previously revoked from this subject.
+- Date of the most recent revocation, if any.
+
+Example:
+
+Programming Fundamentals — Teacher History
+
+- Current Teacher: Not Assigned
+- Previous Assignments: 4
+- Total Revocation Events: 3
+- Unique Revoked Teachers: 3
+- Last Revocation: 28 October 2026
+
+These values are illustrative only. Use real historical records.
+
+Do not invent counts or fill missing historical information with fake data.
+
+6.2 Revoked teachers list
+
+Display the actual teachers who were revoked from that subject.
+
+Each history item should contain:
+
+- Teacher name snapshot.
+- Registered email snapshot where appropriate for Admin-only visibility.
+- Teacher UID reference for reliable identity.
+- Assignment start date, if available.
+- Revocation date and time.
+- Admin name or UID who revoked the assignment.
+- Revocation reason, if provided.
+- Revocation operation reference.
+- Revocation status.
+
+Use chronological ordering, preferably newest revocations first.
+
+If the same teacher was assigned, revoked, and later legitimately reassigned and revoked again, retain each separate historical revocation event.
+
+Do not overwrite older history with the newest assignment.
+
+6.3 Count definitions
+
+Keep two separate counts to avoid ambiguity:
+
+Total Revocation Events: Number of successfully completed revocation events for the subject.
+
+Unique Revoked Teachers: Number of distinct teacher UIDs that have at least one completed revocation event for the subject.
+
+A teacher revoked twice from the same subject must count as:
+
+- Two revocation events.
+- One unique revoked teacher.
+
+Do not increase either count when:
+
+- A revoke request is retried.
+- The same operation is processed twice.
+- A duplicate listener event occurs.
+- A failed operation is retried using the same operation ID.
+
+Only successfully committed active-to-revoked transitions count as completed revocations.
+
+6.4 Current versus historical assignment
+
+The history must distinguish:
+
+- Currently Assigned.
+- Previously Assigned.
+- Revoked.
+- Unassigned.
+- Reassigned.
+
+Do not treat a normal teacher replacement as a revocation unless the administrator actually performed a revoke action.
+
+If a teacher is simply replaced through a separate assignment workflow, preserve that event with its correct reason/type.
+
+6.5 No history state
+
+If a subject has never had a teacher revoked, display:
+
+"No teacher revocation history available for this subject."
+
+Do not show fake entries, zero-filled placeholder teacher cards, or sample records.
+
+6.6 History privacy
+
+Only authorized Master Admin users may view detailed revoked-teacher contact and identity information.
+
+Do not expose revoked-teacher history to students or unrelated teachers.
+
+---
+
+PHASE 7 — RECORD SUBJECT-SPECIFIC REVOCATION EVENTS PERMANENTLY
+
+Each completed revocation must produce an append-only historical event for every affected subject.
+
+If a global Teacher role revocation affects three subjects, record three subject-specific revocation events linked to the same overall revocation operation ID.
+
+This provides both:
+
+- One global Teacher role revocation record.
+- One affected-subject event for every subject from which that teacher was removed.
+
+A logical revocation history event should contain:
+
+- Unique event ID.
+- Global revocation operation ID.
+- Teacher Firebase UID.
+- Teacher name snapshot.
+- Teacher email snapshot where appropriate.
+- Canonical subject ID.
+- Subject name snapshot.
+- Assignment ID.
+- Previous assignment state.
+- Final assignment state.
+- Revocation type.
+- Revocation reason, if available.
+- Admin UID who initiated the action.
+- Revocation timestamp.
+- Operation completion status.
+
+Adapt this to the existing schema.
+
+Append-only requirement
+
+Once a completed historical revocation event is written, ordinary profile changes or later teacher assignments must not silently erase or overwrite it.
+
+Do not delete historical events when:
+
+- A teacher account is removed.
+- A teacher profile is updated.
+- A subject is reassigned.
+- A new teacher invitation is created.
+- Another teacher registers.
+
+If a genuine correction to history is required, use a separate authorized audit-correction event instead of silently modifying the original history.
+
+Source of truth
+
+Subject revocation counts must be calculated from verified historical events or a trusted aggregate maintained consistently with those events.
+
+Never calculate historical revocations by counting currently inactive teachers, because this loses history and produces incorrect totals.
+
+Ensure duplicate operations cannot inflate the counts.
+
+---
+
+PHASE 8 — DISTINGUISH GLOBAL TEACHER REVOKE FROM SUBJECT-SPECIFIC REMOVAL
+
+Preserve the existing meaning of the current Revoke Teacher Access button.
+
+Where the project supports separate subject-level removal and global role revocation, distinguish them clearly.
+
+Global Teacher Role Revocation:
+
+- Revokes the user's entire Teacher role.
+- Deactivates all currently active subject assignments belonging to that Teacher role.
+- Creates a subject-specific history event for every affected subject.
+- Preserves unrelated active roles.
+- Leaves the Firebase Authentication account active.
+
+Subject-Specific Teacher Removal:
+
+- Deactivates only the selected subject assignment.
+- Creates a history event for that subject.
+- Preserves the Teacher role if the user still has other active subject assignments and the existing role architecture permits this.
+- Does not deactivate unrelated subjects.
+
+Do not accidentally revoke the user's entire application access when the Admin intended only to remove one subject assignment.
+
+If the current interface has only global revocation, do not silently change its meaning. Keep its existing global scope and document any new subject-specific action separately.
+
+---
+
+PHASE 9 — SUBJECT DETAILS UI ENHANCEMENT
+
+In each subject's detail page in Master Admin, add a clean section:
+
+Teacher History
+
+Recommended layout:
+
+Teacher History Summary
+
+- Current Teacher.
+- Total Assignments.
+- Total Revocation Events.
+- Unique Revoked Teachers.
+
+Previous Teacher Assignments
+
+A chronological list or table with:
+
+- Teacher.
+- Assignment date.
+- End date.
+- Assignment outcome.
+
+Revoked Teachers
+
+A dedicated history list with:
+
+- Teacher identity.
+- Revocation date.
+- Revoked by Admin.
+- Reason.
+- Event details.
+
+Include:
+
+- Search by teacher name or email.
+- Date filtering if useful.
+- Pagination when the history becomes large.
+
+Use the existing application design language.
+
+Keep the interface compact and mobile responsive.
+
+Do not add unnecessary charts or decorative statistics.
+
+The information should remain understandable even when a subject has never had any revoked teachers.
+
+---
+
+PHASE 10 — FIREBASE SECURITY AND PERMISSION PROTECTION
+
+Update the actual authorization layer, not only the interface.
+
+10.1 Role authorization
+
+Every Teacher Portal protected operation must check the current authoritative Teacher role.
+
+A revoked teacher must not be authorized by:
+
+- A stale role field.
+- A legacy teacher document.
+- An old subject assignment.
+- An old custom claim.
+- A cached frontend session.
+- A copied direct link.
+
+10.2 Firestore Security Rules
+
+Review and update Firestore Security Rules to:
+
+- Deny revoked teachers access to protected teacher operations.
+- Deny creation or modification of unauthorized subject assignments.
+- Protect revocation history from unauthorized modification or deletion.
+- Permit only authorized Admin users to read subject teacher history.
+- Prevent ordinary clients from forging revocation events.
+- Prevent client-side role restoration.
+- Preserve legitimate student and other-role permissions.
+
+10.3 Trusted backend operations
+
+Every operation that grants or changes Teacher roles must use a trusted authorization path.
+
+Never grant access merely because a teacher profile exists.
+
+Do not let normal profile updates, schedule synchronization, or invitation status refreshes restore a revoked role.
+
+10.4 Firebase Authentication
+
+Do not delete or disable the Firebase Authentication account as part of ordinary Teacher role revocation.
+
+Use refresh-token revocation where appropriate.
+
+Remember that previously issued ID tokens may remain valid until their expiry; therefore, current role verification in Firestore Security Rules and trusted backend requests is also mandatory.
+
+Preserve unrelated roles and their permissions.
+
+---
+
+PHASE 11 — SAFE MIGRATION AND HISTORICAL DATA PRESERVATION
+
+Inspect all existing teacher role and assignment records before migration.
+
+Requirements:
+
+- Preserve legitimate teacher profiles.
+- Preserve Firebase Authentication UIDs.
+- Preserve valid historical subject assignments.
+- Preserve previous teaching information.
+- Preserve existing academic documents and submissions.
+- Preserve grades, feedback, and student records.
+- Do not invent past revocation records.
+- Do not infer a historical revocation merely because a teacher is currently unassigned.
+- Do not populate missing dates with fabricated timestamps.
+
+If an existing teacher appears inactive but there is no reliable evidence that they were formally revoked, classify the historical state conservatively instead of inventing a revocation event.
+
+Make migrations idempotent.
+
+Use controlled pagination and appropriate batch sizes.
+
+Test migrations in a non-production environment before applying them to production.
+
+Do not delete or reset Firestore collections to solve the reactivation bug.
+
+---
+
+PHASE 12 — COMPREHENSIVE TESTING: REPRODUCE THE EXACT BUG
+
+The most important acceptance test must reproduce the current failure pattern.
+
+Do not claim this task is complete unless this test passes in an appropriate environment.
+
+TEST A — Exact 3–5 Second Reactivation Reproduction
+
+1. Create or use a legitimate test teacher.
+2. Assign that teacher to an actual test subject.
+3. Open the Master Admin Active Teachers page.
+4. Ensure the teacher appears as Active.
+5. Revoke the teacher using the Admin interface.
+6. Verify the backend confirms revocation.
+7. Observe the authoritative database state immediately.
+8. Observe it again after approximately 1 second.
+9. Observe it again after approximately 3 seconds.
+10. Observe it again after approximately 5 seconds.
+11. Observe it again after 10 seconds.
+12. Keep the Admin realtime listener open during the test.
+13. Refresh the Admin page and verify the status.
+14. Sign out and back in and verify the status.
+15. Trigger normal background synchronization, if applicable.
+16. Verify the status remains REVOKED.
+
+Expected result:
+
+The teacher remains permanently absent from Active Teachers and remains in Revoked Teachers history.
+
+The authoritative database state must never return to ACTIVE without a new explicitly authorized assignment operation.
+
+TEST B — Identify the Re-Activation Writer
+
+Where appropriate in a non-production environment, inspect logs and document changes for the teacher's role and assignment records.
+
+Verify that no delayed:
+
+- Cloud Function.
+- Auth trigger.
+- Firestore trigger.
+- Scheduled job.
+- Registration operation.
+- Admin synchronization function.
+- Frontend state writer.
+
+restores the revoked teacher.
+
+If a background process updates an unrelated profile field, ensure it preserves the authoritative REVOKED role status.
+
+TEST C — Duplicate Requests
+
+Test:
+
+- Double-click on Revoke.
+- Repeated revoke requests.
+- Network retry.
+- Browser refresh during processing.
+- Duplicate backend event delivery.
+
+Expected:
+
+- One logical revocation operation.
+- One unique history event per affected subject per operation.
+- No duplicate revocation counts.
+- No role reactivation.
+
+TEST D — Login and Existing Sessions
+
+Verify:
+
+- An already logged-in revoked teacher loses Teacher authorization.
+- Existing teacher routes cannot be used.
+- Direct protected Firestore writes are denied.
+- Protected backend operations are denied.
+- Old browser tabs cannot continue protected operations.
+- Signing in again shows No Active Role Assigned when no other role exists.
+- A legitimate Student role remains available if present.
+
+TEST E — Subject History
+
+Create a test sequence for a subject:
+
+1. Assign Teacher A.
+2. Revoke Teacher A.
+3. Assign Teacher B.
+4. Revoke Teacher B.
+5. Assign Teacher C.
+6. Revoke Teacher C.
+
+Expected:
+
+- Total Revocation Events: 3.
+- Unique Revoked Teachers: 3.
+- The subject history displays A, B, and C separately.
+- Dates and Admin identities are correct.
+- Current teacher status reflects the actual current assignment.
+
+Then test reassigning the same teacher and revoking them again:
+
+Expected:
+
+- Total Revocation Events increases by one.
+- Unique Revoked Teachers remains unchanged for that teacher UID.
+- The older event remains preserved.
+
+TEST F — Multi-Subject Global Revocation
+
+If a teacher has three active subject assignments and the Admin performs global Teacher role revocation:
+
+- Teacher role becomes revoked once.
+- All three authorized subject assignments are deactivated.
+- Each subject receives one historical revocation event.
+- All three subject histories show the correct teacher.
+- No unrelated role is affected.
+
+TEST G — Regression and Security
+
+Verify:
+
+- Master Admin functions still work.
+- Teacher registration still works.
+- Approved new invitations can activate a teacher.
+- Student Portal remains operational.
+- CR Portal remains operational.
+- Other teacher assignments remain untouched.
+- Historical academic data remains intact.
+- Unauthorized users cannot view or modify revocation history.
+
+Execute relevant build, type, integration, and security tests.
+
+Distinguish tests actually run from tests only proposed.
+
+---
+
+PHASE 13 — FINAL CONFIRMATION AND ADMIN EXPERIENCE
+
+The Admin must receive confirmation based on actual server state.
+
+Successful revocation message
+
+"Teacher access successfully revoked.
+
+The teacher's active subject assignments have been deactivated, and the affected subject histories have been updated. Historical academic records have been preserved."
+
+Multi-subject confirmation
+
+If multiple subjects are affected, show their names and confirm the number of successfully deactivated assignments and subject history entries.
+
+Pending state
+
+If processing is still underway, show:
+
+"Revocation is being processed. Teacher access has already been blocked. Final record synchronization is pending."
+
+Failure state
+
+If the operation fails, show a meaningful failure message.
+
+Do not display successful completion unless:
+
+- The authoritative Teacher role is REVOKED.
+- Teacher authorization is denied.
+- Required subject assignment deactivations have succeeded or are safely represented as recoverable pending operations.
+- Required historical events are recorded or the exact remaining processing state is visible.
+
+Do not claim a teacher has been fully revoked when backend processing has only started.
+
+---
+
+PHASE 14 — FINAL IMPLEMENTATION REPORT
+
+After implementation, provide an accurate report:
+
+1. Root cause of the recurring bug
+
+Identify the exact writer, trigger, synchronization process, stale query, duplicate record, or authorization inconsistency that caused the teacher to become Active again after 3–5 seconds.
+
+2. Actual fix
+
+Explain how the underlying reactivation mechanism has been removed.
+
+3. Authoritative data model
+
+Identify the actual authoritative role status and how all other role-related records interact with it.
+
+4. Subject history implementation
+
+Explain:
+
+- Where revocation events are stored.
+- How each subject retrieves its history.
+- How total revocation events are calculated.
+- How unique revoked teachers are calculated.
+- How duplicate events are prevented.
+
+5. Actual files changed
+
+List only files that were genuinely created or modified.
+
+6. Firebase changes
+
+List actual:
+
+- Firestore collections and fields.
+- Security Rules.
+- Backend functions.
+- Authentication-related changes.
+- Indexes.
+- Migrations.
+- Background processes modified.
+
+7. Test results
+
+Show actual results for:
+
+- Exact 3–5 second bug reproduction.
+- Backend role status.
+- Realtime Admin Panel.
+- Existing teacher sessions.
+- Fresh teacher login.
+- Subject history counts.
+- Multi-subject revocation.
+- Security and regression tests.
+
+8. Deployment state
+
+Report which frontend, backend, Security Rules, and indexes were actually deployed.
+
+Do not say deployment succeeded unless it did.
+
+9. Remaining limitations
+
+List any tests, deployment steps, or behavior that remains unverified.
+
+---
+
+FINAL NON-NEGOTIABLE DIRECTIVE
+
+Permanently eliminate the 3–5 second Teacher reactivation bug.
+
+Do not solve it by hiding a teacher in the UI, waiting before refreshing, filtering the list locally, or changing only the Revoke button.
+
+Trace every role writer and all competing status sources. Fix the actual reactivation cause. Establish one authoritative revocation state. Prevent old registration operations, background functions, stale documents, and synchronization jobs from restoring revoked access.
+
+After revocation, the teacher must stay revoked until an authorized administrator explicitly creates a legitimate new active assignment.
+
+Additionally, implement a permanent, accurate, subject-specific Revoked Teachers History with:
+
+- Total revocation events.
+- Unique teachers revoked.
+- Individual teacher records.
+- Revocation dates.
+- Revoking administrator.
+- Assignment history.
+- Correct event counts without duplicates.
+
+Preserve Firebase Authentication accounts, unrelated active roles, and all historical academic records.
+
+Implement directly in the existing AWKUM ClassHub project, test the exact 3–5 second scenario, verify the actual database state and Admin UI, fix every discovered defect, and provide a truthful implementation report.
+
+Do not mark the task complete until the teacher remains REVOKED after repeated checks, refreshes, background synchronization, and a new login, and the subject-specific revocation history displays the correct records and counts.

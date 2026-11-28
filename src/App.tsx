@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Bell, AlertCircle, CheckCircle2, X } from 'lucide-react';
+import React, { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
+import { AlertCircle, CheckCircle2 } from 'lucide-react';
 import {
   StudentProfile,
   INITIAL_STUDENT,
@@ -8,26 +8,58 @@ import {
   ScheduleItem,
   DocumentItem,
   AssignmentItem,
-  NotificationItem,
   DailyAttendanceRecord,
   NoticeItem,
 } from './data/portalData';
-import { AdminUser, UserRole, isUserCR } from './data/adminData';
+import {
+  AdminUser,
+  AnnouncementItem,
+  StudentEnrollment,
+  SubjectConfig,
+  UserRole,
+  getUserRepresentativeType,
+  isUserCR,
+  isUserGR,
+  isUserRepresentative,
+  normalizeStudentGender,
+} from './data/adminData';
 import { Header } from './components/common/Header';
 import { BottomNav, TabType } from './components/common/BottomNav';
 import { SideDrawer } from './components/common/SideDrawer';
+import { StudentDesktopSidebar } from './components/common/StudentDesktopSidebar';
 import { DocumentPreviewModal } from './components/common/DocumentPreviewModal';
 import { AssignmentDetailModal } from './components/common/AssignmentDetailModal';
 import { db, auth } from './lib/firebase';
 import { signOut, onAuthStateChanged } from 'firebase/auth';
 import { collection, addDoc, serverTimestamp, query, onSnapshot, doc, setDoc } from 'firebase/firestore';
-import { motion, AnimatePresence } from 'motion/react';
-import { subscribeToUserAccount, markCRAccessAcknowledged, resolveUserRole } from './lib/authService';
-import { subscribeToStudentPersonalAttendance } from './lib/attendanceService';
+import {
+  subscribeToUserAccount,
+  markCRAccessAcknowledged,
+  markGRAccessAcknowledged,
+  resolveUserRole,
+  hasUserAcknowledgedCR,
+  hasUserAcknowledgedGR,
+  recordUserLoginEvent,
+  recordAuditLog,
+  isAuthOnboardingInProgress,
+} from './lib/authService';
+import { clearProfileImageCache } from './lib/profileImageService';
+import { TeacherIdentityProvider } from './contexts/TeacherIdentityContext';
+import {
+  subscribeToStudentPersonalAttendance,
+  subscribeToStudentSubjectWiseAttendance,
+  StudentSubjectAttendanceSummary,
+} from './lib/attendanceService';
 import { subscribeToCurriculumSubjects } from './lib/subjectService';
+import { subscribeToStudentActiveEnrollment } from './lib/academicStructureService';
+import { doesOfferingMatchStudentSection } from './lib/academicStructurePolicy';
+import { doesStudentContentBelongToSection } from './lib/multiSubjectTeachingPolicy';
+import {
+  isOnlineSubmissionAllowed,
+  resolveStudentAssignmentViewState,
+} from './lib/assignmentSubmissionPolicy';
 import { subscribeToStudentSubmissions, TeacherSubmissionItem } from './lib/teacherService';
 import { SubjectInfo } from './data/portalData';
-import { cacheOfflineData, getCachedOfflineData } from './lib/offlineCacheService';
 import { subscribeToPublishedSchedule, subscribeToScheduleOverrides } from './lib/scheduleService';
 import {
   RecurringSchedule,
@@ -36,7 +68,28 @@ import {
   calculateLiveScheduleState,
   getKarachiDateTime,
 } from './lib/scheduleEngine';
+import {
+  type AcademicCalendarEntry,
+  type AcademicCalendarSettings,
+} from './lib/academicCalendarPolicy';
+import {
+  subscribeToAcademicCalendarEntries,
+  subscribeToAcademicCalendarSettings,
+} from './lib/academicCalendarService';
 import { usePersistentState } from './hooks/usePersistentState';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { OfflineBanner } from './components/common/OfflineBanner';
+import { PushPermissionBanner } from './components/common/PushPermissionBanner';
+import {
+  cacheWeeklyScheduleInSW,
+  getCachedWeeklyScheduleFromSW,
+  cacheLatestAnnouncementsInSW,
+  getCachedLatestAnnouncementsFromSW,
+  cacheOfflineStudentSessionInSW,
+  getCachedOfflineStudentSessionFromSW,
+  clearOfflineCacheInSW,
+} from './lib/offlineCacheService';
+import { motion, AnimatePresence } from 'motion/react';
 
 // Screens & Layouts
 import { LoginScreen } from './components/screens/LoginScreen';
@@ -45,14 +98,82 @@ import { ScheduleScreen } from './components/screens/ScheduleScreen';
 import { ClassesScreen } from './components/screens/ClassesScreen';
 import { AssignmentsScreen } from './components/screens/AssignmentsScreen';
 import { ProgressScreen } from './components/screens/ProgressScreen';
-import { NotificationsScreen } from './components/screens/NotificationsScreen';
+import { AnnouncementReadGateModal } from './components/common/AnnouncementReadGateModal';
 import { ProfileScreen } from './components/screens/ProfileScreen';
-import { AdminLayout } from './components/admin/AdminLayout';
+import {
+  acknowledgeAnnouncement,
+  announcementToNoticeItem,
+  subscribeAnnouncementAcknowledgements,
+  subscribeScopedAnnouncements,
+} from './lib/announcementService';
+import {
+  getPendingPopupAnnouncements,
+} from './lib/announcementPolicy';
+import {
+  syncExistingPushSubscription,
+} from './lib/pwaNotificationService';
 import { UnavailablePortalScreen } from './components/screens/UnavailablePortalScreen';
-import { CRLayout } from './components/cr/CRLayout';
 import { CRAccessGrantedModal } from './components/cr/CRAccessGrantedModal';
-import { TeacherLayout } from './components/teacher/TeacherLayout';
-import { EmailVerificationPendingScreen } from './components/screens/EmailVerificationPendingScreen';
+import { TeacherAccessRevokedScreen } from './components/screens/TeacherAccessRevokedScreen';
+import { AwkumEmblem } from './components/common/AwkumLogo';
+import {
+  EmailVerificationPendingScreen,
+  PendingVerificationContext,
+} from './components/screens/EmailVerificationPendingScreen';
+
+// Lazy-loaded portals & secondary screens so students on mobile don't download Admin/Teacher/CR bundles upfront
+const AdminLayout = lazy(() =>
+  import('./components/admin/AdminLayout').then((m) => ({ default: m.AdminLayout }))
+);
+const TeacherLayout = lazy(() =>
+  import('./components/teacher/TeacherLayout').then((m) => ({ default: m.TeacherLayout }))
+);
+const CRLayout = lazy(() =>
+  import('./components/cr/CRLayout').then((m) => ({ default: m.CRLayout }))
+);
+const AllAnnouncementsScreen = lazy(() =>
+  import('./components/screens/AllAnnouncementsScreen').then((m) => ({
+    default: m.AllAnnouncementsScreen,
+  }))
+);
+const CoordinationHubView = lazy(() =>
+  import('./components/common/CoordinationHubView').then((m) => ({
+    default: m.CoordinationHubView,
+  }))
+);
+const StudentQuizTaskScreen = lazy(() =>
+  import('./components/screens/StudentQuizTaskScreen').then((m) => ({
+    default: m.StudentQuizTaskScreen,
+  }))
+);
+const StudentAttendanceAssistantView = lazy(() =>
+  import('./components/screens/StudentAttendanceAssistantView').then((m) => ({
+    default: m.StudentAttendanceAssistantView,
+  }))
+);
+
+const PortalLoadingFallback: React.FC<{ label?: string }> = ({ label = 'Loading workspace...' }) => (
+  <div className="min-h-screen bg-[#F8F0E5] flex flex-col items-center justify-center p-6 text-center">
+    <div className="w-12 h-12 rounded-2xl bg-[#FFFDF9] border border-[#E6D8C7] flex items-center justify-center mb-3 shadow-sm">
+      <AwkumEmblem size={28} />
+    </div>
+    <p className="text-sm font-semibold text-[#493222]">{label}</p>
+    <p className="text-xs text-[#806A56] mt-1">AWKUM ClassHub</p>
+  </div>
+);
+import { QuizMarkEntryTask } from './lib/quizPolicy';
+import {
+  fetchStudentActiveQuizTasks,
+  subscribeToStudentActiveQuizTasks,
+} from './lib/quizService';
+import {
+  AttendanceAssistantTaskDoc,
+  isAttendanceAssistantTaskEffectivelyActive,
+} from './lib/smartAttendancePolicy';
+import {
+  fetchActiveAttendanceAssistantTask,
+  subscribeToStudentActiveAttendanceTasks,
+} from './lib/attendanceAssistantService';
 import {
   getRouteStateFromPath,
   getPathFromRouteState,
@@ -66,26 +187,38 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AdminUser | null>(null);
   const [userRole, setUserRole] = useState<UserRole | null>(null);
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
+  const [pendingVerificationContext, setPendingVerificationContext] = useState<PendingVerificationContext | null>(null);
+  const [authResolutionError, setAuthResolutionError] = useState<string | null>(null);
 
-  // One Account, Two Experiences: Allows CR to seamlessly switch between Student Portal and CR Panel
+  // Centralized Authentication Lifecycle State (Prevents portal flashing on initial load)
+  const [isAuthResolving, setIsAuthResolving] = useState<boolean>(true);
+  const [isRevokedTeacher, setIsRevokedTeacher] = useState<boolean>(false);
+  const [revocationDetails, setRevocationDetails] = useState<{
+    revokedAt?: string;
+    revokedBy?: string;
+    reason?: string;
+    subjectName?: string;
+  } | null>(null);
+
+  // One Account, Two Experiences: Allows CR & GR to seamlessly switch between Student Portal and Representative Panel
   const [portalMode, setPortalModeState] = useState<'student' | 'cr'>(() => {
-    if (typeof window !== 'undefined' && window.location.hash.toLowerCase() === '#cr') {
-      return 'cr';
+    if (typeof window !== 'undefined') {
+      const h = window.location.hash.toLowerCase();
+      if (h === '#cr' || h === '#gr') return 'cr';
     }
     return 'student';
   });
 
-  const setPortalMode = React.useCallback((mode: 'student' | 'cr') => {
+  const setPortalMode = React.useCallback((mode: 'student' | 'cr', repType?: 'cr' | 'gr' | null) => {
     setPortalModeState(mode);
     if (typeof window !== 'undefined') {
-      const targetHash = mode === 'cr' ? '#cr' : '#student';
+      const targetHash = mode === 'cr' ? (repType === 'gr' ? '#gr' : '#cr') : '#student';
       if (window.location.hash.toLowerCase() !== targetHash) {
         history.replaceState(null, '', `${window.location.pathname}${targetHash}`);
       }
     }
   }, []);
   const [showCRAccessModal, setShowCRAccessModal] = useState<boolean>(false);
-  const [hasAcknowledgedCR, setHasAcknowledgedCR] = usePersistentState<boolean>('awkum_cr_acknowledged', false);
 
   // Navigation & View state for Student Portal initialized dynamically from current browser URL
   const [activeTab, setActiveTab] = useState<TabType>(() => {
@@ -96,14 +229,6 @@ export default function App() {
     return 'home';
   });
 
-  const [showNotifications, setShowNotifications] = useState<boolean>(() => {
-    if (typeof window !== 'undefined') {
-      const route = getRouteStateFromPath(window.location.pathname);
-      if (route) return route.showNotifications;
-    }
-    return false;
-  });
-
   const [showProfile, setShowProfile] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       const route = getRouteStateFromPath(window.location.pathname);
@@ -111,6 +236,19 @@ export default function App() {
     }
     return false;
   });
+  const [showAllAnnouncements, setShowAllAnnouncements] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      const route = getRouteStateFromPath(window.location.pathname);
+      if (route?.showAllAnnouncements) return true;
+    }
+    return false;
+  });
+  const [showCoordinationHub, setShowCoordinationHub] = useState<boolean>(false);
+  const [showManageQuiz, setShowManageQuiz] = useState<boolean>(false);
+  const [activeQuizTasks, setActiveQuizTasks] = useState<QuizMarkEntryTask[]>([]);
+  const [showAttendanceAssistant, setShowAttendanceAssistant] = useState<boolean>(false);
+  const [activeAttendanceTasks, setActiveAttendanceTasks] = useState<AttendanceAssistantTaskDoc[]>([]);
+  const [openedAttendanceTask, setOpenedAttendanceTask] = useState<AttendanceAssistantTaskDoc | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState<boolean>(false);
   const [isDeviceFrame, setIsDeviceFrame] = useState<boolean>(false);
 
@@ -121,31 +259,83 @@ export default function App() {
 
   // Centralized Dynamic Application State (Clean from initial stage, no fake dummy data)
   const [student, setStudent] = useState<StudentProfile>(INITIAL_STUDENT);
+  const [activeEnrollment, setActiveEnrollment] = useState<StudentEnrollment | null>(null);
   const [curriculumSubjects, setCurriculumSubjects] = useState<SubjectInfo[]>(SUBJECTS);
   const [assignments, setAssignments] = useState<AssignmentItem[]>([]);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [notices, setNotices] = useState<NoticeItem[]>([]);
+  const [scopedAnnouncements, setScopedAnnouncements] = useState<AnnouncementItem[]>([]);
+  const [acknowledgedAnnouncementIds, setAcknowledgedAnnouncementIds] = useState<Set<string>>(new Set());
   const [attendanceRecords, setAttendanceRecords] = useState<DailyAttendanceRecord[]>([]);
-  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [subjectAttendanceSummary, setSubjectAttendanceSummary] = useState<StudentSubjectAttendanceSummary | null>(null);
   const [reminders, setReminders] = useState<Record<string, { enabled: boolean; minutes: number }>>({});
   const [studentSubmissions, setStudentSubmissions] = useState<TeacherSubmissionItem[]>([]);
-  const [announcementPopup, setAnnouncementPopup] = useState<NoticeItem | null>(null);
 
   const [publishedScheduleItems, setPublishedScheduleItems] = useState<ScheduleItem[]>(SCHEDULE_ITEMS);
   const [publishedSchedule, setPublishedSchedule] = useState<RecurringSchedule | null>(null);
   const [scheduleOverrides, setScheduleOverrides] = useState<ScheduleOverrideItem[]>([]);
+  const [academicCalendarSettings, setAcademicCalendarSettings] =
+    useState<AcademicCalendarSettings | null>(null);
+  const [academicCalendarEntries, setAcademicCalendarEntries] = useState<AcademicCalendarEntry[]>([]);
   const [liveScheduleState, setLiveScheduleState] = useState<LiveScheduleState | null>(null);
 
+  // Offline Connectivity & Service Worker IndexedDB Cache Metadata
+  const isOnline = useOnlineStatus();
+  const [scheduleCachedAt, setScheduleCachedAt] = useState<number | null>(null);
+  const [announcementsCachedAt, setAnnouncementsCachedAt] = useState<number | null>(null);
+  const [isOfflineSessionFallback, setIsOfflineSessionFallback] = useState<boolean>(false);
+
+  const mapRecurringToScheduleItems = React.useCallback((weeklySchedule: RecurringSchedule): ScheduleItem[] => {
+    if (!Array.isArray(weeklySchedule.items) || weeklySchedule.items.length === 0) return [];
+    return weeklySchedule.items.map((item) => ({
+      id: item.id,
+      subjectId: item.subjectId,
+      subjectName: item.subjectName,
+      time: `${item.startTime} - ${item.endTime}`,
+      startTime: item.startTime,
+      endTime: item.endTime,
+      room: item.room || 'Department Lecture Hall',
+      day: item.day as any,
+      dateNum: 22,
+      teacher: item.teacherName || 'Faculty Instructor',
+      teacherUid: item.teacherUid,
+      teacherEmail: item.teacherEmail,
+      status: 'upcoming',
+    }));
+  }, []);
+
   // Dynamic Real-time Calculations
-  const unreadCount = notifications.filter((n) => !n.read).length;
+  const studentAckUid = currentUser?.uid || currentUser?.id || student.uid || student.id;
+  const pendingStudentPopupAnnouncements = useMemo(
+    () =>
+      getPendingPopupAnnouncements(
+        scopedAnnouncements,
+        acknowledgedAnnouncementIds,
+        currentUser?.uid || currentUser?.id,
+        currentUser?.email || student.email
+      ),
+    [
+      scopedAnnouncements,
+      acknowledgedAnnouncementIds,
+      currentUser?.uid,
+      currentUser?.id,
+      currentUser?.email,
+      student.email,
+    ]
+  );
+  const unreadAnnouncementsCount = pendingStudentPopupAnnouncements.length;
   const pendingAssignmentsCount = assignments.filter((a) => a.status === 'todo').length;
 
-  const totalFinalizedDays = attendanceRecords.filter((r) => r.finalized).length;
-  const presentDaysCount = attendanceRecords.filter(
-    (r) => r.finalized && r.status === 'present'
-  ).length;
+  const totalFinalizedDays =
+    subjectAttendanceSummary?.totalSessions ??
+    attendanceRecords.filter((r) => r.finalized).length;
+  const presentDaysCount =
+    subjectAttendanceSummary?.totalPresent ??
+    attendanceRecords.filter((r) => r.finalized && r.status === 'present').length;
   const overallAttendancePercentage =
-    totalFinalizedDays > 0
+    subjectAttendanceSummary?.overallPercentage !== undefined
+      ? subjectAttendanceSummary.overallPercentage
+      : totalFinalizedDays > 0
       ? Math.round((presentDaysCount / totalFinalizedDays) * 100)
       : 0;
 
@@ -175,6 +365,8 @@ export default function App() {
         day: liveScheduleState.nextClass.day as any,
         dateNum: 22,
         teacher: liveScheduleState.nextClass.teacherName || 'Faculty Instructor',
+        teacherUid: liveScheduleState.nextClass.teacherUid,
+        teacherEmail: liveScheduleState.nextClass.teacherEmail,
         status: 'upcoming' as const,
         startsIn: liveScheduleState.countdown?.type === 'starts_in' ? liveScheduleState.countdown.formatted : undefined,
       }
@@ -217,6 +409,10 @@ export default function App() {
     })}`;
 
     const targetAsg = assignments.find((a) => a.id === assignmentId);
+    if (targetAsg && !isOnlineSubmissionAllowed(targetAsg)) {
+      console.warn('[Assignments] Blocked online submission attempt for physical/hardcopy assignment:', assignmentId);
+      return;
+    }
 
     setAssignments((prev) =>
       prev.map((asg) =>
@@ -269,6 +465,7 @@ export default function App() {
           submittedFileName: fileName,
           fileUrl: fileUrl || null,
           storageProvider: fileUrl ? 'cloudinary' : 'local',
+          submissionType: 'online',
           status: 'submitted',
           isLate: !!isLate,
           submittedAt: formattedDate,
@@ -280,59 +477,47 @@ export default function App() {
         console.info('[Firestore] Submission recorded in student session. Remote sync awaiting authenticated user:', err?.message || err);
       });
     }
-
-    // Dispatch a new local notification
-    const newNotif: NotificationItem = {
-      id: `notif-${Date.now()}`,
-      title: 'Assignment Submitted',
-      category: 'Assignments',
-      message: `Your work for "${targetAsg?.title || 'Assignment'}" was submitted successfully.`,
-      timestamp: 'Just now',
-      read: false,
-      actionTarget: {
-        tab: 'assignments',
-      },
-    };
-    setNotifications((prev) => [newNotif, ...prev]);
   };
 
-  const handleAcknowledgeAnnouncement = (noticeId: string) => {
+  const handleAcknowledgeAnnouncement = async (noticeId: string) => {
+    setAcknowledgedAnnouncementIds((prev) => {
+      const next = new Set(prev);
+      next.add(noticeId);
+      return next;
+    });
+    await acknowledgeAnnouncement(studentAckUid, noticeId);
+  };
+
+  const handleOpenAllAnnouncements = () => {
+    setShowAllAnnouncements(true);
+    setShowCoordinationHub(false);
+    setShowProfile(false);
+    setShowManageQuiz(false);
+    setShowAttendanceAssistant(false);
+    setOpenedAttendanceTask(null);
+    setSelectedSubjectId(null);
     if (typeof window !== 'undefined') {
-      try {
-        const raw = localStorage.getItem('awkum_acknowledged_announcements');
-        const ids = new Set<string>(raw ? JSON.parse(raw) : []);
-        ids.add(noticeId);
-        localStorage.setItem('awkum_acknowledged_announcements', JSON.stringify(Array.from(ids)));
-      } catch {}
-    }
-    setNotifications((prev) =>
-      prev.map((n) => (n.id === `announcement-${noticeId}` ? { ...n, read: true } : n))
-    );
-    setAnnouncementPopup(null);
-  };
-
-  const handleMarkAllAsRead = () => {
-    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
-  };
-
-  const handleNotificationClick = (notif: NotificationItem) => {
-    setNotifications((prev) =>
-      prev.map((n) => (n.id === notif.id ? { ...n, read: true } : n))
-    );
-    if (notif.actionTarget?.tab) {
-      setActiveTab(notif.actionTarget.tab);
-      setShowNotifications(false);
+      if (window.location.pathname !== '/announcements') {
+        history.pushState(null, '', '/announcements');
+      }
     }
   };
 
   const handleUpdateStudent = (updated: Partial<StudentProfile>) => {
     setStudent((prev) => ({ ...prev, ...updated }));
+    if ('profileImage' in updated) {
+      setCurrentUser((prev) => (prev ? { ...prev, profileImage: updated.profileImage ?? null } : prev));
+    }
   };
 
   const handleTabChange = (tab: TabType) => {
     setActiveTab(tab);
-    setShowNotifications(false);
+    setShowAllAnnouncements(false);
+    setShowCoordinationHub(false);
     setShowProfile(false);
+    setShowManageQuiz(false);
+    setShowAttendanceAssistant(false);
+    setOpenedAttendanceTask(null);
     if (tab !== 'classes') {
       setSelectedSubjectId(null);
     }
@@ -344,24 +529,47 @@ export default function App() {
     }
   };
 
-  const handleOpenNotifications = () => {
-    setShowNotifications(true);
-    setShowProfile(false);
-    if (typeof window !== 'undefined') {
-      if (window.location.pathname !== '/notifications') {
-        history.pushState(null, '', '/notifications');
-      }
-    }
-  };
-
   const handleOpenProfile = () => {
     setShowProfile(true);
-    setShowNotifications(false);
+    setShowAllAnnouncements(false);
+    setShowCoordinationHub(false);
+    setShowManageQuiz(false);
+    setShowAttendanceAssistant(false);
+    setOpenedAttendanceTask(null);
+    setSelectedSubjectId(null);
     if (typeof window !== 'undefined') {
       if (window.location.pathname !== '/profile') {
         history.pushState(null, '', '/profile');
       }
     }
+  };
+
+  const handleOpenManageQuiz = () => {
+    setShowManageQuiz(true);
+    setShowAttendanceAssistant(false);
+    setOpenedAttendanceTask(null);
+    setShowAllAnnouncements(false);
+    setShowCoordinationHub(false);
+    setShowProfile(false);
+    setSelectedSubjectId(null);
+  };
+
+  const handleOpenAttendanceAssistant = () => {
+    const activeTask = activeAttendanceTasks.find((t) =>
+      isAttendanceAssistantTaskEffectivelyActive(t)
+    );
+    if (!activeTask) {
+      setShowAttendanceAssistant(false);
+      setOpenedAttendanceTask(null);
+      return;
+    }
+    setOpenedAttendanceTask(activeTask);
+    setShowAttendanceAssistant(true);
+    setShowManageQuiz(false);
+    setShowAllAnnouncements(false);
+    setShowCoordinationHub(false);
+    setShowProfile(false);
+    setSelectedSubjectId(null);
   };
 
   // Listen to browser & Android Back / Forward navigation (popstate)
@@ -371,7 +579,8 @@ export default function App() {
       const route = getRouteStateFromPath(window.location.pathname);
       if (route) {
         setActiveTab(route.activeTab);
-        setShowNotifications(route.showNotifications);
+        setShowAllAnnouncements(Boolean(route.showAllAnnouncements));
+        setShowCoordinationHub(false);
         setShowProfile(route.showProfile);
         if (route.activeTab !== 'classes') {
           setSelectedSubjectId(null);
@@ -401,9 +610,17 @@ export default function App() {
 
   // 1. Session Restoration on Initial Load & Firebase Auth State Listener
   useEffect(() => {
-    if (!auth) return;
+    if (!auth) {
+      setIsAuthResolving(false);
+      return;
+    }
 
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+      // Do not race with active Teacher Invitation reservation or Student enrollment transactions.
+      if (isAuthOnboardingInProgress()) {
+        return;
+      }
+
       console.info('[App Auth] onAuthStateChanged triggered:', {
         email: firebaseUser?.email,
         uid: firebaseUser?.uid,
@@ -413,23 +630,27 @@ export default function App() {
       if (firebaseUser?.email) {
         const cleanEmail = firebaseUser.email.trim().toLowerCase();
         const isMasterAdmin = cleanEmail === 'hasnainbuilds724656@gmail.com';
+        setAuthResolutionError(null);
 
-        // Check if student email is verified in Firebase Auth
+        // Check if email is verified in Firebase Auth
         if (!isMasterAdmin && !firebaseUser.emailVerified) {
           console.info('[App Auth] User email pending verification:', cleanEmail);
           setPendingVerificationEmail(cleanEmail);
           setCurrentUser(null);
           setUserRole(null);
+          setIsAuthResolving(false);
           return;
         }
 
         setPendingVerificationEmail(null);
+        setPendingVerificationContext(null);
 
         try {
           const resolution = await resolveUserRole(cleanEmail, undefined, firebaseUser.uid);
           console.info('[App Auth] resolveUserRole result in onAuthStateChanged:', {
             success: resolution.success,
             role: resolution.role,
+            isRevokedTeacher: resolution.isRevokedTeacher,
             requiresVerification: resolution.requiresVerification,
           });
 
@@ -437,41 +658,259 @@ export default function App() {
             setPendingVerificationEmail(resolution.unverifiedEmail || cleanEmail);
             setCurrentUser(null);
             setUserRole(null);
+            setIsAuthResolving(false);
             return;
           }
-          if (resolution.success && resolution.user && resolution.role) {
+
+          if (resolution.isRevokedTeacher || resolution.user?.teacherStatus === 'revoked') {
+            if (resolution.user) {
+              handleLoginSuccess(resolution.user, 'teacher', {
+                isRevokedTeacher: true,
+                revocationDetails: resolution.revocationDetails,
+              });
+            }
+          } else if (resolution.success && resolution.user && resolution.role) {
+            setAuthResolutionError(null);
+            if (!isMasterAdmin && firebaseUser.emailVerified && resolution.user.emailVerified === false) {
+              recordAuditLog({
+                action: 'Email Verified',
+                performedBy: cleanEmail,
+                details: `${resolution.user.name} verified their email address (${cleanEmail}).`,
+                category: 'user',
+                status: 'success',
+              }).catch(() => {});
+            }
+            recordUserLoginEvent(resolution.user, 'session').catch(() => {});
             handleLoginSuccess(resolution.user, resolution.role);
           } else {
+            // If offline on campus after a page refresh, safely restore read-only Student display session from SW IndexedDB
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+              const cachedSession = await getCachedOfflineStudentSessionFromSW(firebaseUser.uid);
+              if (cachedSession && cachedSession.uid === firebaseUser.uid) {
+                const offlineStudentUser: AdminUser = {
+                  id: cachedSession.uid,
+                  uid: cachedSession.uid,
+                  name: cachedSession.name || cleanEmail.split('@')[0],
+                  email: cachedSession.email || cleanEmail,
+                  studentId: cachedSession.studentId || undefined,
+                  role: 'student',
+                  roles: ['student'],
+                  isCR: false,
+                  crStatus: 'none',
+                  status: 'active',
+                  emailVerified: true,
+                  registeredDate: '',
+                  department: cachedSession.department || undefined,
+                  semester: cachedSession.semester || undefined,
+                  assignedClass: cachedSession.assignedClass || undefined,
+                  classId: cachedSession.classId || undefined,
+                  className: cachedSession.className || undefined,
+                  sectionId: cachedSession.sectionId || undefined,
+                  sectionName: cachedSession.sectionName || undefined,
+                  academicSession: cachedSession.academicSession || undefined,
+                };
+                setIsOfflineSessionFallback(true);
+                setAuthResolutionError(null);
+                handleLoginSuccess(offlineStudentUser, 'student');
+                return;
+              }
+            }
             console.error('[App Auth] Role resolution failed for user:', cleanEmail, resolution.error);
+            setCurrentUser(null);
+            setUserRole(null);
+            setAuthResolutionError(
+              resolution.error ||
+                'Unable to resolve your account portal authorization. Please sign out and try again or contact administration.'
+            );
+            setIsAuthResolving(false);
           }
         } catch (e) {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            const cachedSession = await getCachedOfflineStudentSessionFromSW(firebaseUser.uid);
+            if (cachedSession && cachedSession.uid === firebaseUser.uid) {
+              const offlineStudentUser: AdminUser = {
+                id: cachedSession.uid,
+                uid: cachedSession.uid,
+                name: cachedSession.name || cleanEmail.split('@')[0],
+                email: cachedSession.email || cleanEmail,
+                studentId: cachedSession.studentId || undefined,
+                role: 'student',
+                roles: ['student'],
+                isCR: false,
+                crStatus: 'none',
+                status: 'active',
+                emailVerified: true,
+                registeredDate: '',
+                department: cachedSession.department || undefined,
+                semester: cachedSession.semester || undefined,
+                assignedClass: cachedSession.assignedClass || undefined,
+                classId: cachedSession.classId || undefined,
+                className: cachedSession.className || undefined,
+                sectionId: cachedSession.sectionId || undefined,
+                sectionName: cachedSession.sectionName || undefined,
+                academicSession: cachedSession.academicSession || undefined,
+              };
+              setIsOfflineSessionFallback(true);
+              setAuthResolutionError(null);
+              handleLoginSuccess(offlineStudentUser, 'student');
+              return;
+            }
+          }
           console.error('[App Auth] State resolution error exception:', e);
+          setAuthResolutionError('An error occurred while verifying your session. Please sign out and sign in again.');
+          setIsAuthResolving(false);
         }
       } else {
-        console.info('[App Auth] No active Firebase user in onAuthStateChanged; checking local storage session');
-        // Fallback: Check remembered local session
+        console.info('[App Auth] No active Firebase user in onAuthStateChanged');
+        // Strictly allow read-only offline Student restoration ONLY when offline; never route online unauthenticated localStorage into privileged portals.
         if (typeof window !== 'undefined') {
           try {
             const savedSession = localStorage.getItem('awkum_active_session');
             if (savedSession) {
               const parsed = JSON.parse(savedSession);
-              if (parsed?.email) {
-                const resolution = await resolveUserRole(parsed.email, undefined, parsed.uid);
-                console.info('[App Auth] Local storage session resolution:', { success: resolution.success, role: resolution.role });
-                if (resolution.success && resolution.user && resolution.role) {
-                  handleLoginSuccess(resolution.user, resolution.role);
+              if (
+                parsed?.email &&
+                parsed?.uid &&
+                typeof navigator !== 'undefined' &&
+                navigator.onLine === false
+              ) {
+                const cachedSession = await getCachedOfflineStudentSessionFromSW(parsed.uid);
+                if (cachedSession && cachedSession.uid === parsed.uid) {
+                  const offlineStudentUser: AdminUser = {
+                    id: cachedSession.uid,
+                    uid: cachedSession.uid,
+                    name: cachedSession.name || parsed.email.split('@')[0],
+                    email: cachedSession.email || parsed.email,
+                    studentId: cachedSession.studentId || undefined,
+                    role: 'student',
+                    roles: ['student'],
+                    isCR: false,
+                    crStatus: 'none',
+                    status: 'active',
+                    emailVerified: true,
+                    registeredDate: '',
+                    department: cachedSession.department || undefined,
+                    semester: cachedSession.semester || undefined,
+                    assignedClass: cachedSession.assignedClass || undefined,
+                    classId: cachedSession.classId || undefined,
+                    className: cachedSession.className || undefined,
+                    sectionId: cachedSession.sectionId || undefined,
+                    sectionName: cachedSession.sectionName || undefined,
+                    academicSession: cachedSession.academicSession || undefined,
+                  };
+                  setIsOfflineSessionFallback(true);
+                  setAuthResolutionError(null);
+                  handleLoginSuccess(offlineStudentUser, 'student');
+                  return;
                 }
+              } else if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+                // Online with no authenticated Firebase session -> discard stale local cache and require real sign-in.
+                localStorage.removeItem('awkum_active_session');
               }
             }
           } catch (e) {
             console.error('[App Auth] Local storage session parse error:', e);
+            try {
+              localStorage.removeItem('awkum_active_session');
+            } catch {}
           }
         }
+        setIsAuthResolving(false);
       }
     });
 
     return () => unsubscribe();
   }, []);
+
+  // 1b. Re-verify authoritative role & enrollment live as soon as device reconnects from an offline refresh
+  useEffect(() => {
+    if (!isOnline || !isOfflineSessionFallback || !currentUser?.email) return;
+    let cancelled = false;
+
+    const liveAuthUser = auth?.currentUser;
+    if (!liveAuthUser) {
+      setIsOfflineSessionFallback(false);
+      setCurrentUser(null);
+      setUserRole(null);
+      try {
+        localStorage.removeItem('awkum_active_session');
+      } catch {}
+      return;
+    }
+
+    resolveUserRole(liveAuthUser.email || currentUser.email, undefined, liveAuthUser.uid)
+      .then((resolution) => {
+        if (cancelled) return;
+        setIsOfflineSessionFallback(false);
+        if (resolution.isRevokedTeacher || resolution.user?.teacherStatus === 'revoked') {
+          if (resolution.user) {
+            handleLoginSuccess(resolution.user, 'teacher', {
+              isRevokedTeacher: true,
+              revocationDetails: resolution.revocationDetails,
+            });
+          }
+        } else if (resolution.success && resolution.user && resolution.role) {
+          handleLoginSuccess(resolution.user, resolution.role);
+        } else {
+          setCurrentUser(null);
+          setUserRole(null);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOnline, isOfflineSessionFallback, currentUser?.email, currentUser?.uid]);
+
+  // 1c. Persist non-privileged student display session to SW IndexedDB when online for offline page-refresh continuity
+  useEffect(() => {
+    if (
+      !isOnline ||
+      isOfflineSessionFallback ||
+      !currentUser?.uid ||
+      !currentUser?.email ||
+      (userRole !== 'student' && userRole !== 'cr' && userRole !== 'gr')
+    ) {
+      return;
+    }
+    cacheOfflineStudentSessionInSW({
+      uid: currentUser.uid,
+      email: currentUser.email,
+      name: currentUser.name,
+      studentId: currentUser.studentId,
+      department: currentUser.department || activeEnrollment?.className,
+      semester: currentUser.semester,
+      assignedClass: activeEnrollment?.assignedClass || currentUser.assignedClass,
+      classId: activeEnrollment?.classId || currentUser.classId,
+      className: activeEnrollment?.className || currentUser.className,
+      sectionId: activeEnrollment?.sectionId || currentUser.sectionId,
+      sectionName: activeEnrollment?.sectionName || currentUser.sectionName,
+      academicSession: activeEnrollment?.academicSession || currentUser.academicSession,
+    }).catch(() => {});
+  }, [
+    isOnline,
+    isOfflineSessionFallback,
+    currentUser?.uid,
+    currentUser?.email,
+    currentUser?.name,
+    currentUser?.studentId,
+    currentUser?.department,
+    currentUser?.semester,
+    currentUser?.assignedClass,
+    currentUser?.classId,
+    currentUser?.className,
+    currentUser?.sectionId,
+    currentUser?.sectionName,
+    currentUser?.academicSession,
+    activeEnrollment?.assignedClass,
+    activeEnrollment?.classId,
+    activeEnrollment?.className,
+    activeEnrollment?.sectionId,
+    activeEnrollment?.sectionName,
+    activeEnrollment?.academicSession,
+    userRole,
+  ]);
 
   // 2. Real-time listener for current user permissions and role updates
   useEffect(() => {
@@ -480,18 +919,53 @@ export default function App() {
     const unsubscribe = subscribeToUserAccount(currentUser.email, (updatedUser) => {
       if (updatedUser) {
         setCurrentUser(updatedUser);
-        if (updatedUser.role) {
+
+        // Keep StudentProfile avatar metadata in sync with canonical Firestore users/{uid} updates
+        setStudent((prev) => ({
+          ...prev,
+          uid: updatedUser.uid || prev.uid,
+          profileImage: updatedUser.profileImage !== undefined ? updatedUser.profileImage : prev.profileImage,
+          avatarUrl:
+            updatedUser.avatarUrl && !updatedUser.avatarUrl.includes('images.unsplash.com')
+              ? updatedUser.avatarUrl
+              : '',
+        }));
+
+        // Immediate real-time response to Teacher Revocation
+        if (updatedUser.teacherStatus === 'revoked') {
+          setIsRevokedTeacher(true);
+          setUserRole('teacher');
+          setShowCRAccessModal(false);
+          setRevocationDetails({
+            revokedAt: updatedUser.teacherRevokedAt,
+            revokedBy: updatedUser.teacherRevokedBy,
+            reason: updatedUser.teacherRevocationReason,
+            subjectName: updatedUser.teacherRevocationSubject || updatedUser.assignedSubjects?.[0],
+          });
+        } else if (updatedUser.role) {
           setUserRole(updatedUser.role);
+          if (updatedUser.role === 'teacher') {
+            setIsRevokedTeacher(false);
+            setRevocationDetails(null);
+            setShowCRAccessModal(false);
+          }
         }
-        if (isUserCR(updatedUser)) {
-          if (!updatedUser.crAcknowledged && !hasAcknowledgedCR && currentUser?.crAcknowledged !== true) {
+
+        const isAuthenticCR = updatedUser.role !== 'teacher' && updatedUser.crStatus === 'active' && isUserCR(updatedUser);
+        const isAuthenticGR = updatedUser.role !== 'teacher' && updatedUser.grStatus === 'active' && isUserGR(updatedUser);
+        if (isAuthenticCR || isAuthenticGR) {
+          const needsCRAck = isAuthenticCR && !updatedUser.crAcknowledged && !hasUserAcknowledgedCR(updatedUser);
+          const needsGRAck = isAuthenticGR && !updatedUser.grAcknowledged && !hasUserAcknowledgedGR(updatedUser);
+          if (needsCRAck || needsGRAck) {
             setShowCRAccessModal(true);
           }
-        } else if (updatedUser.crStatus === 'revoked') {
-          // If role was explicitly revoked by Master Admin
+        } else {
+          // If not an authentic CR/GR (student or revoked)
           setShowCRAccessModal(false);
-          setPortalMode('student');
-          if (typeof window !== 'undefined' && window.location.hash === '#cr') {
+          if (updatedUser.role !== 'teacher' && portalMode === 'cr') {
+            setPortalMode('student');
+          }
+          if (typeof window !== 'undefined' && (window.location.hash === '#cr' || window.location.hash === '#gr')) {
             history.replaceState(null, '', window.location.pathname);
           }
         }
@@ -503,13 +977,13 @@ export default function App() {
     };
   }, [currentUser?.email]);
 
-  // 2b. URL Hash Guard: Respects #cr or #student in browser URL without flickering
+  // 2b. URL Hash Guard: Respects #cr, #gr, or #student in browser URL without flickering
   useEffect(() => {
     const handleHashCheck = () => {
       if (typeof window === 'undefined') return;
       const hash = window.location.hash.toLowerCase();
-      if (hash === '#cr') {
-        if (!currentUser || isUserCR(currentUser) || currentUser.role === 'cr' || currentUser.isCR) {
+      if (hash === '#cr' || hash === '#gr') {
+        if (!currentUser || isUserRepresentative(currentUser)) {
           setPortalModeState('cr');
         }
       } else if (hash === '#student') {
@@ -522,104 +996,306 @@ export default function App() {
     return () => window.removeEventListener('hashchange', handleHashCheck);
   }, [currentUser]);
 
-  // 2c. Real-time revocation guard: kick out only if CR privileges are explicitly revoked by Master Admin
+  // 2c. Real-time revocation guard: kick out if CR/GR privileges are explicitly revoked by Master Admin
   useEffect(() => {
-    if (portalMode === 'cr' && currentUser?.crStatus === 'revoked') {
+    const repRevoked =
+      currentUser &&
+      !isUserRepresentative(currentUser) &&
+      (currentUser.crStatus === 'revoked' || currentUser.grStatus === 'revoked');
+    if (portalMode === 'cr' && repRevoked) {
       setPortalMode('student');
-      if (typeof window !== 'undefined' && window.location.hash === '#cr') {
+      if (typeof window !== 'undefined' && (window.location.hash === '#cr' || window.location.hash === '#gr')) {
         history.replaceState(null, '', window.location.pathname);
       }
     }
-  }, [currentUser?.crStatus, portalMode]);
+  }, [currentUser?.crStatus, currentUser?.grStatus, currentUser, portalMode]);
 
-  // 2d. IndexedDB Offline Cache Synchronization for Student Portal
+
+
+  // 2d. Real-time authoritative student section enrollment subscription
   useEffect(() => {
-    getCachedOfflineData<AssignmentItem>('assignments').then((cached) => {
-      if (cached && cached.length > 0 && assignments.length === 0) {
-        setAssignments(cached);
+    if (
+      !currentUser?.uid ||
+      userRole === 'master_admin' ||
+      userRole === 'teacher' ||
+      isRevokedTeacher ||
+      currentUser.teacherStatus === 'revoked'
+    ) {
+      setActiveEnrollment(null);
+      return;
+    }
+
+    const unsubEnrollment = subscribeToStudentActiveEnrollment(currentUser.uid, (enrollment) => {
+      setActiveEnrollment(enrollment);
+      if (enrollment) {
+        setStudent((prev) => ({
+          ...prev,
+          department: enrollment.className || prev.department,
+          section: enrollment.sectionName || prev.section,
+          session: enrollment.academicSession || prev.session,
+        }));
       }
     });
-    getCachedOfflineData<DocumentItem>('documents').then((cached) => {
-      if (cached && cached.length > 0 && documents.length === 0) {
-        setDocuments(cached);
-      }
+
+    return () => unsubEnrollment();
+  }, [currentUser?.uid, userRole, isRevokedTeacher, currentUser?.teacherStatus]);
+
+  // 2d-quiz. Real-time temporary student mark-entry task subscription (Student / CR only)
+  const refreshActiveQuizTasksFromServer = React.useCallback(() => {
+    if (
+      !currentUser?.uid ||
+      userRole === 'master_admin' ||
+      userRole === 'teacher' ||
+      isRevokedTeacher ||
+      currentUser.teacherStatus === 'revoked'
+    ) {
+      setActiveQuizTasks([]);
+      return;
+    }
+    fetchStudentActiveQuizTasks()
+      .then((tasks) => setActiveQuizTasks(tasks))
+      .catch(() => {});
+  }, [currentUser?.uid, userRole, isRevokedTeacher, currentUser?.teacherStatus]);
+
+  useEffect(() => {
+    if (
+      !currentUser?.uid ||
+      userRole === 'master_admin' ||
+      userRole === 'teacher' ||
+      isRevokedTeacher ||
+      currentUser.teacherStatus === 'revoked'
+    ) {
+      setActiveQuizTasks([]);
+      setShowManageQuiz(false);
+      return;
+    }
+
+    const unsubTasks = subscribeToStudentActiveQuizTasks(currentUser.uid, (tasks) => {
+      setActiveQuizTasks(tasks);
     });
-    getCachedOfflineData<NoticeItem>('notices').then((cached) => {
-      if (cached && cached.length > 0 && notices.length === 0) {
-        setNotices(cached);
+    refreshActiveQuizTasksFromServer();
+
+    const handleWindowFocus = () => refreshActiveQuizTasksFromServer();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleWindowFocus);
+    }
+
+    return () => {
+      unsubTasks();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleWindowFocus);
       }
-    });
-  }, []);
+    };
+  }, [currentUser?.uid, userRole, isRevokedTeacher, currentUser?.teacherStatus, refreshActiveQuizTasksFromServer]);
 
-  useEffect(() => {
-    if (assignments.length > 0) {
-      cacheOfflineData('assignments', assignments).catch(() => {});
+  // 2d-attendance. Real-time temporary Attendance Assistant task subscription (Student / CR only)
+  const refreshActiveAttendanceTasksFromServer = React.useCallback(() => {
+    if (
+      !currentUser?.uid ||
+      userRole === 'master_admin' ||
+      userRole === 'teacher' ||
+      isRevokedTeacher ||
+      currentUser.teacherStatus === 'revoked'
+    ) {
+      setActiveAttendanceTasks([]);
+      return;
     }
-  }, [assignments]);
+    fetchActiveAttendanceAssistantTask()
+      .then((res) => {
+        const active = (res.activeTasks || []).filter((t) =>
+          isAttendanceAssistantTaskEffectivelyActive(t)
+        );
+        setActiveAttendanceTasks(active);
+      })
+      .catch(() => {});
+  }, [currentUser?.uid, userRole, isRevokedTeacher, currentUser?.teacherStatus]);
 
   useEffect(() => {
-    if (documents.length > 0) {
-      cacheOfflineData('documents', documents).catch(() => {});
+    if (
+      !currentUser?.uid ||
+      userRole === 'master_admin' ||
+      userRole === 'teacher' ||
+      isRevokedTeacher ||
+      currentUser.teacherStatus === 'revoked'
+    ) {
+      setActiveAttendanceTasks([]);
+      setShowAttendanceAssistant(false);
+      setOpenedAttendanceTask(null);
+      return;
     }
-  }, [documents]);
 
-  useEffect(() => {
-    if (notices.length > 0) {
-      cacheOfflineData('notices', notices).catch(() => {});
+    const unsubAttendanceTasks = subscribeToStudentActiveAttendanceTasks(
+      currentUser.uid,
+      (tasks) => {
+        const active = tasks.filter((t) => isAttendanceAssistantTaskEffectivelyActive(t));
+        setActiveAttendanceTasks(active);
+      }
+    );
+    refreshActiveAttendanceTasksFromServer();
+
+    const handleWindowFocus = () => refreshActiveAttendanceTasksFromServer();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleWindowFocus);
     }
-  }, [notices]);
 
+    return () => {
+      unsubAttendanceTasks();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleWindowFocus);
+      }
+    };
+  }, [
+    currentUser?.uid,
+    userRole,
+    isRevokedTeacher,
+    currentUser?.teacherStatus,
+    refreshActiveAttendanceTasksFromServer,
+  ]);
+
+  // 2e. Real-time published schedule & date overrides subscription + SW IndexedDB offline caching
   useEffect(() => {
-    if (activeScheduleItems.length > 0) {
-      cacheOfflineData('schedules', activeScheduleItems).catch(() => {});
+    if (!currentUser || userRole === 'master_admin' || userRole === 'teacher' || isRevokedTeacher || currentUser.teacherStatus === 'revoked') return;
+
+    const classId =
+      activeEnrollment?.assignedClass ||
+      currentUser.assignedClass ||
+      (student.department && student.section ? `${student.department} ${student.section}` : '');
+    if (!classId) return;
+
+    const cacheUid = currentUser.uid || currentUser.id;
+    let cancelled = false;
+    let hasLiveSchedule = false;
+    let hasLiveOverrides = false;
+    let latestSchedule: RecurringSchedule | null = null;
+    let latestOverrides: ScheduleOverrideItem[] = [];
+
+    // Hydrate cached Weekly Schedule & overrides immediately from Service Worker IndexedDB
+    if (cacheUid) {
+      getCachedWeeklyScheduleFromSW({ uid: cacheUid, classId })
+        .then((cached) => {
+          if (cancelled || !cached) return;
+          if (!hasLiveSchedule && cached.schedule) {
+            latestSchedule = cached.schedule;
+            setPublishedSchedule(cached.schedule);
+            setPublishedScheduleItems(mapRecurringToScheduleItems(cached.schedule));
+          }
+          if (!hasLiveOverrides && Array.isArray(cached.overrides)) {
+            latestOverrides = cached.overrides;
+            setScheduleOverrides(cached.overrides);
+          }
+          if (cached.cachedAt) {
+            setScheduleCachedAt(cached.cachedAt);
+          }
+        })
+        .catch(() => {});
     }
-  }, [activeScheduleItems]);
-
-  // 2e. Real-time published schedule & date overrides subscription for student's section/class
-  useEffect(() => {
-    if (!currentUser || userRole === 'master_admin') return;
-
-    const classId = currentUser.assignedClass || (student.section ? `BSSE ${student.section}` : 'BSSE 1A');
 
     const unsubSchedule = subscribeToPublishedSchedule(classId, (weeklySchedule) => {
+      if (cancelled) return;
+      hasLiveSchedule = true;
       if (weeklySchedule) {
+        latestSchedule = weeklySchedule;
         setPublishedSchedule(weeklySchedule);
-        if (Array.isArray(weeklySchedule.items) && weeklySchedule.items.length > 0) {
-          const mapped: ScheduleItem[] = weeklySchedule.items.map((item) => ({
-            id: item.id,
-            subjectId: item.subjectId,
-            subjectName: item.subjectName,
-            time: `${item.startTime} - ${item.endTime}`,
-            startTime: item.startTime,
-            endTime: item.endTime,
-            room: item.room || 'Department Lecture Hall',
-            day: item.day as any,
-            dateNum: 22,
-            teacher: item.teacherName || 'Faculty Instructor',
-            status: 'upcoming',
-          }));
-          setPublishedScheduleItems(mapped);
-          cacheOfflineData('schedules', mapped).catch(() => {});
+        setPublishedScheduleItems(mapRecurringToScheduleItems(weeklySchedule));
+        if (cacheUid) {
+          cacheWeeklyScheduleInSW({
+            uid: cacheUid,
+            classId,
+            schedule: weeklySchedule,
+            overrides: latestOverrides,
+          })
+            .then((saved) => {
+              if (!cancelled && saved?.cachedAt) setScheduleCachedAt(saved.cachedAt);
+            })
+            .catch(() => {});
         }
-      } else {
+      } else if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        latestSchedule = null;
         setPublishedSchedule(null);
+        setPublishedScheduleItems([]);
       }
     });
 
     const unsubOverrides = subscribeToScheduleOverrides(classId, (overrides) => {
+      if (cancelled) return;
+      hasLiveOverrides = true;
+      latestOverrides = overrides;
       setScheduleOverrides(overrides);
+      if (cacheUid && latestSchedule) {
+        cacheWeeklyScheduleInSW({
+          uid: cacheUid,
+          classId,
+          schedule: latestSchedule,
+          overrides,
+        })
+          .then((saved) => {
+            if (!cancelled && saved?.cachedAt) setScheduleCachedAt(saved.cachedAt);
+          })
+          .catch(() => {});
+      }
     });
 
     return () => {
+      cancelled = true;
       unsubSchedule();
       unsubOverrides();
     };
-  }, [currentUser?.email, currentUser?.assignedClass, student.section, userRole]);
+  }, [
+    currentUser?.uid,
+    currentUser?.id,
+    currentUser?.email,
+    currentUser?.assignedClass,
+    activeEnrollment?.assignedClass,
+    student.department,
+    student.section,
+    userRole,
+    isRevokedTeacher,
+    currentUser?.teacherStatus,
+    mapRecurringToScheduleItems,
+  ]);
+
+  // 2e-b. Read-only Institutional Academic Calendar subscription (Admin holidays, closures, semester bounds)
+  useEffect(() => {
+    if (!currentUser?.uid) {
+      setAcademicCalendarSettings(null);
+      setAcademicCalendarEntries([]);
+      return;
+    }
+    const unsubCalSettings = subscribeToAcademicCalendarSettings((settings) => {
+      setAcademicCalendarSettings(settings);
+    });
+    const unsubCalEntries = subscribeToAcademicCalendarEntries((entries) => {
+      setAcademicCalendarEntries(entries);
+    });
+    return () => {
+      unsubCalSettings();
+      unsubCalEntries();
+    };
+  }, [currentUser?.uid]);
 
   // 2f. Deterministic 1-second interval effect for live active/upcoming class countdown
   useEffect(() => {
+    const calendarContext = {
+      settings: academicCalendarSettings,
+      entries: academicCalendarEntries,
+      classId: activeEnrollment?.classId || currentUser?.classId || null,
+      className: activeEnrollment?.className || currentUser?.className || null,
+      sectionId: activeEnrollment?.sectionId || currentUser?.sectionId || null,
+      sectionName: activeEnrollment?.sectionName || currentUser?.sectionName || null,
+      assignedClass:
+        activeEnrollment?.assignedClass ||
+        currentUser?.assignedClass ||
+        publishedSchedule?.classId ||
+        null,
+    };
+
     const updateLiveState = () => {
-      const state = calculateLiveScheduleState(publishedSchedule, scheduleOverrides, new Date());
+      const state = calculateLiveScheduleState(
+        publishedSchedule,
+        scheduleOverrides,
+        new Date(),
+        calendarContext
+      );
       setLiveScheduleState(state);
     };
 
@@ -635,35 +1311,148 @@ export default function App() {
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener('visibilitychange', handleFocus);
     };
-  }, [publishedSchedule, scheduleOverrides]);
+  }, [
+    publishedSchedule,
+    scheduleOverrides,
+    academicCalendarSettings,
+    academicCalendarEntries,
+    activeEnrollment?.classId,
+    activeEnrollment?.className,
+    activeEnrollment?.sectionId,
+    activeEnrollment?.sectionName,
+    activeEnrollment?.assignedClass,
+    currentUser?.classId,
+    currentUser?.className,
+    currentUser?.sectionId,
+    currentUser?.sectionName,
+    currentUser?.assignedClass,
+  ]);
 
-  // 3. Real-time personal attendance subscription for enrolled student
+  // 2g. Verify & heal Web Push subscription silently on authenticated Student/CR/GR portal or PWA boot
   useEffect(() => {
-    if (!currentUser || userRole === 'master_admin') return;
+    if (
+      !currentUser?.uid ||
+      userRole === 'master_admin' ||
+      userRole === 'teacher' ||
+      isRevokedTeacher ||
+      currentUser.teacherStatus === 'revoked'
+    ) {
+      return;
+    }
 
-    const classId = currentUser.assignedClass || (student.section ? `BSSE ${student.section}` : 'BSSE 1A');
+    const repRole =
+      isUserGR(currentUser) && !isUserCR(currentUser)
+        ? 'gr'
+        : isUserCR(currentUser)
+          ? 'cr'
+          : 'student';
+
+    void syncExistingPushSubscription({
+      uid: currentUser.uid,
+      email: currentUser.email,
+      role: repRole,
+      roles:
+        currentUser.roles ||
+        (repRole === 'student' ? ['student'] : ['student', repRole]),
+      gender: normalizeStudentGender(currentUser.gender, 'male'),
+      isCR: isUserCR(currentUser),
+      isGR: isUserGR(currentUser),
+      classId: activeEnrollment?.classId || currentUser.classId || null,
+      sectionId: activeEnrollment?.sectionId || currentUser.sectionId || null,
+      assignedClass:
+        activeEnrollment?.assignedClass || currentUser.assignedClass || null,
+    });
+  }, [
+    currentUser?.uid,
+    currentUser?.email,
+    currentUser?.gender,
+    currentUser?.crStatus,
+    currentUser?.grStatus,
+    currentUser?.classId,
+    currentUser?.sectionId,
+    currentUser?.assignedClass,
+    activeEnrollment?.classId,
+    activeEnrollment?.sectionId,
+    activeEnrollment?.assignedClass,
+    userRole,
+    isRevokedTeacher,
+    currentUser?.teacherStatus,
+  ]);
+
+  // 2h. Scheduled PKT daily summaries (7:30 AM PKT) & first-class T-30m reminders are dispatched
+  // exclusively by the server-side external cron-job.org scheduler (`POST /api/notifications/scheduler/tick`).
+  // Browser-side polling is intentionally disabled so closed-tab delivery is authoritative and zero-duplicate.
+
+  // 3. Real-time personal attendance subscription for enrolled student (daily + subject-wise)
+  useEffect(() => {
+    if (!currentUser || userRole === 'master_admin' || userRole === 'teacher' || isRevokedTeacher || currentUser.teacherStatus === 'revoked') return;
+
+    const classId =
+      activeEnrollment?.assignedClass ||
+      currentUser.assignedClass ||
+      (student.department && student.section ? `${student.department} ${student.section}` : '');
+    if (!classId) return;
     const studentId = currentUser.studentId || currentUser.id || student.id;
     const email = currentUser.email || student.email;
 
-    const unsubscribe = subscribeToStudentPersonalAttendance(classId, studentId, email, (records) => {
+    const unsubDaily = subscribeToStudentPersonalAttendance(classId, studentId, email, (records) => {
       setAttendanceRecords(records);
     });
 
-    return () => unsubscribe();
-  }, [currentUser?.email, currentUser?.assignedClass, currentUser?.studentId, student.section, userRole]);
+    const unsubSubjectWise = subscribeToStudentSubjectWiseAttendance(classId, studentId, email, (summary) => {
+      setSubjectAttendanceSummary(summary);
+    });
 
-  // 4. Real-time Curriculum Subjects Subscription (Master Admin -> Portal sync)
+    return () => {
+      unsubDaily();
+      unsubSubjectWise();
+    };
+  }, [
+    currentUser?.email,
+    currentUser?.assignedClass,
+    currentUser?.studentId,
+    activeEnrollment?.assignedClass,
+    student.section,
+    userRole,
+  ]);
+
+  // 4. Real-time Curriculum Subjects Subscription scoped to student's enrolled section
   useEffect(() => {
+    const isStudentOrCR =
+      Boolean(currentUser) &&
+      userRole !== 'master_admin' &&
+      userRole !== 'teacher' &&
+      !isRevokedTeacher &&
+      currentUser?.teacherStatus !== 'revoked';
+
+    const studentScope = {
+      sectionId: activeEnrollment?.sectionId || currentUser?.sectionId,
+      classId: activeEnrollment?.classId || currentUser?.classId,
+      assignedClass:
+        activeEnrollment?.assignedClass ||
+        currentUser?.assignedClass ||
+        (student.section ? `${student.department} ${student.section}` : undefined),
+    };
+
     const unsubscribe = subscribeToCurriculumSubjects((remoteSubjs) => {
       if (remoteSubjs && remoteSubjs.length > 0) {
+        const filtered = isStudentOrCR
+          ? remoteSubjs.filter((s) => doesOfferingMatchStudentSection(s, studentScope))
+          : remoteSubjs;
         const colors = ['#493222', '#668064', '#C84B31', '#B78103', '#3A7BD5', '#6A5ACD'];
-        const mapped: SubjectInfo[] = remoteSubjs.map((s, idx) => ({
+        const mapped: SubjectInfo[] = filtered.map((s, idx) => ({
           id: s.id,
           name: s.name,
           fullName: s.name,
           code: s.code,
           teacher: s.assignedTeacher || 'Faculty Member',
           teacherEmail: s.teacherEmail || 'faculty@awkum.edu.pk',
+          teacherUid: s.teacherUid || undefined,
+          assignedClass: s.assignedClass || undefined,
+          classId: s.classId || undefined,
+          className: s.className || undefined,
+          sectionId: s.sectionId || undefined,
+          sectionName: s.sectionName || undefined,
           room: s.assignedClass ? `Class: ${s.assignedClass}` : 'Main Campus',
           iconName: 'code',
           creditHours: `${s.creditHours} Credit Hours`,
@@ -677,25 +1466,57 @@ export default function App() {
       }
     });
     return () => unsubscribe();
-  }, []);
+  }, [
+    currentUser?.uid,
+    currentUser?.sectionId,
+    currentUser?.classId,
+    currentUser?.assignedClass,
+    currentUser?.teacherStatus,
+    activeEnrollment?.sectionId,
+    activeEnrollment?.classId,
+    activeEnrollment?.assignedClass,
+    student.section,
+    student.department,
+    userRole,
+    isRevokedTeacher,
+  ]);
 
   // 5. Real-time Student Personal Submissions & Grades Subscription
   useEffect(() => {
-    if (!currentUser || userRole === 'master_admin') return;
-    const ident = currentUser.studentId || currentUser.id || currentUser.email;
-    const unsubscribe = subscribeToStudentSubmissions(ident, (subs) => {
-      setStudentSubmissions(subs);
-    });
+    if (!currentUser || userRole === 'master_admin' || userRole === 'teacher' || isRevokedTeacher || currentUser.teacherStatus === 'revoked') return;
+    const unsubscribe = subscribeToStudentSubmissions(
+      {
+        uid: currentUser.uid,
+        studentId: currentUser.studentId || student.id || currentUser.id,
+        email: currentUser.email,
+      },
+      (subs) => {
+        setStudentSubmissions(subs);
+      }
+    );
     return () => unsubscribe();
-  }, [currentUser?.email, currentUser?.studentId, currentUser?.id, userRole]);
+  }, [currentUser?.uid, currentUser?.email, currentUser?.studentId, currentUser?.id, student.id, userRole, isRevokedTeacher, currentUser?.teacherStatus]);
 
   // 6. Real-time Firestore synchronization for assignments, documents, and announcements
   useEffect(() => {
-    if (!db || userRole === 'master_admin') return;
+    if (!db || !currentUser || userRole === 'master_admin' || userRole === 'teacher' || isRevokedTeacher || currentUser.teacherStatus === 'revoked') return;
 
-    const studentClass = (currentUser?.assignedClass || (student.section ? `BSSE ${student.section}` : 'BSSE 1A')).trim().toLowerCase();
+    const studentClassRaw = (
+      activeEnrollment?.assignedClass ||
+      currentUser?.assignedClass ||
+      (student.department && student.section ? `${student.department} ${student.section}` : '')
+    ).trim();
+    const studentClass = studentClassRaw.toLowerCase();
 
-    // A. Real assignments with strict per-assignment submission isolation
+    const studentSectionScope = {
+      sectionId: activeEnrollment?.sectionId || currentUser?.sectionId || undefined,
+      classId: activeEnrollment?.classId || currentUser?.classId || undefined,
+      className: activeEnrollment?.className || currentUser?.className || undefined,
+      sectionName: activeEnrollment?.sectionName || currentUser?.sectionName || student.section || undefined,
+      assignedClass: studentClassRaw || undefined,
+    };
+
+    // A. Real assignments with strict class/section/offering isolation and per-assignment submission isolation
     let unsubAssignments = () => {};
     try {
       unsubAssignments = onSnapshot(collection(db, 'assignments'), (snapshot) => {
@@ -705,31 +1526,64 @@ export default function App() {
         snapshot.forEach((d) => {
           if (d.exists()) {
             const data = d.data();
+            const belongsToSection = doesStudentContentBelongToSection(
+              {
+                subjectId: data.subjectId || data.subject,
+                subjectName: data.subjectName || data.subject,
+                subjectCode: data.subjectCode,
+                assignmentId: data.assignmentId,
+                classId: data.classId,
+                className: data.className,
+                sectionId: data.sectionId,
+                sectionName: data.sectionName,
+                targetClass: data.targetClass || data.assignedClass,
+              },
+              curriculumSubjects,
+              studentSectionScope,
+              { allowInstitutionWide: false }
+            );
+            if (!belongsToSection) return;
+
             const mySub = submissionMap.get(d.id);
-            const isClosed = data.status === 'closed';
+            const viewState = resolveStudentAssignmentViewState(data, mySub);
 
             list.push({
               id: d.id,
               ...data,
-              // Strictly isolate submission fields: ONLY show if this student submitted for this assignment
-              status: mySub ? mySub.status : (isClosed ? 'closed' : 'todo'),
-              grade: mySub?.grade !== undefined ? mySub.grade : undefined,
-              feedback: mySub?.feedback || undefined,
-              submissionDate: mySub?.submittedAt || mySub?.timestamp || undefined,
-              submittedContent: mySub?.submittedContent || undefined,
-              submittedFileName: mySub?.submittedFileName || undefined,
-              fileUrl: mySub?.fileUrl || undefined,
-              isLate: mySub?.isLate || false,
+              submissionMode: viewState.submissionMode,
+              allowOnlineSubmission: viewState.allowOnlineSubmission,
+              physicalInstructions: data.physicalInstructions || undefined,
+              resultsFinalized: viewState.resultsFinalized,
+              resultsFinalizedAt: data.resultsFinalizedAt || undefined,
+              resultsFinalizedBy: data.resultsFinalizedBy || undefined,
+              status: viewState.status,
+              grade: viewState.grade,
+              teacherFeedback: viewState.teacherFeedback,
+              submissionDate: viewState.submissionDate,
+              submittedContent: viewState.submittedContent,
+              submittedFileName: viewState.submittedFileName,
+              submittedFileUrl: viewState.submittedFileUrl,
+              isLate: viewState.isLate,
+              submissionType: viewState.submissionType,
+              submittedPhysically: viewState.submittedPhysically,
+              autoZeroed: viewState.autoZeroed,
+              publishedToStudent: viewState.publishedToStudent,
             } as unknown as AssignmentItem);
           }
         });
         setAssignments(list);
+
+        // Keep open AssignmentDetailModal synchronized in real time when teacher publishes/updates marks
+        setActiveAssignment((prev) => {
+          if (!prev) return null;
+          return list.find((a) => a.id === prev.id) || prev;
+        });
       }, (err) => {
         console.info('[App] Assignments sync notice:', err.message);
       });
     } catch (e) {}
 
-    // B. Real documents
+    // B. Real documents strictly isolated to the student's enrolled class, section, and subject offerings
     let unsubDocuments = () => {};
     try {
       unsubDocuments = onSnapshot(collection(db, 'documents'), (snapshot) => {
@@ -737,6 +1591,24 @@ export default function App() {
         snapshot.forEach((d) => {
           if (d.exists()) {
             const data = d.data();
+            const belongsToSection = doesStudentContentBelongToSection(
+              {
+                subjectId: data.subjectId || data.subject,
+                subjectName: data.subjectName || data.subject,
+                subjectCode: data.subjectCode,
+                assignmentId: data.assignmentId,
+                classId: data.classId,
+                className: data.className,
+                sectionId: data.sectionId,
+                sectionName: data.sectionName,
+                targetClass: data.targetClass || data.assignedClass,
+              },
+              curriculumSubjects,
+              studentSectionScope,
+              { allowInstitutionWide: false }
+            );
+            if (!belongsToSection) return;
+
             list.push({ id: d.id, ...data } as DocumentItem);
           }
         });
@@ -746,72 +1618,157 @@ export default function App() {
       });
     } catch (e) {}
 
-    // C. Real announcements: pops up on student account and permanently retained in bell notifications
-    let unsubNotices = () => {};
-    try {
-      unsubNotices = onSnapshot(collection(db, 'announcements'), (snapshot) => {
-        const list: NoticeItem[] = [];
-        let acknowledgedSet = new Set<string>();
-        try {
-          const raw = typeof window !== 'undefined' ? localStorage.getItem('awkum_acknowledged_announcements') : null;
-          if (raw) acknowledgedSet = new Set(JSON.parse(raw));
-        } catch {}
+    // C. Real-time role- & section-scoped announcements + persistent acknowledgements + SW offline cache
+    const cacheUid = currentUser.uid || currentUser.id;
+    let cancelledNotices = false;
+    let hasLiveNotices = false;
 
-        snapshot.forEach((d) => {
-          if (d.exists()) {
-            const data = d.data();
-            // Isolate by targetClass if specified
-            if (data.targetClass && data.targetClass.trim().toLowerCase() !== studentClass) {
-              return;
-            }
-            list.push({
-              id: d.id,
-              title: data.title || 'Official University Notice',
-              content: data.message || data.content || '',
-              department: 'Abdul Wali Khan University Mardan',
-              date: data.date || 'Recent',
-              urgent: !!data.urgent,
-            });
+    if (cacheUid) {
+      getCachedLatestAnnouncementsFromSW({ uid: cacheUid, classId: studentClass || 'default' })
+        .then((cached) => {
+          if (cancelledNotices || hasLiveNotices || !cached) return;
+          if (Array.isArray(cached.items)) {
+            setNotices(cached.items);
           }
-        });
-        setNotices(list);
-
-        // Keep announcements in permanent notifications list for bell icon
-        if (list.length > 0) {
-          setNotifications((prev) => {
-            const announcementNotifs: NotificationItem[] = list.map((notice) => ({
-              id: `announcement-${notice.id}`,
-              title: notice.title,
-              category: 'Notices',
-              message: notice.content,
-              timestamp: notice.date || 'Recent',
-              read: acknowledgedSet.has(notice.id),
-              actionTarget: { tab: 'home' },
-            }));
-
-            const nonAnnouncements = prev.filter((n) => !n.id.startsWith('announcement-'));
-            return [...announcementNotifs, ...nonAnnouncements];
-          });
-
-          // Show immediate popup for new unacknowledged announcement
-          const unack = list.find((n) => !acknowledgedSet.has(n.id));
-          if (unack) {
-            setAnnouncementPopup(unack);
+          if (cached.cachedAt) {
+            setAnnouncementsCachedAt(cached.cachedAt);
           }
+        })
+        .catch(() => {});
+    }
+
+    const mappedSubjectConfigs: SubjectConfig[] = curriculumSubjects.map((s) => ({
+      id: s.id,
+      name: s.name,
+      code: s.code,
+      creditHours: parseInt(s.creditHours, 10) || 3,
+      assignedTeacher: s.teacher || null,
+      teacherEmail: s.teacherEmail || '',
+      teacherUid: s.teacherUid,
+      status: s.teacher ? 'Assigned' : 'Unassigned',
+      assignedClass: s.assignedClass,
+      classId: s.classId,
+      className: s.className,
+      sectionId: s.sectionId,
+      sectionName: s.sectionName,
+      description: s.fullName || s.name,
+      isActive: true,
+    }));
+
+    const unsubAcks = subscribeAnnouncementAcknowledgements(cacheUid, (ackSet) => {
+      if (!cancelledNotices) {
+        setAcknowledgedAnnouncementIds(ackSet);
+      }
+    });
+
+    const unsubNotices = subscribeScopedAnnouncements(
+      {
+        portalContext: 'student',
+        uid: currentUser.uid || currentUser.id,
+        email: currentUser.email || student.email,
+        role: isUserGR(currentUser) && !isUserCR(currentUser)
+          ? 'gr'
+          : isUserCR(currentUser)
+            ? 'cr'
+            : 'student',
+        roles: currentUser.roles,
+        isCR: isUserCR(currentUser),
+        isGR: isUserGR(currentUser),
+        crStatus: currentUser.crStatus,
+        grStatus: currentUser.grStatus,
+        gender: normalizeStudentGender(currentUser.gender, 'male'),
+        classId: studentSectionScope.classId,
+        className: studentSectionScope.className,
+        sectionId: studentSectionScope.sectionId,
+        sectionName: studentSectionScope.sectionName,
+        assignedClass: studentSectionScope.assignedClass,
+      },
+      mappedSubjectConfigs,
+      (scopedItems) => {
+        if (cancelledNotices) return;
+        hasLiveNotices = true;
+        setScopedAnnouncements(scopedItems);
+
+        const mappedNotices = scopedItems.map(announcementToNoticeItem);
+        setNotices(mappedNotices);
+
+        if (cacheUid) {
+          cacheLatestAnnouncementsInSW({
+            uid: cacheUid,
+            classId: studentClass || 'default',
+            items: mappedNotices,
+          })
+            .then((saved) => {
+              if (!cancelledNotices && saved?.cachedAt) {
+                setAnnouncementsCachedAt(saved.cachedAt);
+              }
+            })
+            .catch(() => {});
         }
-      }, (err) => {
-        console.info('[App] Notices sync notice:', err.message);
-      });
-    } catch (e) {}
+      }
+    );
 
     return () => {
+      cancelledNotices = true;
       unsubAssignments();
       unsubDocuments();
+      unsubAcks();
       unsubNotices();
     };
-  }, [currentUser?.email, currentUser?.assignedClass, student.section, userRole, studentSubmissions]);
+  }, [
+    currentUser?.uid,
+    currentUser?.id,
+    currentUser?.email,
+    currentUser?.assignedClass,
+    currentUser?.sectionId,
+    currentUser?.classId,
+    currentUser?.className,
+    currentUser?.sectionName,
+    currentUser?.gender,
+    currentUser?.isCR,
+    currentUser?.isGR,
+    currentUser?.crStatus,
+    currentUser?.grStatus,
+    activeEnrollment?.assignedClass,
+    activeEnrollment?.sectionId,
+    activeEnrollment?.classId,
+    activeEnrollment?.className,
+    activeEnrollment?.sectionName,
+    student.department,
+    student.section,
+    userRole,
+    curriculumSubjects,
+    studentSubmissions,
+  ]);
 
-  const handleLoginSuccess = (user: AdminUser, role: UserRole) => {
+  const handleLoginSuccess = (
+    user: AdminUser,
+    role: UserRole,
+    resolutionMeta?: {
+      isRevokedTeacher?: boolean;
+      revocationDetails?: {
+        revokedAt?: string;
+        revokedBy?: string;
+        reason?: string;
+        subjectName?: string;
+      };
+    }
+  ) => {
+    setIsAuthResolving(false);
+
+    // Strict Revocation Gate: If teacher access is revoked, lock to dedicated Revocation Screen
+    if (user.teacherStatus === 'revoked' || resolutionMeta?.isRevokedTeacher) {
+      setCurrentUser(user);
+      setUserRole('teacher');
+      setIsRevokedTeacher(true);
+      if (resolutionMeta?.revocationDetails) {
+        setRevocationDetails(resolutionMeta.revocationDetails);
+      }
+      return;
+    }
+
+    setIsRevokedTeacher(false);
+    setRevocationDetails(null);
     setCurrentUser(user);
     setUserRole(role);
 
@@ -832,13 +1789,17 @@ export default function App() {
 
     if (role === 'master_admin') {
       enforceRootUrl();
-    } else if (role === 'student' || role === 'cr' || isUserCR(user)) {
+    } else if (role === 'teacher') {
+      // Direct Faculty Routing: Zero CR modals, zero student redirects
+      setShowCRAccessModal(false);
+      setPortalMode('student');
+    } else if (role === 'student' || role === 'cr' || role === 'gr') {
       const pendingRedirect = popPendingStudentRedirect();
       if (pendingRedirect) {
         const route = getRouteStateFromPath(pendingRedirect);
         if (route) {
           setActiveTab(route.activeTab);
-          setShowNotifications(route.showNotifications);
+          setShowAllAnnouncements(Boolean(route.showAllAnnouncements));
           setShowProfile(route.showProfile);
           if (typeof window !== 'undefined') {
             history.pushState(null, '', pendingRedirect);
@@ -848,13 +1809,13 @@ export default function App() {
         if (window.location.pathname === '/' || window.location.pathname === '') {
           history.replaceState(null, '', '/home');
           setActiveTab('home');
-          setShowNotifications(false);
+          setShowAllAnnouncements(false);
           setShowProfile(false);
         } else {
           const route = getRouteStateFromPath(window.location.pathname);
           if (route) {
             setActiveTab(route.activeTab);
-            setShowNotifications(route.showNotifications);
+            setShowAllAnnouncements(Boolean(route.showAllAnnouncements));
             setShowProfile(route.showProfile);
           }
         }
@@ -866,6 +1827,7 @@ export default function App() {
 
       setStudent({
         id: user.studentId || user.id,
+        uid: user.uid,
         name: cleanStudentName,
         fatherName: user.fatherName || 'Not Provided',
         email: user.email,
@@ -879,30 +1841,40 @@ export default function App() {
         phone: user.phone || '',
         emergencyContact: '',
         address: 'Garden Campus, Mardan, Khyber Pakhtunkhwa',
-        avatarUrl: user.avatarUrl || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&q=80&w=400',
+        avatarUrl:
+          user.avatarUrl && !user.avatarUrl.includes('images.unsplash.com')
+            ? user.avatarUrl
+            : '',
+        profileImage: user.profileImage ?? null,
       });
-
-      // Initialize welcome notification for new/returning student
-      setNotifications([
-        {
-          id: `welcome-${user.id || Date.now()}`,
-          title: 'Welcome to AWKUM ClassHub',
-          category: 'Notices',
-          message: `Welcome, ${user.name}! Your account is active for ${user.semester || '1st Semester'} (${user.department || 'Software Engineering'}, Section ${user.assignedClass ? user.assignedClass.split(' ').pop() || '1A' : '1A'}). Timetable and attendance records will accumulate here in real time.`,
-          timestamp: 'Just now',
-          read: false,
-          actionTarget: { tab: 'home' },
-        },
-      ]);
     }
 
-    // Check if newly granted CR requires the official access granted confirmation
-    if (isUserCR(user) && !user.crAcknowledged && !hasAcknowledgedCR) {
+    // Check if newly granted CR or GR requires the official access granted confirmation
+    const isAuthenticActiveCR =
+      role !== 'teacher' &&
+      user.role !== 'teacher' &&
+      user.teacherStatus !== 'active' &&
+      user.crStatus === 'active' &&
+      isUserCR(user);
+    const isAuthenticActiveGR =
+      role !== 'teacher' &&
+      user.role !== 'teacher' &&
+      user.teacherStatus !== 'active' &&
+      user.grStatus === 'active' &&
+      isUserGR(user);
+    if (
+      (isAuthenticActiveCR && !user.crAcknowledged && !hasUserAcknowledgedCR(user)) ||
+      (isAuthenticActiveGR && !user.grAcknowledged && !hasUserAcknowledgedGR(user))
+    ) {
       setShowCRAccessModal(true);
+    } else {
+      setShowCRAccessModal(false);
     }
   };
 
   const handleLogout = () => {
+    clearProfileImageCache();
+    clearOfflineCacheInSW().catch(() => {});
     if (typeof window !== 'undefined') {
       try {
         localStorage.removeItem('awkum_active_session');
@@ -916,10 +1888,27 @@ export default function App() {
     }
     setCurrentUser(null);
     setUserRole(null);
+    setPendingVerificationEmail(null);
+    setPendingVerificationContext(null);
+    setAuthResolutionError(null);
+    setIsRevokedTeacher(false);
+    setRevocationDetails(null);
+    setIsAuthResolving(false);
+    setIsOfflineSessionFallback(false);
+    setScheduleCachedAt(null);
+    setAnnouncementsCachedAt(null);
+    setPublishedSchedule(null);
+    setPublishedScheduleItems(SCHEDULE_ITEMS);
+    setScheduleOverrides([]);
+    setNotices([]);
     setPortalMode('student');
     setShowCRAccessModal(false);
     setShowProfile(false);
-    setShowNotifications(false);
+    setShowManageQuiz(false);
+    setActiveQuizTasks([]);
+    setShowAttendanceAssistant(false);
+    setActiveAttendanceTasks([]);
+    setOpenedAttendanceTask(null);
     setSelectedSubjectId(null);
     setAttendanceRecords([]);
     setAssignments([]);
@@ -931,71 +1920,222 @@ export default function App() {
     return (
       <EmailVerificationPendingScreen
         email={pendingVerificationEmail}
+        pendingContext={pendingVerificationContext}
         onVerificationSuccess={(user, role) => {
           setPendingVerificationEmail(null);
-          handleLoginSuccess(user, role);
+          setPendingVerificationContext(null);
+          setAuthResolutionError(null);
+          handleLoginSuccess(user, role, {
+            isRevokedTeacher: user.teacherStatus === 'revoked',
+            revocationDetails: user.teacherStatus === 'revoked' ? {
+              revokedAt: user.teacherRevokedAt,
+              revokedBy: user.teacherRevokedBy,
+              reason: user.teacherRevocationReason,
+              subjectName: user.teacherRevocationSubject || user.assignedSubjects?.[0],
+            } : undefined,
+          });
         }}
         onVerified={async () => {
           setPendingVerificationEmail(null);
+          setPendingVerificationContext(null);
           if (auth?.currentUser) {
             try {
               const res = await resolveUserRole(auth.currentUser.email || '', undefined, auth.currentUser.uid);
               if (res.success && res.user && res.role) {
-                handleLoginSuccess(res.user, res.role);
+                handleLoginSuccess(res.user, res.role, {
+                  isRevokedTeacher: res.isRevokedTeacher,
+                  revocationDetails: res.revocationDetails,
+                });
+              } else if (res.error) {
+                setAuthResolutionError(res.error);
               }
             } catch (e) {}
           }
         }}
         onBackToLogin={() => {
           setPendingVerificationEmail(null);
+          setPendingVerificationContext(null);
           handleLogout();
         }}
       />
     );
   }
 
+  // 0.1 Unified Branded Authentication & Authorization Loading Screen
+  // Prevents any flashing between Student Portal / CR Modal / Teacher Portal
+  if (isAuthResolving) {
+    return (
+      <div className="min-h-screen bg-[#FDFBF7] flex flex-col items-center justify-center p-6 text-center select-none">
+        <div className="w-16 h-16 rounded-2xl bg-[#493222] p-2 flex items-center justify-center shadow-lg shadow-[#493222]/15 mb-5 animate-pulse">
+          <AwkumEmblem className="w-full h-full object-contain" />
+        </div>
+        <h2 className="text-xl font-bold font-serif text-[#38271C] mb-2 tracking-wide">
+          Abdul Wali Khan University Mardan
+        </h2>
+        <p className="text-sm text-[#806A56] font-sans tracking-wide">
+          Verifying security credentials &amp; active portal authorization...
+        </p>
+        <div className="mt-6 flex items-center gap-2">
+          <span className="w-2.5 h-2.5 rounded-full bg-[#493222] animate-bounce" style={{ animationDelay: '0ms' }} />
+          <span className="w-2.5 h-2.5 rounded-full bg-[#493222] animate-bounce" style={{ animationDelay: '150ms' }} />
+          <span className="w-2.5 h-2.5 rounded-full bg-[#493222] animate-bounce" style={{ animationDelay: '300ms' }} />
+        </div>
+      </div>
+    );
+  }
+
+  // 0.2 Recoverable Authorization / Provisioning Failure Gate (Never falls back to Student Portal)
+  if (!currentUser && authResolutionError) {
+    return (
+      <div className="min-h-screen bg-[#F8F0E5] flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 sm:p-8 shadow-xl text-center space-y-5">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-[#FDF0ED] border border-[#F5C2C1] text-[#C84B31] flex items-center justify-center">
+            <AlertCircle className="w-7 h-7" />
+          </div>
+          <div className="space-y-2">
+            <h2 className="text-lg font-bold text-[#38271C]">Account Provisioning Required</h2>
+            <p className="text-xs text-[#806A56] leading-relaxed">{authResolutionError}</p>
+          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full py-3 px-4 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-2xl transition-colors cursor-pointer"
+          >
+            Sign Out &amp; Return to Login
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   // 1. If not authenticated, render the shared Login Screen
   if (!currentUser || !userRole) {
-    return <LoginScreen onLoginSuccess={handleLoginSuccess} />;
-  }
-
-  // 2. If Master Admin, render protected Master Admin Control Room
-  if (userRole === 'master_admin') {
-    return <AdminLayout currentUser={currentUser} onLogout={handleLogout} />;
-  }
-
-  // 3. If Faculty/Teacher, render dedicated Teacher Portal
-  if (userRole === 'teacher') {
-    return <TeacherLayout currentUser={currentUser} onLogout={handleLogout} />;
-  }
-
-  // 4. One Account, Two Experiences: If student activated CR workspace
-  if (isUserCR(currentUser) && portalMode === 'cr') {
     return (
-      <CRLayout
-        currentUser={currentUser}
-        todaySchedule={todaySchedule}
-        nextClass={nextClass}
-        onReturnToStudentPortal={() => {
-          setPortalMode('student');
-          if (typeof window !== 'undefined' && window.location.hash === '#cr') {
-            history.replaceState(null, '', window.location.pathname);
-          }
+      <LoginScreen
+        onLoginSuccess={(user, role, meta) => {
+          setAuthResolutionError(null);
+          handleLoginSuccess(user, role, meta);
         }}
-        onLogout={handleLogout}
+        onRequireEmailVerification={(email, context) => {
+          setPendingVerificationEmail(email);
+          setPendingVerificationContext(context || null);
+          setCurrentUser(null);
+          setUserRole(null);
+        }}
       />
     );
   }
 
+  // 1.1 Dedicated Teacher Access Revoked Screen (Strict Priority - Zero Student Portal Leak)
+  if (currentUser.teacherStatus === 'revoked' || isRevokedTeacher) {
+    return (
+      <TeacherAccessRevokedScreen
+        user={currentUser}
+        onLogout={handleLogout}
+        revocationDetails={revocationDetails || undefined}
+      />
+    );
+  }
+
+  // 2. If Master Admin, render protected Master Admin Control Room
+  if (userRole === 'master_admin') {
+    return (
+      <Suspense fallback={<PortalLoadingFallback label="Loading Master Admin Portal..." />}>
+        <AdminLayout currentUser={currentUser} onLogout={handleLogout} />
+      </Suspense>
+    );
+  }
+
+  // 3. If Faculty/Teacher (active & unrevoked), render dedicated Teacher Portal directly
+  if (userRole === 'teacher') {
+    return (
+      <Suspense fallback={<PortalLoadingFallback label="Loading Teacher Portal..." />}>
+        <TeacherLayout currentUser={currentUser} onLogout={handleLogout} />
+      </Suspense>
+    );
+  }
+
+  // 4. One Account, Two Experiences: If student activated CR or GR workspace
+  if (isUserRepresentative(currentUser) && portalMode === 'cr') {
+    const activeRepType = getUserRepresentativeType(currentUser);
+    return (
+      <Suspense
+        fallback={
+          <PortalLoadingFallback
+            label={activeRepType === 'gr' ? 'Loading GR Workspace...' : 'Loading CR Workspace...'}
+          />
+        }
+      >
+        <CRLayout
+          currentUser={currentUser}
+          todaySchedule={todaySchedule}
+          nextClass={nextClass}
+          onReturnToStudentPortal={() => {
+            setPortalMode('student');
+            if (
+              typeof window !== 'undefined' &&
+              (window.location.hash === '#cr' || window.location.hash === '#gr')
+            ) {
+              history.replaceState(null, '', window.location.pathname);
+            }
+          }}
+          onLogout={handleLogout}
+        />
+      </Suspense>
+    );
+  }
+
+  const currentActiveAttendanceTask =
+    activeAttendanceTasks.find((t) => isAttendanceAssistantTaskEffectivelyActive(t)) || null;
+
+  const activeSectionTitle = showAttendanceAssistant
+    ? 'Attendance Assistant'
+    : showManageQuiz
+    ? 'Manage Quiz (Temporary)'
+    : showAllAnnouncements
+    ? 'All Announcements'
+    : showCoordinationHub
+    ? 'Coordination Hub & Q&A'
+    : showProfile
+    ? 'Profile & Settings'
+    : selectedSubjectId
+    ? 'Class Details'
+    : activeTab === 'home'
+    ? 'Dashboard'
+    : activeTab === 'schedule'
+    ? 'Weekly Timetable'
+    : activeTab === 'classes'
+    ? 'My Classes'
+    : activeTab === 'assignments'
+    ? 'Assignments & Tasks'
+    : 'Attendance & Progress';
+
+  const authoritativeClassName = activeEnrollment?.className || currentUser?.className || '';
+  const authoritativeSectionName = activeEnrollment?.sectionName || currentUser?.sectionName || '';
+  const authoritativeAcademicSession =
+    activeEnrollment?.academicSession || currentUser?.academicSession || '';
+  const authoritativeAssignedClass =
+    activeEnrollment?.assignedClass ||
+    currentUser?.assignedClass ||
+    (authoritativeClassName && authoritativeSectionName
+      ? `${authoritativeClassName} ${authoritativeSectionName}`
+      : authoritativeClassName || '');
+
   // 5. Default: Render verified Student Portal (available to all students & CRs)
   return (
+    <TeacherIdentityProvider
+      viewer={currentUser}
+      subjects={curriculumSubjects}
+      publishedSchedule={publishedSchedule}
+      assignments={assignments}
+    >
     <div className="min-h-screen bg-[#EFE3D3]/40 text-[#38271C] flex justify-center selection:bg-[#493222] selection:text-[#FFF9F1]">
-      {/* Container: If isDeviceFrame is on, wraps into an authentic smartphone shell */}
+      {/* Container: If isDeviceFrame is on, wraps into an authentic smartphone shell; otherwise, responsive full layout */}
       <div
         className={`w-full transition-all duration-300 ${
           isDeviceFrame
-            ? 'max-w-[430px] my-4 sm:my-8 rounded-[40px] shadow-2xl border-[10px] border-[#38271C] overflow-hidden bg-[#F8F0E5] ring-1 ring-black/10'
-            : 'max-w-2xl bg-[#F8F0E5] min-h-screen shadow-md'
+            ? 'max-w-[430px] my-4 sm:my-8 rounded-[40px] shadow-2xl border-[10px] border-[#38271C] overflow-hidden bg-[#F8F0E5] ring-1 ring-black/10 mx-auto'
+            : 'w-full bg-[#F8F0E5] min-h-screen flex flex-col lg:flex-row'
         }`}
       >
         {/* Device Speaker Notch in Phone Mode */}
@@ -1005,39 +2145,124 @@ export default function App() {
           </div>
         )}
 
-        {/* Global App Shell Header */}
-        <Header
-          student={student}
-          unreadCount={unreadCount}
-          onOpenNotifications={() => {
-            if (showNotifications) {
-              handleTabChange(activeTab);
-            } else {
-              handleOpenNotifications();
-            }
-          }}
-          onOpenProfile={() => {
-            if (showProfile) {
-              handleTabChange(activeTab);
-            } else {
-              handleOpenProfile();
-            }
-          }}
-          onOpenDrawer={() => setIsDrawerOpen(true)}
-          isDeviceFrame={isDeviceFrame}
-          onToggleDeviceFrame={() => setIsDeviceFrame(!isDeviceFrame)}
-          isCR={isUserCR(currentUser)}
-          assignedClass={currentUser?.assignedClass || 'BSCS 3A'}
-          onOpenCRPanel={() => setPortalMode('cr')}
-        />
+        {/* Desktop Sidebar: strictly visible on lg: (1024px) and wider when NOT in device frame emulation */}
+        {!isDeviceFrame && (
+          <div className="hidden lg:block shrink-0">
+            <StudentDesktopSidebar
+              activeTab={activeTab}
+              onChangeTab={(tab) => {
+                handleTabChange(tab);
+              }}
+              student={student}
+              viewer={currentUser}
+              unreadAnnouncementsCount={unreadAnnouncementsCount}
+              pendingAssignmentsCount={pendingAssignmentsCount}
+              showAllAnnouncements={showAllAnnouncements}
+              onOpenAllAnnouncements={handleOpenAllAnnouncements}
+              showCoordinationHub={showCoordinationHub}
+              onOpenCoordinationHub={() => {
+                setShowCoordinationHub(true);
+                setShowAllAnnouncements(false);
+                setShowProfile(false);
+                setShowManageQuiz(false);
+                setShowAttendanceAssistant(false);
+                setOpenedAttendanceTask(null);
+                setSelectedSubjectId(null);
+              }}
+              showProfile={showProfile}
+              onOpenProfile={handleOpenProfile}
+              isCR={isUserCR(currentUser)}
+              isGR={isUserGR(currentUser)}
+              assignedClass={authoritativeAssignedClass}
+              onOpenCRPanel={() => {
+                const repType = getUserRepresentativeType(currentUser);
+                setPortalMode('cr', repType);
+              }}
+              activeQuizTasksCount={activeQuizTasks.length}
+              showManageQuiz={showManageQuiz}
+              onOpenManageQuiz={handleOpenManageQuiz}
+              activeAssistantTask={currentActiveAttendanceTask}
+              showAttendanceAssistant={showAttendanceAssistant}
+              onOpenAttendanceAssistant={handleOpenAttendanceAssistant}
+              onLogout={handleLogout}
+            />
+          </div>
+        )}
 
-        {/* Main Content Area with Smooth Page Transitions */}
-        <main className="p-4 pb-28 relative min-h-[calc(100vh-120px)] overflow-hidden">
+        {/* Content Column (Header + Main Content Area) */}
+        <div className={`flex-1 flex flex-col min-w-0 ${!isDeviceFrame ? 'w-full max-w-2xl lg:max-w-none mx-auto' : ''}`}>
+          {/* Global App Shell Header */}
+          <Header
+            student={student}
+            viewer={currentUser}
+            onOpenProfile={() => {
+              if (showProfile) {
+                handleTabChange(activeTab);
+              } else {
+                handleOpenProfile();
+              }
+            }}
+            onOpenDrawer={() => setIsDrawerOpen(true)}
+            isDeviceFrame={isDeviceFrame}
+            onToggleDeviceFrame={() => setIsDeviceFrame(!isDeviceFrame)}
+            isCR={isUserCR(currentUser)}
+            isGR={isUserGR(currentUser)}
+            assignedClass={authoritativeAssignedClass}
+            onOpenCRPanel={() => setPortalMode('cr', getUserRepresentativeType(currentUser))}
+            activeSectionTitle={activeSectionTitle}
+          />
+
+          {/* Offline Campus Connectivity Banner (renders only while offline) */}
+          <OfflineBanner
+            isOnline={isOnline}
+            lastSyncedAt={Math.max(scheduleCachedAt || 0, announcementsCachedAt || 0) || null}
+          />
+
+          {/* One-Tap Phone & Browser Push Permission Banner (shown until permission granted) */}
+          <PushPermissionBanner
+            uid={studentAckUid}
+            email={currentUser?.email || student.email}
+            role={
+              isUserGR(currentUser) && !isUserCR(currentUser)
+                ? 'gr'
+                : isUserCR(currentUser)
+                  ? 'cr'
+                  : 'student'
+            }
+            roles={
+              currentUser?.roles ||
+              (isUserGR(currentUser) && !isUserCR(currentUser)
+                ? ['student', 'gr']
+                : isUserCR(currentUser)
+                  ? ['student', 'cr']
+                  : ['student'])
+            }
+            gender={normalizeStudentGender(currentUser?.gender, 'male')}
+            isCR={isUserCR(currentUser)}
+            isGR={isUserGR(currentUser)}
+            classId={activeEnrollment?.classId || currentUser?.classId || null}
+            sectionId={activeEnrollment?.sectionId || currentUser?.sectionId || null}
+            assignedClass={authoritativeAssignedClass || null}
+            className="mx-4 mt-3 lg:mx-8 lg:mt-4"
+          />
+
+          {/* Main Content Area with Smooth Page Transitions */}
+          <main className={`relative min-h-[calc(100vh-120px)] overflow-x-hidden ${
+            isDeviceFrame
+              ? 'p-4 pb-28'
+              : 'p-4 pb-28 lg:p-8 lg:pb-12 max-w-7xl mx-auto w-full flex-1'
+          }`}>
           <AnimatePresence mode="wait" initial={false}>
             <motion.div
               key={
-                showNotifications
-                  ? 'notifications'
+                showAttendanceAssistant
+                  ? 'attendance-assistant'
+                  : showManageQuiz
+                  ? 'manage-quiz'
+                  : showAllAnnouncements
+                  ? 'all-announcements'
+                  : showCoordinationHub
+                  ? 'coordination-hub'
                   : showProfile
                   ? 'profile'
                   : selectedSubjectId
@@ -1052,18 +2277,74 @@ export default function App() {
                 ease: [0.22, 1, 0.36, 1],
               }}
             >
-              {showNotifications ? (
-                <NotificationsScreen
-                  notifications={notifications}
-                  onMarkAllAsRead={handleMarkAllAsRead}
-                  onNotificationClick={handleNotificationClick}
-                  onClearAll={() => setNotifications([])}
+              <Suspense fallback={<PortalLoadingFallback label="Loading view..." />}>
+              {showAttendanceAssistant && (currentActiveAttendanceTask || openedAttendanceTask) ? (
+                <StudentAttendanceAssistantView
+                  currentUser={currentUser}
+                  activeTask={(currentActiveAttendanceTask || openedAttendanceTask)!}
+                  onBack={() => {
+                    setShowAttendanceAssistant(false);
+                    setOpenedAttendanceTask(null);
+                  }}
+                  onTaskCompleted={refreshActiveAttendanceTasksFromServer}
+                />
+              ) : showManageQuiz ? (
+                <StudentQuizTaskScreen
+                  activeTasks={activeQuizTasks}
+                  onBack={() => setShowManageQuiz(false)}
+                  onTasksChanged={refreshActiveQuizTasksFromServer}
+                />
+              ) : showAllAnnouncements ? (
+                <AllAnnouncementsScreen
+                  announcements={scopedAnnouncements}
+                  acknowledgedIds={acknowledgedAnnouncementIds}
+                  onAcknowledge={handleAcknowledgeAnnouncement}
+                  onBack={() => handleTabChange(activeTab)}
+                  studentSectionLabel={authoritativeAssignedClass || undefined}
+                />
+              ) : showCoordinationHub ? (
+                <CoordinationHubView
+                  userRole={isUserRepresentative(currentUser) ? 'cr' : 'student'}
+                  currentUser={currentUser}
+                  student={student}
+                  assignedSubjects={curriculumSubjects.map((s) => ({
+                    id: s.id,
+                    name: s.name,
+                    code: s.code,
+                    creditHours: Number(s.creditHours) || 3,
+                    assignedTeacher: s.teacher || null,
+                    teacherEmail: s.teacherEmail || '',
+                    status: (s.teacher ? 'Assigned' : 'Unassigned') as 'Assigned' | 'Unassigned',
+                    assignedClass: `${student.program || 'BSCS'} ${student.section || '3A'}`,
+                    description: s.fullName || s.name,
+                    isActive: true,
+                  }))}
+                  todaySchedule={todaySchedule}
+                  nextClass={nextClass}
+                  onBack={() => {
+                    setShowCoordinationHub(false);
+                  }}
+                  onNavigateToTab={(tab, itemId) => {
+                    setShowCoordinationHub(false);
+                    if (tab === 'assignments' && itemId) {
+                      const found = assignments.find((a) => a.id === itemId);
+                      if (found) setActiveAssignment(found);
+                    }
+                    if (['home', 'schedule', 'classes', 'assignments', 'progress'].includes(tab)) {
+                      handleTabChange(tab as TabType);
+                    }
+                  }}
                 />
               ) : showProfile ? (
                 <ProfileScreen
                   student={student}
+                  viewer={currentUser}
                   onUpdateStudent={handleUpdateStudent}
                   onLogout={handleLogout}
+                  isCR={isUserCR(currentUser)}
+                  isGR={isUserGR(currentUser)}
+                  assignedClass={currentUser?.assignedClass}
+                  onOpenCRPanel={() => setPortalMode('cr', getUserRepresentativeType(currentUser))}
                 />
               ) : (
                 <>
@@ -1082,10 +2363,18 @@ export default function App() {
                       presentDaysCount={presentDaysCount}
                       totalDaysCount={totalFinalizedDays}
                       isCR={isUserCR(currentUser)}
-                      assignedClass={currentUser?.assignedClass || 'BSSE 1A'}
-                      onOpenCRPanel={() => setPortalMode('cr')}
+                      isGR={isUserGR(currentUser)}
+                      assignedClass={authoritativeAssignedClass}
+                      enrolledClassName={authoritativeClassName}
+                      enrolledSectionName={authoritativeSectionName}
+                      academicSession={authoritativeAcademicSession}
+                      enrollmentStatus={activeEnrollment?.status || (authoritativeClassName ? 'Active' : undefined)}
+                      onOpenCRPanel={() => setPortalMode('cr', getUserRepresentativeType(currentUser))}
                       totalSubjectsCount={curriculumSubjects.length}
                       liveScheduleState={liveScheduleState}
+                      isOffline={!isOnline}
+                      announcementsCachedAt={announcementsCachedAt}
+                      onOpenAllAnnouncements={handleOpenAllAnnouncements}
                     />
                   )}
 
@@ -1097,6 +2386,8 @@ export default function App() {
                       publishedSchedule={publishedSchedule}
                       scheduleOverrides={scheduleOverrides}
                       liveScheduleState={liveScheduleState}
+                      isOffline={!isOnline}
+                      scheduleCachedAt={scheduleCachedAt}
                     />
                   )}
 
@@ -1130,13 +2421,19 @@ export default function App() {
                   )}
 
                   {activeTab === 'progress' && (
-                    <ProgressScreen attendanceRecords={attendanceRecords} />
+                    <ProgressScreen
+                      attendanceRecords={attendanceRecords}
+                      subjectAttendanceSummary={subjectAttendanceSummary}
+                      curriculumSubjects={curriculumSubjects}
+                    />
                   )}
                 </>
               )}
+              </Suspense>
             </motion.div>
           </AnimatePresence>
         </main>
+      </div>
 
         {/* Docked Mobile Bottom Navigation */}
         <BottomNav
@@ -1153,10 +2450,16 @@ export default function App() {
           activeTab={activeTab}
           onChangeTab={handleTabChange}
           student={student}
-          unreadCount={unreadCount}
+          viewer={currentUser}
+          unreadAnnouncementsCount={unreadAnnouncementsCount}
           pendingAssignmentsCount={pendingAssignmentsCount}
-          onOpenNotifications={() => {
-            handleOpenNotifications();
+          onOpenAllAnnouncements={() => {
+            handleOpenAllAnnouncements();
+          }}
+          onOpenCoordinationHub={() => {
+            setShowCoordinationHub(true);
+            setShowAllAnnouncements(false);
+            setShowProfile(false);
           }}
           onOpenProfile={() => {
             handleOpenProfile();
@@ -1169,13 +2472,21 @@ export default function App() {
           }}
           onLogout={handleLogout}
           isCR={isUserCR(currentUser)}
-          assignedClass={currentUser?.assignedClass || (student.section ? `BSSE ${student.section}` : 'BSSE 1A')}
+          isGR={isUserGR(currentUser)}
+          assignedClass={authoritativeAssignedClass}
           onOpenCRPanel={() => {
             setIsDrawerOpen(false);
-            setPortalMode('cr');
-            if (typeof window !== 'undefined') {
-              window.location.hash = 'cr';
-            }
+            setPortalMode('cr', getUserRepresentativeType(currentUser));
+          }}
+          activeQuizTasksCount={activeQuizTasks.length}
+          onOpenManageQuiz={() => {
+            setIsDrawerOpen(false);
+            handleOpenManageQuiz();
+          }}
+          activeAssistantTask={currentActiveAttendanceTask}
+          onOpenAttendanceAssistant={() => {
+            setIsDrawerOpen(false);
+            handleOpenAttendanceAssistant();
           }}
         />
 
@@ -1192,92 +2503,53 @@ export default function App() {
         />
 
         <CRAccessGrantedModal
-          isOpen={showCRAccessModal}
-          assignedClass={currentUser?.assignedClass || (student.section ? `BSSE ${student.section}` : 'BSSE 1A')}
+          isOpen={
+            showCRAccessModal &&
+            isUserRepresentative(currentUser) &&
+            (currentUser?.crStatus === 'active' || currentUser?.grStatus === 'active') &&
+            currentUser?.role !== 'teacher' &&
+            !isRevokedTeacher
+          }
+          representativeRole={getUserRepresentativeType(currentUser) || 'cr'}
+          assignedClass={authoritativeAssignedClass}
+          classNameLabel={authoritativeClassName}
+          sectionNameLabel={authoritativeSectionName}
           onOpenCRPanel={() => {
+            const repType = getUserRepresentativeType(currentUser) || 'cr';
             setShowCRAccessModal(false);
-            setHasAcknowledgedCR(true);
             if (currentUser?.email) {
-              markCRAccessAcknowledged(currentUser.email);
-              setCurrentUser((prev) => (prev ? { ...prev, crAcknowledged: true } : null));
+              if (repType === 'gr') {
+                markGRAccessAcknowledged(currentUser.email, currentUser.uid);
+                setCurrentUser((prev) => (prev ? { ...prev, grAcknowledged: true } : null));
+              } else {
+                markCRAccessAcknowledged(currentUser.email, currentUser.uid);
+                setCurrentUser((prev) => (prev ? { ...prev, crAcknowledged: true } : null));
+              }
             }
-            setPortalMode('cr');
-            if (typeof window !== 'undefined') {
-              window.location.hash = 'cr';
-            }
+            setPortalMode('cr', repType);
           }}
           onContinueStudentPortal={() => {
+            const repType = getUserRepresentativeType(currentUser) || 'cr';
             setShowCRAccessModal(false);
-            setHasAcknowledgedCR(true);
             if (currentUser?.email) {
-              markCRAccessAcknowledged(currentUser.email);
-              setCurrentUser((prev) => (prev ? { ...prev, crAcknowledged: true } : null));
+              if (repType === 'gr') {
+                markGRAccessAcknowledged(currentUser.email, currentUser.uid);
+                setCurrentUser((prev) => (prev ? { ...prev, grAcknowledged: true } : null));
+              } else {
+                markCRAccessAcknowledged(currentUser.email, currentUser.uid);
+                setCurrentUser((prev) => (prev ? { ...prev, crAcknowledged: true } : null));
+              }
             }
           }}
         />
 
-        {/* Official Campus Notice / Announcement Pop-up Modal */}
-        {announcementPopup && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in">
-            <div className="bg-[#FFFDF9] border border-[#E6D8C7] rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-10 h-10 rounded-2xl bg-[#493222] text-[#FFF9F1] flex items-center justify-center shrink-0 shadow-xs">
-                    <Bell className="w-5 h-5 text-amber-300 animate-pulse" />
-                  </div>
-                  <div>
-                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#806A56] block">
-                      Official University Notice
-                    </span>
-                    <span className="text-xs font-semibold text-[#493222]">
-                      {announcementPopup.department || 'Abdul Wali Khan University Mardan'}
-                    </span>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => handleAcknowledgeAnnouncement(announcementPopup.id)}
-                  className="p-1.5 text-[#806A56] hover:text-[#38271C] rounded-xl hover:bg-[#EFE3D3] transition-colors cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl space-y-2">
-                <h3 className="text-base font-bold text-[#38271C]">
-                  {announcementPopup.title}
-                </h3>
-                <p className="text-xs text-[#493222] leading-relaxed whitespace-pre-line">
-                  {announcementPopup.content}
-                </p>
-                <div className="pt-2 border-t border-[#E6D8C7] flex items-center justify-between text-[11px] text-[#806A56]">
-                  <span>Date: {announcementPopup.date}</span>
-                  {announcementPopup.urgent && (
-                    <span className="px-2 py-0.5 bg-red-100 text-red-700 font-bold rounded-md text-[10px]">
-                      Urgent Notice
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-[11px] text-[#806A56]">
-                  Stored in your Bell Notifications for later review.
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleAcknowledgeAnnouncement(announcementPopup.id)}
-                  className="px-4 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95"
-                >
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  <span>Acknowledge Notice</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+        {/* Mandatory 7-Second Read-Gate Live Announcement Popup */}
+        <AnnouncementReadGateModal
+          announcements={pendingStudentPopupAnnouncements}
+          onAcknowledge={handleAcknowledgeAnnouncement}
+        />
       </div>
     </div>
+    </TeacherIdentityProvider>
   );
 }

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, AlertTriangle, Check, RotateCcw, AlertCircle, FileDown } from 'lucide-react';
 import { ClassStudentItem } from '../../data/classRosterData';
+import { RepresentativeRoleType, StudentGender, normalizeStudentGender } from '../../data/adminData';
 import { AttendanceSession, saveDailyAttendanceSession, StudentAttendanceRecord } from '../../lib/attendanceService';
 import { downloadAttendancePDF } from '../../lib/pdfReportService';
 
@@ -8,6 +9,8 @@ interface CRAttendanceCorrectionModalProps {
   session: AttendanceSession;
   roster: ClassStudentItem[];
   crName: string;
+  representativeMode?: RepresentativeRoleType;
+  genderScope?: StudentGender;
   onClose: () => void;
   onSuccess: (revisedSession: AttendanceSession) => void;
 }
@@ -16,14 +19,21 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
   session,
   roster,
   crName,
+  representativeMode = 'cr',
+  genderScope,
   onClose,
   onSuccess,
 }) => {
-  // Local status map initialized with existing session
+  const isGR = representativeMode === 'gr';
+  const resolvedGenderScope: StudentGender = genderScope || (isGR ? 'female' : 'male');
+  const groupLabel = isGR ? 'Girls' : 'Boys';
+
+  // Local status map initialized strictly for this representative's gender-scoped roster
   const [correctedMap, setCorrectedMap] = useState<Record<string, 'present' | 'absent'>>(() => {
     const map: Record<string, 'present' | 'absent'> = {};
-    Object.values(session.records).forEach((r) => {
-      map[r.rollNumber] = r.status;
+    roster.forEach((st) => {
+      const existingRec = session.records?.[st.rollNumber];
+      map[st.rollNumber] = existingRec?.status === 'present' ? 'present' : 'absent';
     });
     return map;
   });
@@ -32,9 +42,19 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
-  const presentCount = Object.values(correctedMap).filter((s) => s === 'present').length;
+  const presentCount = roster.filter((st) => correctedMap[st.rollNumber] === 'present').length;
   const absentCount = roster.length - presentCount;
   const attendanceRate = roster.length > 0 ? Math.round((presentCount / roster.length) * 100) : 0;
+
+  const prevScopedRecords = Object.values(session.records || {}).filter(
+    (r) => normalizeStudentGender(r.gender, 'male') === resolvedGenderScope
+  );
+  const prevTrack = resolvedGenderScope === 'female' ? session.femaleTrack : session.maleTrack;
+  const prevPresent = prevTrack?.presentCount ?? prevScopedRecords.filter((r) => r.status === 'present').length;
+  const prevAbsent = prevTrack?.absentCount ?? prevScopedRecords.filter((r) => r.status === 'absent').length;
+  const prevRate =
+    prevTrack?.attendancePercentage ??
+    (prevScopedRecords.length > 0 ? Math.round((prevPresent / prevScopedRecords.length) * 100) : 0);
 
   const toggleStudent = (rollNumber: string, status: 'present' | 'absent') => {
     setCorrectedMap((prev) => ({ ...prev, [rollNumber]: status }));
@@ -55,8 +75,11 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
       roster.forEach((st) => {
         records[st.rollNumber] = {
           studentId: st.id,
+          ...(st.uid ? { studentUid: st.uid } : {}),
           studentName: st.name,
+          studentEmail: st.email,
           rollNumber: st.rollNumber,
+          gender: st.gender || resolvedGenderScope,
           status: correctedMap[st.rollNumber] || 'absent',
           notes: correctedMap[st.rollNumber] === 'present' ? 'Attended (Amended)' : 'Unexcused (Amended)',
         };
@@ -72,7 +95,15 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
         pdfGeneratedAt: new Date().toISOString(),
       };
 
-      const result = await saveDailyAttendanceSession(updatedSession, true, correctionReason.trim());
+      const result = await saveDailyAttendanceSession(
+        updatedSession,
+        true,
+        correctionReason.trim(),
+        {
+          genderScope: resolvedGenderScope,
+          representativeRole: representativeMode,
+        }
+      );
 
       if (!result.success) {
         setErrorText(result.error || 'Failed to apply attendance correction.');
@@ -134,14 +165,14 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
           {/* Quick Stats Comparison */}
           <div className="grid grid-cols-2 gap-2 text-xs">
             <div className="p-2.5 bg-white border border-[#E6D8C7] rounded-xl">
-              <span className="text-[10px] text-[#806A56] block">Previous Finalized:</span>
-              <span className="font-bold text-[#38271C]">
-                {session.presentCount} Present · {session.absentCount} Absent ({session.attendancePercentage}%)
+              <span className="text-[10px] text-[#806A56] block">Previous Finalized ({groupLabel}):</span>
+              <span className="font-bold text-[#38271C] tabular-nums">
+                {prevPresent} Present · {prevAbsent} Absent ({prevRate}%)
               </span>
             </div>
             <div className="p-2.5 bg-[#EAF2E9] border border-[#C5DEC3] rounded-xl">
-              <span className="text-[10px] text-[#668064] block">Revised State:</span>
-              <span className="font-bold text-[#668064]">
+              <span className="text-[10px] text-[#668064] block">Revised State ({groupLabel}):</span>
+              <span className="font-bold text-[#668064] tabular-nums">
                 {presentCount} Present · {absentCount} Absent ({attendanceRate}%)
               </span>
             </div>

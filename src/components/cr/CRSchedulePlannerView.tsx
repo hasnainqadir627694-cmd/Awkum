@@ -20,7 +20,6 @@ import {
   Ban,
   CalendarDays,
   Search,
-  Sparkles,
   Layers,
   UserCheck,
   UserX,
@@ -42,6 +41,7 @@ import {
   getKarachiDateTime,
   getOccurrencesForDate,
   extractActiveWeekdays,
+  normalizeWeekday,
 } from '../../lib/scheduleEngine';
 import {
   saveScheduleDraft,
@@ -52,6 +52,8 @@ import {
   subscribeToScheduleOverrides,
   saveScheduleOverride,
   deleteScheduleOverride,
+  deleteScheduleEntries,
+  resolveInitialWorkingSchedule,
   getScheduleHistory,
   restoreScheduleVersion,
   ScheduleHistoryRecord,
@@ -64,10 +66,28 @@ import {
 } from '../../lib/subjectService';
 import { SubjectConfig } from '../../data/adminData';
 import { WheelTimePicker } from '../common/WheelTimePicker';
+import {
+  type AcademicCalendarContext,
+  type AcademicCalendarEntry,
+  type AcademicCalendarSettings,
+  compareIsoDates,
+  evaluateAcademicCalendarDate,
+  findCalendarConflictsForScheduleWindow,
+  isValidIsoDateString,
+} from '../../lib/academicCalendarPolicy';
+import {
+  subscribeToAcademicCalendarEntries,
+  subscribeToAcademicCalendarSettings,
+} from '../../lib/academicCalendarService';
 
 interface CRSchedulePlannerViewProps {
   assignedClass: string;
+  classId?: string;
+  className?: string;
+  sectionId?: string;
+  sectionName?: string;
   crUser: { id: string; name: string; email: string; uid?: string };
+  representativeMode?: 'cr' | 'gr';
   onBackToDashboard: () => void;
 }
 
@@ -75,7 +95,12 @@ type MainViewMode = 'planner' | 'exceptions' | 'validity' | 'history';
 
 export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
   assignedClass,
+  classId,
+  className,
+  sectionId,
+  sectionName,
   crUser,
+  representativeMode = 'cr',
   onBackToDashboard,
 }) => {
   const [viewMode, setViewMode] = useState<MainViewMode>('planner');
@@ -91,7 +116,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     status: 'draft',
     publishedVersion: 0,
     items: [],
-    activeDays: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
+    activeDays: [],
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   });
@@ -101,9 +126,14 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
   const [subjectsError, setSubjectsError] = useState<string | null>(null);
   const [overrides, setOverrides] = useState<ScheduleOverrideItem[]>([]);
   const [historyRecords, setHistoryRecords] = useState<ScheduleHistoryRecord[]>([]);
+  // Read-only Institutional Academic Calendar (Admin-owned; CR cannot modify institutional holidays/closures)
+  const [institutionalCalendarSettings, setInstitutionalCalendarSettings] =
+    useState<AcademicCalendarSettings | null>(null);
+  const [institutionalCalendarEntries, setInstitutionalCalendarEntries] =
+    useState<AcademicCalendarEntry[]>([]);
 
-  // Planner Weekday Selection
-  const [selectedDay, setSelectedDay] = useState<WeekdayCode>('Mon');
+  // Planner Weekday Selection (canonical lowercase matching WEEKDAYS_ORDER)
+  const [selectedDay, setSelectedDay] = useState<WeekdayCode>('mon');
 
   // Class Entry Form States
   const [isFormOpen, setIsFormOpen] = useState<boolean>(false);
@@ -146,50 +176,52 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
   // UI & Feedback States
   const [isSavingDraft, setIsSavingDraft] = useState<boolean>(false);
   const [isPublishing, setIsPublishing] = useState<boolean>(false);
+  const [isDeleting, setIsDeleting] = useState<boolean>(false);
+  const [isRestoringVersion, setIsRestoringVersion] = useState<boolean>(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [showConfirmPublishModal, setShowConfirmPublishModal] = useState<boolean>(false);
   const [entryToDelete, setEntryToDelete] = useState<RecurringScheduleEntry | null>(null);
+  const [dayToClear, setDayToClear] = useState<{
+    day: WeekdayCode;
+    entries: RecurringScheduleEntry[];
+  } | null>(null);
+  const [versionToRestore, setVersionToRestore] = useState<ScheduleHistoryRecord | null>(null);
   const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
 
   const showToast = (text: string, type: 'success' | 'error' | 'info' = 'success') => {
     setToastMessage({ text, type });
-    setTimeout(() => setToastMessage(null), 4000);
+    setTimeout(() => setToastMessage(null), 4500);
   };
 
   // 1. Initial Load and Real-time Listeners
   useEffect(() => {
-    // A. Initial published schedule
-    getPublishedSchedule(assignedClass).then((pub) => {
+    let cancelled = false;
+
+    // A & B. Load authoritative draft & published schedules together so an intentionally
+    // emptied draft (items: []) is NEVER overwritten by an older published schedule.
+    Promise.all([
+      getScheduleDraft(assignedClass),
+      getPublishedSchedule(assignedClass),
+    ]).then(([draft, pub]) => {
+      if (cancelled) return;
       if (pub) {
         setPublishedSchedule(pub);
       }
-    });
 
-    // B. Initial draft schedule
-    getScheduleDraft(assignedClass).then((draft) => {
-      if (draft && draft.items && draft.items.length > 0) {
-        setWorkingSchedule(draft);
-        if (draft.semester) setValiditySemester(draft.semester);
-        if (draft.startDate) setValidityStartDate(draft.startDate);
-        if (draft.endDate) setValidityEndDate(draft.endDate);
-      } else {
-        // If no draft exists yet, inherit published schedule
-        getPublishedSchedule(assignedClass).then((pub) => {
-          if (pub && pub.items && pub.items.length > 0) {
-            setWorkingSchedule({
-              ...pub,
-              status: 'draft',
-            });
-            if (pub.semester) setValiditySemester(pub.semester);
-            if (pub.startDate) setValidityStartDate(pub.startDate);
-            if (pub.endDate) setValidityEndDate(pub.endDate);
-          }
-        });
+      const initialWorking = resolveInitialWorkingSchedule(draft, pub);
+      if (initialWorking) {
+        setWorkingSchedule(initialWorking);
+        if (initialWorking.semester) setValiditySemester(initialWorking.semester);
+        if (initialWorking.startDate) setValidityStartDate(initialWorking.startDate);
+        if (initialWorking.endDate) setValidityEndDate(initialWorking.endDate);
       }
     });
 
     // C. Real-time published schedule listener
     const unsubPublished = subscribeToPublishedSchedule(assignedClass, (pub) => {
-      setPublishedSchedule(pub);
+      if (!cancelled) {
+        setPublishedSchedule(pub);
+      }
     });
 
     // D. Real-time overrides listener
@@ -227,10 +259,21 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       setHistoryRecords(hist);
     });
 
+    // G. Read-only Institutional Academic Calendar context (Admin-managed semester dates & closures)
+    const unsubCalSettings = subscribeToAcademicCalendarSettings((calSettings) => {
+      if (!cancelled) setInstitutionalCalendarSettings(calSettings);
+    });
+    const unsubCalEntries = subscribeToAcademicCalendarEntries((calEntries) => {
+      if (!cancelled) setInstitutionalCalendarEntries(calEntries);
+    });
+
     return () => {
+      cancelled = true;
       unsubPublished();
       unsubOverrides();
       unsubSubjects();
+      unsubCalSettings();
+      unsubCalEntries();
     };
   }, [assignedClass]);
 
@@ -331,7 +374,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
   // 7. Open Entry Form to Edit Existing Class
   const handleOpenEditClass = (entry: RecurringScheduleEntry) => {
     setEditingEntryId(entry.id);
-    setSelectedDay(entry.day);
+    setSelectedDay(normalizeWeekday(entry.day));
     setFormSubjectId(entry.subjectId);
     setSubjectSearchQuery('');
     setFormStartTime(entry.startTime);
@@ -371,9 +414,11 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       return;
     }
 
+    const canonicalDay = normalizeWeekday(selectedDay);
+
     // Check overlapping periods on the same day (excluding current entry if editing)
     const otherEntriesOnDay = workingSchedule.items.filter(
-      (item) => item.day === selectedDay && item.id !== editingEntryId
+      (item) => normalizeWeekday(item.day) === canonicalDay && item.id !== editingEntryId
     );
 
     for (const item of otherEntriesOnDay) {
@@ -383,21 +428,22 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       const hasOverlap = Math.max(startMinutes, itemStart) < Math.min(endMinutes, itemEnd);
       if (hasOverlap) {
         setFormValidationError(
-          `Time conflict: Overlaps with ${item.subjectCode || item.subjectName} (${item.startTime} – ${item.endTime}) on ${WEEKDAY_FULL_NAMES[selectedDay]}.`
+          `Time conflict: Overlaps with ${item.subjectCode || item.subjectName} (${item.startTime} – ${item.endTime}) on ${WEEKDAY_FULL_NAMES[canonicalDay]}.`
         );
         return;
       }
     }
 
-    const entryId = editingEntryId || `entry_${selectedDay.toLowerCase()}_${Date.now()}`;
+    const entryId = editingEntryId || `entry_${canonicalDay}_${Date.now()}`;
     const newEntry: RecurringScheduleEntry = {
       id: entryId,
-      day: selectedDay,
+      day: canonicalDay,
       startTime: formStartTime,
       endTime: formEndTime,
       subjectId: matchedSubject.id,
       subjectCode: matchedSubject.code,
       subjectName: matchedSubject.name,
+      teacherUid: resolvedTeacher.status === 'active' && resolvedTeacher.uid ? resolvedTeacher.uid : undefined,
       teacherName: resolvedTeacher.status === 'active' && resolvedTeacher.name ? resolvedTeacher.name : undefined,
       teacherEmail: resolvedTeacher.email,
       room: formRoom.trim() || 'Room 204',
@@ -413,7 +459,9 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
     // Sort items chronologically
     updatedItems.sort((a, b) => {
-      const dayDiff = WEEKDAYS_ORDER.indexOf(a.day) - WEEKDAYS_ORDER.indexOf(b.day);
+      const dayDiff =
+        WEEKDAYS_ORDER.indexOf(normalizeWeekday(a.day)) -
+        WEEKDAYS_ORDER.indexOf(normalizeWeekday(b.day));
       if (dayDiff !== 0) return dayDiff;
       return timeStringToMinutes(a.startTime) - timeStringToMinutes(b.startTime);
     });
@@ -425,60 +473,145 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       updatedAt: new Date().toISOString(),
     };
 
-    setWorkingSchedule(nextSchedule);
-    handleResetForm();
-
-    // Persist draft to Firestore
+    // Persist draft to Firestore and verify success before updating UI state
     setIsSavingDraft(true);
-    await saveScheduleDraft(nextSchedule);
+    const saveRes = await saveScheduleDraft(nextSchedule);
     setIsSavingDraft(false);
 
+    if (!saveRes.success) {
+      setFormValidationError(saveRes.error || 'Failed to save class period. Please try again.');
+      showToast(saveRes.error || 'Failed to save schedule draft.', 'error');
+      return;
+    }
+
+    setWorkingSchedule(nextSchedule);
+    handleResetForm();
     showToast(editingEntryId ? 'Class updated in schedule draft.' : 'Class added to weekly schedule.');
   };
 
-  // 9. Confirm Delete Class Entry
+  // 9. Confirm Permanent Delete of Single Class Entry (Draft + Live Student Schedule + Linked Overrides)
   const handleConfirmDeleteEntry = async () => {
-    if (!entryToDelete) return;
+    if (!entryToDelete || isDeleting) return;
 
-    const updatedItems = workingSchedule.items.filter((item) => item.id !== entryToDelete.id);
-    const nextSchedule: RecurringSchedule = {
-      ...workingSchedule,
-      items: updatedItems,
-      activeDays: extractActiveWeekdays(updatedItems),
-      updatedAt: new Date().toISOString(),
-    };
+    setIsDeleting(true);
+    setDeleteError(null);
 
-    setWorkingSchedule(nextSchedule);
+    const res = await deleteScheduleEntries({
+      workingDraft: workingSchedule,
+      entryIdsToDelete: [entryToDelete.id],
+      crUser: {
+        uid: crUser.uid || crUser.id,
+        email: crUser.email,
+        name: crUser.name,
+      },
+      reasonLabel: `${entryToDelete.subjectCode || entryToDelete.subjectName} on ${WEEKDAY_FULL_NAMES[normalizeWeekday(entryToDelete.day)]}`,
+    });
+
+    setIsDeleting(false);
+
+    if (!res.success || !res.updatedDraft) {
+      setDeleteError(res.error || 'Unable to delete class entry. Please try again.');
+      return;
+    }
+
+    setWorkingSchedule(res.updatedDraft);
+    if (res.publishedSynced && res.updatedPublished) {
+      setPublishedSchedule(res.updatedPublished);
+      getScheduleHistory(assignedClass).then((hist) => setHistoryRecords(hist));
+    }
+
+    const removedLabel = `${entryToDelete.subjectCode || entryToDelete.subjectName}`;
     setEntryToDelete(null);
+    setDeleteError(null);
 
-    setIsSavingDraft(true);
-    await saveScheduleDraft(nextSchedule);
-    setIsSavingDraft(false);
+    if (res.publishedSynced) {
+      const overrideNote =
+        res.removedOverridesCount > 0
+          ? ` and ${res.removedOverridesCount} linked exception${res.removedOverridesCount === 1 ? '' : 's'} cleared`
+          : '';
+      showToast(`${removedLabel} permanently deleted — Student schedule updated live${overrideNote}.`);
+    } else {
+      showToast(`${removedLabel} permanently deleted from schedule draft.`);
+    }
+  };
 
-    showToast('Class entry removed from weekly timetable.');
+  // 9b. Confirm Permanent Clear Day (All classes on selected weekday)
+  const handleConfirmClearDay = async () => {
+    if (!dayToClear || dayToClear.entries.length === 0 || isDeleting) return;
+
+    setIsDeleting(true);
+    setDeleteError(null);
+
+    const targetIds = dayToClear.entries.map((entry) => entry.id);
+    const dayLabel = WEEKDAY_FULL_NAMES[normalizeWeekday(dayToClear.day)];
+
+    const res = await deleteScheduleEntries({
+      workingDraft: workingSchedule,
+      entryIdsToDelete: targetIds,
+      crUser: {
+        uid: crUser.uid || crUser.id,
+        email: crUser.email,
+        name: crUser.name,
+      },
+      reasonLabel: `Cleared all ${targetIds.length} classes on ${dayLabel}`,
+    });
+
+    setIsDeleting(false);
+
+    if (!res.success || !res.updatedDraft) {
+      setDeleteError(res.error || `Unable to clear ${dayLabel}'s classes. Please try again.`);
+      return;
+    }
+
+    setWorkingSchedule(res.updatedDraft);
+    if (res.publishedSynced && res.updatedPublished) {
+      setPublishedSchedule(res.updatedPublished);
+      getScheduleHistory(assignedClass).then((hist) => setHistoryRecords(hist));
+    }
+
+    setDayToClear(null);
+    setDeleteError(null);
+
+    if (res.publishedSynced) {
+      const overrideNote =
+        res.removedOverridesCount > 0
+          ? ` (${res.removedOverridesCount} linked exception${res.removedOverridesCount === 1 ? '' : 's'} removed)`
+          : '';
+      showToast(`Cleared ${targetIds.length} class${targetIds.length === 1 ? '' : 'es'} on ${dayLabel} — Student schedule updated live${overrideNote}.`);
+    } else {
+      showToast(`Cleared ${targetIds.length} class${targetIds.length === 1 ? '' : 'es'} on ${dayLabel} from draft.`);
+    }
   };
 
   // 10. Copy Day Schedule to Another Weekday
   const handleCopyDaySchedule = async (targetDay: WeekdayCode) => {
-    if (targetDay === selectedDay) return;
+    const canonicalSource = normalizeWeekday(selectedDay);
+    const canonicalTarget = normalizeWeekday(targetDay);
+    if (canonicalTarget === canonicalSource) return;
 
-    const sourceEntries = workingSchedule.items.filter((i) => i.day === selectedDay);
+    const sourceEntries = workingSchedule.items.filter(
+      (i) => normalizeWeekday(i.day) === canonicalSource
+    );
     if (sourceEntries.length === 0) {
-      showToast(`No classes scheduled on ${WEEKDAY_FULL_NAMES[selectedDay]} to copy.`, 'error');
+      showToast(`No classes scheduled on ${WEEKDAY_FULL_NAMES[canonicalSource]} to copy.`, 'error');
       return;
     }
 
     const clonedTargetEntries: RecurringScheduleEntry[] = sourceEntries.map((src, idx) => ({
       ...src,
-      id: `entry_${targetDay.toLowerCase()}_${Date.now()}_${idx}`,
-      day: targetDay,
+      id: `entry_${canonicalTarget}_${Date.now()}_${idx}`,
+      day: canonicalTarget,
     }));
 
-    const otherEntries = workingSchedule.items.filter((i) => i.day !== targetDay);
+    const otherEntries = workingSchedule.items.filter(
+      (i) => normalizeWeekday(i.day) !== canonicalTarget
+    );
     const combined = [...otherEntries, ...clonedTargetEntries];
 
     combined.sort((a, b) => {
-      const dayDiff = WEEKDAYS_ORDER.indexOf(a.day) - WEEKDAYS_ORDER.indexOf(b.day);
+      const dayDiff =
+        WEEKDAYS_ORDER.indexOf(normalizeWeekday(a.day)) -
+        WEEKDAYS_ORDER.indexOf(normalizeWeekday(b.day));
       if (dayDiff !== 0) return dayDiff;
       return timeStringToMinutes(a.startTime) - timeStringToMinutes(b.startTime);
     });
@@ -490,14 +623,18 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       updatedAt: new Date().toISOString(),
     };
 
-    setWorkingSchedule(nextSchedule);
-    setSelectedDay(targetDay);
-
     setIsSavingDraft(true);
-    await saveScheduleDraft(nextSchedule);
+    const saveRes = await saveScheduleDraft(nextSchedule);
     setIsSavingDraft(false);
 
-    showToast(`Copied ${sourceEntries.length} classes to ${WEEKDAY_FULL_NAMES[targetDay]}.`);
+    if (!saveRes.success) {
+      showToast(saveRes.error || 'Failed to copy day schedule.', 'error');
+      return;
+    }
+
+    setWorkingSchedule(nextSchedule);
+    setSelectedDay(canonicalTarget);
+    showToast(`Copied ${sourceEntries.length} classes to ${WEEKDAY_FULL_NAMES[canonicalTarget]}.`);
   };
 
   // 11. Save Validity Range
@@ -520,10 +657,16 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       updatedAt: new Date().toISOString(),
     };
 
-    setWorkingSchedule(nextSchedule);
     setIsSavingDraft(true);
-    await saveScheduleDraft(nextSchedule);
+    const saveRes = await saveScheduleDraft(nextSchedule);
     setIsSavingDraft(false);
+
+    if (!saveRes.success) {
+      showToast(saveRes.error || 'Failed to update schedule validity settings.', 'error');
+      return;
+    }
+
+    setWorkingSchedule(nextSchedule);
     showToast('Schedule validity period updated.');
     setViewMode('planner');
   };
@@ -607,17 +750,33 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     }
   };
 
-  // 15. Restore Historical Version
-  const handleRestoreVersion = async (record: ScheduleHistoryRecord) => {
-    if (!window.confirm(`Restore and publish Schedule Version ${record.version}?`)) return;
+  // 15. Restore Historical Version (with in-app confirmation modal)
+  const handleConfirmRestoreVersion = async () => {
+    if (!versionToRestore || isRestoringVersion) return;
 
+    setIsRestoringVersion(true);
+    const record = versionToRestore;
     const res = await restoreScheduleVersion(assignedClass, record, {
       uid: crUser.uid || crUser.id,
       email: crUser.email,
       name: crUser.name,
     });
+    setIsRestoringVersion(false);
 
     if (res.success) {
+      const restoredItems = (record.items || []).map((it) => ({
+        ...it,
+        day: normalizeWeekday(it.day),
+      }));
+      setWorkingSchedule((prev) => ({
+        ...prev,
+        startDate: record.startDate || prev.startDate,
+        endDate: record.endDate || prev.endDate,
+        items: restoredItems,
+        activeDays: extractActiveWeekdays(restoredItems),
+        updatedAt: new Date().toISOString(),
+      }));
+      setVersionToRestore(null);
       showToast(`Schedule Version ${record.version} restored and published!`);
       getScheduleHistory(assignedClass).then((hist) => setHistoryRecords(hist));
       setViewMode('planner');
@@ -626,10 +785,62 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     }
   };
 
-  // Derived Values for UI
-  const selectedDayClasses = workingSchedule.items.filter((item) => item.day === selectedDay);
+  // Derived Values for UI (all weekday comparisons normalized)
+  const normalizedSelectedDay = normalizeWeekday(selectedDay);
+  const selectedDayClasses = workingSchedule.items.filter(
+    (item) => normalizeWeekday(item.day) === normalizedSelectedDay
+  );
   const totalClassesCount = workingSchedule.items.length;
   const activeDaysCount = extractActiveWeekdays(workingSchedule.items).length;
+
+  const hasUnpublishedChanges = useMemo(() => {
+    if (!publishedSchedule) return workingSchedule.items.length > 0;
+    if (
+      (workingSchedule.semester || 'Fall 2026') !== (publishedSchedule.semester || 'Fall 2026') ||
+      (workingSchedule.startDate || '') !== (publishedSchedule.startDate || '') ||
+      (workingSchedule.endDate || '') !== (publishedSchedule.endDate || '')
+    ) {
+      return true;
+    }
+    const serialize = (items: RecurringScheduleEntry[]) =>
+      items
+        .map((it) =>
+          [
+            it.id,
+            normalizeWeekday(it.day),
+            it.startTime,
+            it.endTime,
+            it.subjectId,
+            it.room || '',
+            it.notes || '',
+          ].join('|')
+        )
+        .sort()
+        .join('\n');
+    return serialize(workingSchedule.items) !== serialize(publishedSchedule.items || []);
+  }, [workingSchedule, publishedSchedule]);
+
+  const entryToDeleteIsLive = useMemo(() => {
+    if (!entryToDelete || !publishedSchedule) return false;
+    return (publishedSchedule.items || []).some((it) => it.id === entryToDelete.id);
+  }, [entryToDelete, publishedSchedule]);
+
+  const entryToDeleteLinkedOverridesCount = useMemo(() => {
+    if (!entryToDelete) return 0;
+    return overrides.filter((ov) => ov.entryId === entryToDelete.id).length;
+  }, [entryToDelete, overrides]);
+
+  const dayToClearLiveCount = useMemo(() => {
+    if (!dayToClear || !publishedSchedule) return 0;
+    const liveIds = new Set((publishedSchedule.items || []).map((it) => it.id));
+    return dayToClear.entries.filter((it) => liveIds.has(it.id)).length;
+  }, [dayToClear, publishedSchedule]);
+
+  const dayToClearLinkedOverridesCount = useMemo(() => {
+    if (!dayToClear) return 0;
+    const targetIds = new Set(dayToClear.entries.map((it) => it.id));
+    return overrides.filter((ov) => targetIds.has(ov.entryId)).length;
+  }, [dayToClear, overrides]);
 
   const currentDurationMinutes = useMemo(() => {
     const s = timeStringToMinutes(formStartTime);
@@ -639,8 +850,91 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
   const validationReport = validateScheduleDraft(workingSchedule);
 
+  const crCalendarContext: AcademicCalendarContext = useMemo(
+    () => ({
+      settings: institutionalCalendarSettings,
+      entries: institutionalCalendarEntries,
+      classId: classId || null,
+      className: className || null,
+      sectionId: sectionId || null,
+      sectionName: sectionName || null,
+      assignedClass,
+    }),
+    [
+      institutionalCalendarSettings,
+      institutionalCalendarEntries,
+      classId,
+      className,
+      sectionId,
+      sectionName,
+      assignedClass,
+    ]
+  );
+
+  const upcomingCalendarConflicts = useMemo(
+    () =>
+      findCalendarConflictsForScheduleWindow({
+        schedule: publishedSchedule || workingSchedule,
+        classId: classId || null,
+        className: className || null,
+        sectionId: sectionId || null,
+        sectionName: sectionName || null,
+        assignedClass,
+        entries: institutionalCalendarEntries,
+        limit: 6,
+      }),
+    [
+      publishedSchedule,
+      workingSchedule,
+      classId,
+      className,
+      sectionId,
+      sectionName,
+      assignedClass,
+      institutionalCalendarEntries,
+    ]
+  );
+
+  const exceptionDateCalendarDecision = useMemo(
+    () =>
+      evaluateAcademicCalendarDate({
+        date: exceptionDate,
+        classId: classId || null,
+        className: className || null,
+        sectionId: sectionId || null,
+        sectionName: sectionName || null,
+        assignedClass,
+        settings: institutionalCalendarSettings,
+        entries: institutionalCalendarEntries,
+        schedule: publishedSchedule,
+      }),
+    [
+      exceptionDate,
+      classId,
+      className,
+      sectionId,
+      sectionName,
+      assignedClass,
+      institutionalCalendarSettings,
+      institutionalCalendarEntries,
+      publishedSchedule,
+    ]
+  );
+
+  const validityOutOfSemesterBounds = useMemo(() => {
+    const semStart = institutionalCalendarSettings?.semesterStartDate;
+    const semEnd = institutionalCalendarSettings?.semesterEndDate;
+    if (!semStart || !semEnd || !isValidIsoDateString(validityStartDate) || !isValidIsoDateString(validityEndDate)) {
+      return false;
+    }
+    return (
+      compareIsoDates(validityStartDate, semStart) < 0 ||
+      compareIsoDates(validityEndDate, semEnd) > 0
+    );
+  }, [institutionalCalendarSettings, validityStartDate, validityEndDate]);
+
   const exceptionDateOccurrences = publishedSchedule
-    ? getOccurrencesForDate(publishedSchedule, exceptionDate, overrides)
+    ? getOccurrencesForDate(publishedSchedule, exceptionDate, overrides, crCalendarContext)
     : [];
 
   return (
@@ -666,7 +960,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
             type="button"
             onClick={onBackToDashboard}
             className="p-2.5 rounded-xl bg-[#FFF9F1] hover:bg-[#EFE3D3] border border-[#E6D8C7] text-[#493222] cursor-pointer transition-colors shrink-0"
-            title="Back to CR Dashboard"
+            title={representativeMode === 'gr' ? 'Back to GR Portal Dashboard' : 'Back to CR Dashboard'}
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
@@ -768,6 +1062,12 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                       Draft · Unpublished
                     </span>
                   )}
+                  {publishedSchedule && hasUnpublishedChanges && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 bg-[#FFF3CD] border border-amber-200 text-[#856404] text-xs font-bold rounded-full">
+                      <AlertCircle className="w-3 h-3" />
+                      Unpublished Changes
+                    </span>
+                  )}
                   {isSavingDraft && (
                     <span className="text-[11px] text-[#806A56] flex items-center gap-1">
                       <RefreshCw className="w-3 h-3 animate-spin" />
@@ -797,8 +1097,8 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowConfirmPublishModal(true)}
-                  disabled={totalClassesCount === 0 || isPublishing}
-                  className="px-4 py-2 bg-[#493222] hover:bg-[#341F12] text-[#FFF9F1] rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50 transition-all"
+                  disabled={(totalClassesCount === 0 && !hasUnpublishedChanges) || isPublishing || isDeleting}
+                  className="px-4 py-2 bg-[#493222] hover:bg-[#341F12] text-[#FFF9F1] rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-all"
                 >
                   <Send className="w-3.5 h-3.5" />
                   <span>Review & Publish</span>
@@ -820,6 +1120,54 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                 </ul>
               </div>
             )}
+
+            {/* Read-Only Institutional Academic Calendar Context (Admin-Owned) */}
+            {(institutionalCalendarSettings?.semesterStartDate ||
+              upcomingCalendarConflicts.length > 0) && (
+              <div className="mt-3 p-3.5 bg-[#F8F0E5]/80 border border-[#E6D8C7] rounded-2xl text-xs space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-[#38271C] flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#493222]" />
+                    <span>Institutional Academic Calendar (Read-Only · Admin Managed)</span>
+                  </span>
+                  {institutionalCalendarSettings?.semesterStartDate &&
+                    institutionalCalendarSettings?.semesterEndDate && (
+                      <span className="text-[11px] font-semibold text-[#6B5442] tabular-nums">
+                        {institutionalCalendarSettings.activeAcademicSession || 'Active Semester'}:{' '}
+                        {institutionalCalendarSettings.semesterStartDate} to{' '}
+                        {institutionalCalendarSettings.semesterEndDate}
+                      </span>
+                    )}
+                </div>
+
+                {upcomingCalendarConflicts.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="text-[11px] text-[#806A56]">
+                      Upcoming official holidays/closures applicable to {assignedClass}. Reminders are suppressed automatically on blocked dates:
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {upcomingCalendarConflicts.slice(0, 4).map((conflict) => (
+                        <div
+                          key={conflict.entry.id}
+                          className={`px-2.5 py-1.5 rounded-xl border text-[11px] flex items-center justify-between gap-2 ${
+                            conflict.isBlocking
+                              ? 'bg-[#FDE8E4]/70 border-[#EBC0B6] text-[#7F2A18]'
+                              : 'bg-[#EAF2E9]/80 border-[#C5DCC3] text-[#334D31]'
+                          }`}
+                        >
+                          <span className="font-semibold truncate">{conflict.entry.title}</span>
+                          <span className="shrink-0 tabular-nums text-[10px] font-mono">
+                            {conflict.entry.startDate === conflict.entry.endDate
+                              ? conflict.entry.startDate
+                              : `${conflict.entry.startDate} → ${conflict.entry.endDate}`}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* SECTION B: Edit Timetable */}
@@ -828,8 +1176,10 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
             <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-2 shadow-2xs">
               <div className="grid grid-cols-7 gap-1">
                 {WEEKDAYS_ORDER.map((day) => {
-                  const countForDay = workingSchedule.items.filter((i) => i.day === day).length;
-                  const isSelected = selectedDay === day;
+                  const countForDay = workingSchedule.items.filter(
+                    (i) => normalizeWeekday(i.day) === normalizeWeekday(day)
+                  ).length;
+                  const isSelected = normalizedSelectedDay === normalizeWeekday(day);
 
                   return (
                     <button
@@ -864,25 +1214,45 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
             </div>
 
             {/* Section Header for Selected Day with Actions */}
-            <div className="flex items-center justify-between pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div>
                 <h2 className="text-base font-bold text-[#38271C]">
-                  {WEEKDAY_FULL_NAMES[selectedDay]}'s Timetable
+                  {WEEKDAY_FULL_NAMES[normalizedSelectedDay]}'s Timetable
                 </h2>
                 <p className="text-xs text-[#806A56]">
                   {selectedDayClasses.length === 0
-                    ? `No classes scheduled on ${selectedDay}. Free day.`
-                    : `${selectedDayClasses.length} class periods configured.`}
+                    ? `No classes scheduled on ${WEEKDAY_FULL_NAMES[normalizedSelectedDay]}. Free day.`
+                    : `${selectedDayClasses.length} class period${selectedDayClasses.length === 1 ? '' : 's'} configured.`}
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                {/* Clear Day Button (Confirmation-Gated) */}
+                {selectedDayClasses.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isDeleting || isSavingDraft}
+                    onClick={() => {
+                      setDeleteError(null);
+                      setDayToClear({
+                        day: normalizedSelectedDay,
+                        entries: [...selectedDayClasses],
+                      });
+                    }}
+                    className="min-h-[36px] px-3 py-1.5 bg-[#FDE8E4] hover:bg-[#FAD6CF] border border-[#EBC0B6] rounded-xl text-xs font-bold text-[#C84B31] flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-[#493222]"
+                    title={`Clear all classes scheduled on ${WEEKDAY_FULL_NAMES[normalizedSelectedDay]}`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Clear Day</span>
+                  </button>
+                )}
+
                 {/* Copy Day Dropdown */}
                 {selectedDayClasses.length > 0 && (
                   <div className="relative group">
                     <button
                       type="button"
-                      className="px-3 py-1.5 bg-[#FFF9F1] hover:bg-[#EFE3D3] border border-[#E6D8C7] rounded-xl text-xs font-semibold text-[#493222] flex items-center gap-1.5 cursor-pointer transition-colors"
+                      className="min-h-[36px] px-3 py-1.5 bg-[#FFF9F1] hover:bg-[#EFE3D3] border border-[#E6D8C7] rounded-xl text-xs font-semibold text-[#493222] flex items-center gap-1.5 cursor-pointer transition-colors"
                       title="Copy this day's classes to another day"
                     >
                       <Copy className="w-3.5 h-3.5 text-[#806A56]" />
@@ -892,7 +1262,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                       <span className="block px-2 py-1 text-[10px] font-bold text-[#806A56] uppercase tracking-wider">
                         Copy to...
                       </span>
-                      {WEEKDAYS_ORDER.filter((d) => d !== selectedDay).map((targetDay) => (
+                      {WEEKDAYS_ORDER.filter((d) => normalizeWeekday(d) !== normalizedSelectedDay).map((targetDay) => (
                         <button
                           key={targetDay}
                           type="button"
@@ -911,7 +1281,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                   <button
                     type="button"
                     onClick={handleOpenAddClass}
-                    className="px-3.5 py-1.5 bg-[#493222] hover:bg-[#341F12] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-all"
+                    className="min-h-[36px] px-3.5 py-1.5 bg-[#493222] hover:bg-[#341F12] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-all"
                   >
                     <Plus className="w-4 h-4" />
                     <span>Add Class</span>
@@ -1215,9 +1585,14 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setEntryToDelete(item)}
-                        className="p-2 rounded-xl hover:bg-red-50 text-red-500 transition-colors cursor-pointer"
-                        title="Remove class"
+                        onClick={() => {
+                          setDeleteError(null);
+                          setEntryToDelete(item);
+                        }}
+                        disabled={isDeleting}
+                        aria-label={`Delete ${item.subjectName} from ${WEEKDAY_FULL_NAMES[normalizeWeekday(item.day)]}`}
+                        className="min-w-[40px] min-h-[40px] flex items-center justify-center p-2 rounded-xl hover:bg-[#FDE8E4] text-[#C84B31] transition-colors cursor-pointer disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-[#493222]"
+                        title="Delete class"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -1256,7 +1631,9 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                 {WEEKDAYS_ORDER.slice(0, 5).map((day) => {
-                  const dayItems = workingSchedule.items.filter((it) => it.day === day);
+                  const dayItems = workingSchedule.items.filter(
+                    (it) => normalizeWeekday(it.day) === normalizeWeekday(day)
+                  );
 
                   return (
                     <div
@@ -1345,6 +1722,20 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
             />
           </div>
 
+          {/* Read-only institutional calendar notice when selected date is blocked by Admin calendar */}
+          {!exceptionDateCalendarDecision.eligible && (
+            <div className="p-3.5 bg-[#FDE8E4] border border-[#EBC0B6] rounded-2xl text-xs text-[#7F2A18] space-y-1">
+              <div className="flex items-center gap-1.5 font-bold">
+                <AlertTriangle className="w-4 h-4 text-[#C84B31] shrink-0" />
+                <span>Institutional Calendar Notice (Read-Only)</span>
+              </div>
+              <p className="leading-relaxed">{exceptionDateCalendarDecision.reasonMessage}</p>
+              <p className="text-[11px] text-[#9A331D]">
+                Institutional holidays, semester breaks, and closures are managed by Master Admin and automatically suppress classes and reminders on this date.
+              </p>
+            </div>
+          )}
+
           {/* Classes Scheduled for Selected Date */}
           <div className="space-y-3">
             <h4 className="text-xs font-bold uppercase tracking-wider text-[#806A56]">
@@ -1353,7 +1744,9 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
             {exceptionDateOccurrences.length === 0 ? (
               <div className="p-8 bg-white border border-dashed border-[#D8C7B4] rounded-2xl text-center text-xs text-[#806A56]">
-                No classes scheduled for {exceptionDate} based on published recurring schedule.
+                {!exceptionDateCalendarDecision.eligible
+                  ? `No classes occur on ${exceptionDate}: ${exceptionDateCalendarDecision.reasonMessage}`
+                  : `No classes scheduled for ${exceptionDate} based on published recurring schedule.`}
               </div>
             ) : (
               <div className="space-y-2.5">
@@ -1454,6 +1847,35 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
             </p>
           </div>
 
+          {institutionalCalendarSettings?.semesterStartDate &&
+            institutionalCalendarSettings?.semesterEndDate && (
+              <div
+                className={`p-3.5 rounded-2xl border text-xs space-y-1 ${
+                  validityOutOfSemesterBounds
+                    ? 'bg-[#FFF3CD] border-amber-300 text-[#7A5600]'
+                    : 'bg-white border-[#E6D8C7] text-[#493222]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-bold flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>
+                      Official Institutional Semester: {institutionalCalendarSettings.activeAcademicSession}
+                    </span>
+                  </span>
+                  <span className="font-mono text-[11px] font-bold tabular-nums">
+                    {institutionalCalendarSettings.semesterStartDate} to{' '}
+                    {institutionalCalendarSettings.semesterEndDate}
+                  </span>
+                </div>
+                {validityOutOfSemesterBounds && (
+                  <p className="text-[11px]">
+                    Notice: Dates outside the official institutional semester boundaries will not trigger class occurrences or push reminders.
+                  </p>
+                )}
+              </div>
+            )}
+
           <div className="space-y-3 bg-white p-4 rounded-2xl border border-[#E6D8C7]">
             <div>
               <label className="block text-xs font-bold text-[#493222] mb-1">
@@ -1541,13 +1963,13 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                       </span>
                     </div>
                     <p className="text-[11px] text-[#806A56] mt-0.5">
-                      Published {new Date(hist.publishedAt).toLocaleString()} by {hist.publishedBy?.name || 'CR'}
+                      Published {new Date(hist.publishedAt).toLocaleString()} by {hist.publishedBy?.name || (representativeMode === 'gr' ? 'GR' : 'CR')}
                     </p>
                   </div>
 
                   <button
                     type="button"
-                    onClick={() => handleRestoreVersion(hist)}
+                    onClick={() => setVersionToRestore(hist)}
                     className="px-3 py-1.5 bg-[#EFE3D3] hover:bg-[#E6D8C7] text-[#493222] text-xs font-bold rounded-xl flex items-center gap-1 cursor-pointer transition-colors"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
@@ -1638,30 +2060,247 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
         </div>
       )}
 
-      {/* CONFIRM DELETE ENTRY MODAL */}
+      {/* CONFIRM DELETE SINGLE CLASS MODAL */}
       {entryToDelete && (
-        <div className="fixed inset-0 z-50 bg-[#2E1F14]/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-xl space-y-3">
-            <h4 className="font-bold text-sm text-[#38271C]">
-              Remove Class Entry?
-            </h4>
-            <p className="text-xs text-[#806A56]">
-              Are you sure you want to remove <strong>{entryToDelete.subjectCode}: {entryToDelete.subjectName}</strong> ({entryToDelete.startTime} – {entryToDelete.endTime}) from {WEEKDAY_FULL_NAMES[entryToDelete.day]}'s schedule?
-            </p>
-            <div className="flex items-center justify-end gap-2 pt-2">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-schedule-entry-title"
+          className="fixed inset-0 z-50 bg-[#2E1F14]/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 sm:p-6 shadow-xl space-y-4">
+            <div className="flex items-start gap-3 pb-3 border-b border-[#E6D8C7]">
+              <div className="p-2.5 bg-[#FDE8E4] text-[#C84B31] rounded-2xl shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h4
+                  id="delete-schedule-entry-title"
+                  className="font-bold text-base text-[#38271C]"
+                >
+                  Delete Scheduled Class?
+                </h4>
+                <p className="text-xs text-[#806A56] mt-0.5">
+                  Section {assignedClass} · {WEEKDAY_FULL_NAMES[normalizeWeekday(entryToDelete.day)]}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3.5 bg-white border border-[#E6D8C7] rounded-2xl space-y-1 text-xs">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-mono font-bold text-[#668064] bg-[#EAF2E9] px-1.5 py-0.5 rounded">
+                  {entryToDelete.subjectCode || 'CLASS'}
+                </span>
+                <span className="font-bold text-[#38271C]">{entryToDelete.subjectName}</span>
+              </div>
+              <p className="text-[#806A56]">
+                {entryToDelete.startTime} – {entryToDelete.endTime} · {entryToDelete.room || 'Room 204'}
+                {entryToDelete.teacherName ? ` · ${entryToDelete.teacherName}` : ''}
+              </p>
+            </div>
+
+            <div className="p-3 bg-[#FDE8E4]/70 border border-[#EBC0B6] rounded-2xl text-xs text-[#7F2A18] space-y-1">
+              <p className="font-bold flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-[#C84B31] shrink-0" />
+                <span>Permanent Removal Notice</span>
+              </p>
+              <p className="leading-relaxed">
+                {entryToDeleteIsLive
+                  ? 'This class is currently live. Confirming will permanently delete it from both your timetable and the Student Portal immediately.'
+                  : 'Confirming will permanently remove this class from your weekly schedule draft.'}
+              </p>
+              {entryToDeleteLinkedOverridesCount > 0 && (
+                <p className="font-semibold">
+                  {entryToDeleteLinkedOverridesCount} linked one-day exception{entryToDeleteLinkedOverridesCount === 1 ? '' : 's'} will also be removed automatically.
+                </p>
+              )}
+            </div>
+
+            {deleteError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-[#C84B31] shrink-0 mt-0.5" />
+                <span>{deleteError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E6D8C7]">
               <button
                 type="button"
-                onClick={() => setEntryToDelete(null)}
-                className="px-3 py-1.5 text-xs font-semibold text-[#806A56] cursor-pointer"
+                disabled={isDeleting}
+                onClick={() => {
+                  setEntryToDelete(null);
+                  setDeleteError(null);
+                }}
+                className="min-h-[40px] px-4 py-2 text-xs font-semibold text-[#806A56] hover:text-[#38271C] rounded-xl cursor-pointer disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-[#493222]"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isDeleting}
                 onClick={handleConfirmDeleteEntry}
-                className="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-xl cursor-pointer"
+                className="min-h-[40px] px-4 py-2 bg-[#C84B31] hover:bg-[#A63B24] text-white text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 shadow-xs focus:outline-none focus:ring-2 focus:ring-[#493222]"
               >
-                Remove Class
+                {isDeleting ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Deleting...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Confirm Delete</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CONFIRM CLEAR DAY MODAL */}
+      {dayToClear && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="clear-day-schedule-title"
+          className="fixed inset-0 z-50 bg-[#2E1F14]/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 sm:p-6 shadow-xl space-y-4">
+            <div className="flex items-start gap-3 pb-3 border-b border-[#E6D8C7]">
+              <div className="p-2.5 bg-[#FDE8E4] text-[#C84B31] rounded-2xl shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h4
+                  id="clear-day-schedule-title"
+                  className="font-bold text-base text-[#38271C]"
+                >
+                  Clear All {WEEKDAY_FULL_NAMES[normalizeWeekday(dayToClear.day)]} Classes?
+                </h4>
+                <p className="text-xs text-[#806A56] mt-0.5">
+                  Section {assignedClass} · {dayToClear.entries.length} class{dayToClear.entries.length === 1 ? '' : 'es'} scheduled
+                </p>
+              </div>
+            </div>
+
+            <div className="max-h-40 overflow-y-auto space-y-1.5 bg-white border border-[#E6D8C7] rounded-2xl p-3">
+              {dayToClear.entries.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="flex items-center justify-between gap-2 text-xs py-1 border-b last:border-b-0 border-[#E6D8C7]/50"
+                >
+                  <span className="font-bold text-[#38271C] truncate">
+                    {entry.subjectCode ? `${entry.subjectCode}: ` : ''}
+                    {entry.subjectName}
+                  </span>
+                  <span className="text-[11px] text-[#806A56] shrink-0">
+                    {entry.startTime} – {entry.endTime}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="p-3 bg-[#FDE8E4]/70 border border-[#EBC0B6] rounded-2xl text-xs text-[#7F2A18] space-y-1">
+              <p className="font-bold flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-[#C84B31] shrink-0" />
+                <span>Permanent Day Clear Notice</span>
+              </p>
+              <p className="leading-relaxed">
+                {dayToClearLiveCount > 0
+                  ? `All ${dayToClear.entries.length} class${dayToClear.entries.length === 1 ? '' : 'es'} on ${WEEKDAY_FULL_NAMES[normalizeWeekday(dayToClear.day)]} will be permanently deleted, and ${dayToClearLiveCount} live class${dayToClearLiveCount === 1 ? '' : 'es'} will be removed from the Student Portal immediately.`
+                  : `All ${dayToClear.entries.length} draft class${dayToClear.entries.length === 1 ? '' : 'es'} on ${WEEKDAY_FULL_NAMES[normalizeWeekday(dayToClear.day)]} will be permanently removed.`}
+              </p>
+              {dayToClearLinkedOverridesCount > 0 && (
+                <p className="font-semibold">
+                  {dayToClearLinkedOverridesCount} linked one-day exception{dayToClearLinkedOverridesCount === 1 ? '' : 's'} will also be removed automatically.
+                </p>
+              )}
+            </div>
+
+            {deleteError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-[#C84B31] shrink-0 mt-0.5" />
+                <span>{deleteError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E6D8C7]">
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => {
+                  setDayToClear(null);
+                  setDeleteError(null);
+                }}
+                className="min-h-[40px] px-4 py-2 text-xs font-semibold text-[#806A56] hover:text-[#38271C] rounded-xl cursor-pointer disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-[#493222]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={handleConfirmClearDay}
+                className="min-h-[40px] px-4 py-2 bg-[#C84B31] hover:bg-[#A63B24] text-white text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 shadow-xs focus:outline-none focus:ring-2 focus:ring-[#493222]"
+              >
+                {isDeleting ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Clearing...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Clear {WEEKDAY_FULL_NAMES[normalizeWeekday(dayToClear.day)]}</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CONFIRM RESTORE HISTORICAL VERSION MODAL */}
+      {versionToRestore && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="restore-version-title"
+          className="fixed inset-0 z-50 bg-[#2E1F14]/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-sm bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-xl space-y-3">
+            <h4 id="restore-version-title" className="font-bold text-sm text-[#38271C]">
+              Restore Schedule Version {versionToRestore.version}?
+            </h4>
+            <p className="text-xs text-[#806A56] leading-relaxed">
+              This will restore {versionToRestore.totalClasses} class{versionToRestore.totalClasses === 1 ? '' : 'es'} from Version {versionToRestore.version} and publish them live for {assignedClass}.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={isRestoringVersion}
+                onClick={() => setVersionToRestore(null)}
+                className="px-3.5 py-2 text-xs font-semibold text-[#806A56] cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isRestoringVersion}
+                onClick={handleConfirmRestoreVersion}
+                className="px-4 py-2 bg-[#493222] hover:bg-[#341F12] text-white text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+              >
+                {isRestoringVersion ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Restoring...</span>
+                  </>
+                ) : (
+                  <>
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Restore & Publish</span>
+                  </>
+                )}
               </button>
             </div>
           </div>

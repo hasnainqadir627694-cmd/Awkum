@@ -11,26 +11,27 @@ export type StudentRoutePath =
   | '/assignments'
   | '/attendance'
   | '/progress'
-  | '/notifications'
+  | '/announcements'
   | '/profile';
 
 export interface StudentRouteState {
   activeTab: 'home' | 'schedule' | 'classes' | 'assignments' | 'progress';
-  showNotifications: boolean;
   showProfile: boolean;
+  showAllAnnouncements?: boolean;
 }
 
 export const VALID_STUDENT_ROUTES: Record<string, StudentRouteState> = {
-  '/home': { activeTab: 'home', showNotifications: false, showProfile: false },
-  '/': { activeTab: 'home', showNotifications: false, showProfile: false },
-  '/subjects': { activeTab: 'classes', showNotifications: false, showProfile: false },
-  '/classes': { activeTab: 'classes', showNotifications: false, showProfile: false },
-  '/schedule': { activeTab: 'schedule', showNotifications: false, showProfile: false },
-  '/assignments': { activeTab: 'assignments', showNotifications: false, showProfile: false },
-  '/attendance': { activeTab: 'progress', showNotifications: false, showProfile: false },
-  '/progress': { activeTab: 'progress', showNotifications: false, showProfile: false },
-  '/notifications': { activeTab: 'home', showNotifications: true, showProfile: false },
-  '/profile': { activeTab: 'home', showNotifications: false, showProfile: true },
+  '/home': { activeTab: 'home', showProfile: false, showAllAnnouncements: false },
+  '/': { activeTab: 'home', showProfile: false, showAllAnnouncements: false },
+  '/subjects': { activeTab: 'classes', showProfile: false, showAllAnnouncements: false },
+  '/classes': { activeTab: 'classes', showProfile: false, showAllAnnouncements: false },
+  '/schedule': { activeTab: 'schedule', showProfile: false, showAllAnnouncements: false },
+  '/assignments': { activeTab: 'assignments', showProfile: false, showAllAnnouncements: false },
+  '/attendance': { activeTab: 'progress', showProfile: false, showAllAnnouncements: false },
+  '/progress': { activeTab: 'progress', showProfile: false, showAllAnnouncements: false },
+  '/announcements': { activeTab: 'home', showProfile: false, showAllAnnouncements: true },
+  '/notifications': { activeTab: 'home', showProfile: false, showAllAnnouncements: false },
+  '/profile': { activeTab: 'home', showProfile: true, showAllAnnouncements: false },
 };
 
 /**
@@ -46,10 +47,10 @@ export function getRouteStateFromPath(pathname: string): StudentRouteState | nul
  */
 export function getPathFromRouteState(
   activeTab: 'home' | 'schedule' | 'classes' | 'assignments' | 'progress',
-  showNotifications: boolean,
-  showProfile: boolean
+  showProfile: boolean,
+  showAllAnnouncements = false
 ): string {
-  if (showNotifications) return '/notifications';
+  if (showAllAnnouncements) return '/announcements';
   if (showProfile) return '/profile';
   switch (activeTab) {
     case 'classes':

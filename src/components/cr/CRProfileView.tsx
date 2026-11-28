@@ -11,10 +11,13 @@ import {
   Info,
   CheckCircle2,
 } from 'lucide-react';
-import { AdminUser } from '../../data/adminData';
+import { AdminUser, isUserCR, isUserGR, normalizeStudentGender, RepresentativeRoleType } from '../../data/adminData';
+import { UserAvatar } from '../common/UserAvatar';
+import { PwaNotificationSetupCard } from '../common/PwaNotificationSetupCard';
 
 interface CRProfileViewProps {
   currentUser: AdminUser;
+  representativeMode?: RepresentativeRoleType;
   onBackToDashboard: () => void;
   onReturnToStudentPortal: () => void;
   onLogout: () => void;
@@ -22,10 +25,17 @@ interface CRProfileViewProps {
 
 export const CRProfileView: React.FC<CRProfileViewProps> = ({
   currentUser,
+  representativeMode,
   onBackToDashboard,
   onReturnToStudentPortal,
   onLogout,
 }) => {
+  const isGR =
+    representativeMode === 'gr' ||
+    (!representativeMode && isUserGR(currentUser) && !isUserCR(currentUser));
+  const repShort = isGR ? 'GR' : 'CR';
+  const repFull = isGR ? 'Girl Representative' : 'Class Representative';
+  const resolvedGender = normalizeStudentGender(currentUser.gender, isGR ? 'female' : 'male');
   const assignedClass = currentUser.assignedClass || 'BSCS 3A';
   const studentId = currentUser.studentId || currentUser.id;
   const department = currentUser.department || 'Computer Science & Software Engineering';
@@ -49,26 +59,40 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
 
       <div>
         <h1 className="text-xl font-bold text-[#38271C] tracking-tight">
-          CR Profile & Appointment
+          {repShort} Profile &amp; Appointment
         </h1>
         <p className="text-xs text-[#806A56] mt-0.5">
-          Verified academic profile and Class Representative authorization details
+          Verified academic profile and {repFull} authorization details
         </p>
       </div>
 
       {/* 2. Primary Identity Card */}
       <div className="bg-white border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-4">
         <div className="flex items-center gap-4">
-          <div className="w-16 h-16 rounded-2xl bg-[#493222] text-[#FFF9F1] font-bold text-2xl flex items-center justify-center shadow-sm shrink-0 border-2 border-[#E6D8C7]">
-            {currentUser.name.charAt(0)}
-          </div>
+          <UserAvatar
+            name={currentUser.name}
+            target={{
+              uid: currentUser.uid,
+              id: currentUser.id,
+              email: currentUser.email,
+              assignedClass,
+              profileImage: currentUser.profileImage ?? null,
+            }}
+            viewer={currentUser}
+            portalContext="cr_portal"
+            fallbackAvatarUrl={currentUser.avatarUrl}
+            size="lg"
+            shape="rounded"
+            tone="dark"
+            className="w-16 h-16 sm:w-16 sm:h-16 rounded-2xl shadow-sm border-2 border-[#E6D8C7]"
+          />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h2 className="text-base sm:text-lg font-bold text-[#38271C] truncate">
                 {currentUser.name}
               </h2>
               <span className="px-2 py-0.5 bg-[#EAF2E9] text-[#668064] text-[10px] font-bold rounded-full shrink-0 flex items-center gap-1">
-                <CheckCircle2 className="w-3 h-3" /> Active CR
+                <CheckCircle2 className="w-3 h-3" /> Active {repShort}
               </span>
             </div>
             <p className="text-xs text-[#806A56] font-mono mt-0.5 truncate">
@@ -114,10 +138,10 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
             </div>
             <div>
               <span className="font-bold text-xs text-[#38271C] block">
-                Class Representative Authorization
+                {repFull} Authorization
               </span>
               <span className="text-[10px] text-[#806A56]">
-                Assigned Section: <strong>{assignedClass}</strong>
+                Assigned Section: <strong>{assignedClass}</strong> · Scope: <strong>{isGR ? 'Girls Track' : 'Boys Track'}</strong>
               </span>
             </div>
           </div>
@@ -130,7 +154,7 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
         <div className="p-3 bg-white border border-[#E6D8C7] rounded-xl flex items-start gap-2.5 text-xs text-[#806A56]">
           <Info className="w-4 h-4 text-[#493222] shrink-0 mt-0.5" />
           <p className="leading-relaxed">
-            <strong className="text-[#38271C]">Assigned by Master Admin:</strong> Only the Master Administrator can appoint, reassign, or revoke your Class Representative status. Your normal Student Portal features remain completely available to you at all times.
+            <strong className="text-[#38271C]">Assigned by Master Admin:</strong> Only the Master Administrator can appoint, reassign, or revoke your {repFull} status. Your normal Student Portal features remain completely available to you at all times.
           </p>
         </div>
 
@@ -155,6 +179,21 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* 4. PWA App Installation & Device Notifications */}
+      <PwaNotificationSetupCard
+        uid={currentUser.uid || currentUser.id}
+        email={currentUser.email}
+        role={isGR ? 'gr' : 'cr'}
+        roles={currentUser.roles || (isGR ? ['student', 'gr'] : ['student', 'cr'])}
+        gender={resolvedGender}
+        isCR={isUserCR(currentUser)}
+        isGR={isUserGR(currentUser)}
+        classId={currentUser.classId || null}
+        sectionId={currentUser.sectionId || null}
+        assignedClass={assignedClass}
+        compact
+      />
     </div>
   );
 };

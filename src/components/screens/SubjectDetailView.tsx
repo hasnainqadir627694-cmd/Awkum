@@ -10,7 +10,6 @@ import {
   Clock,
   MapPin,
   Mail,
-  User,
   Share2,
   X,
   ExternalLink,
@@ -24,6 +23,10 @@ import {
   NoticeItem,
 } from '../../data/portalData';
 import { VoiceInstructionPlayer } from '../common/VoiceInstructionPlayer';
+import { UserAvatar } from '../common/UserAvatar';
+import { useOptionalTeacherIdentity } from '../../contexts/TeacherIdentityContext';
+import { doesStudentContentMatchSubject } from '../../lib/multiSubjectTeachingPolicy';
+import { isPhysicalAssignment } from '../../lib/assignmentSubmissionPolicy';
 
 interface SubjectDetailViewProps {
   subject: SubjectInfo;
@@ -47,35 +50,32 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
   const [activeTab, setActiveTab] = useState<'documents' | 'assignments' | 'notices'>('documents');
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
-
-  const isDocumentForSubject = (d: DocumentItem) => {
-    if (d.subjectId && d.subjectId === subject.id) return true;
-    if (subject.code && d.subjectId?.toLowerCase() === subject.code.toLowerCase()) return true;
-    if (d.subjectName && subject.name && d.subjectName.toLowerCase().trim() === subject.name.toLowerCase().trim()) return true;
-    if ((d as any).subject && subject.name && (d as any).subject.toLowerCase().trim() === subject.name.toLowerCase().trim()) return true;
-    if (subject.fullName && d.subjectName && d.subjectName.toLowerCase().trim() === subject.fullName.toLowerCase().trim()) return true;
-    return false;
+  const teacherIdentity = useOptionalTeacherIdentity();
+  const teacherInput = {
+    teacherUid: subject.teacherUid,
+    subjectId: subject.id,
+    teacherEmail: subject.teacherEmail,
+    teacherName: subject.teacher,
   };
+  const resolvedTeacherName = teacherIdentity
+    ? teacherIdentity.resolveTeacherName(teacherInput)
+    : subject.teacher;
+  const resolvedTeacherTarget = teacherIdentity
+    ? teacherIdentity.resolveTeacherTarget(teacherInput)
+    : null;
 
-  const isAssignmentForSubject = (a: AssignmentItem) => {
-    if (a.subjectId && a.subjectId === subject.id) return true;
-    if (subject.code && a.subjectId?.toLowerCase() === subject.code.toLowerCase()) return true;
-    if (a.subjectName && subject.name && a.subjectName.toLowerCase().trim() === subject.name.toLowerCase().trim()) return true;
-    if ((a as any).subject && subject.name && (a as any).subject.toLowerCase().trim() === subject.name.toLowerCase().trim()) return true;
-    if (subject.fullName && a.subjectName && a.subjectName.toLowerCase().trim() === subject.fullName.toLowerCase().trim()) return true;
-    return false;
-  };
-
-  const subjectDocs = documents.filter(isDocumentForSubject);
-  const subjectAsgs = assignments.filter(isAssignmentForSubject);
+  const subjectDocs = documents.filter((d) => doesStudentContentMatchSubject(d, subject));
+  const subjectAsgs = assignments.filter((a) => doesStudentContentMatchSubject(a, subject));
   const subjectNotices = notices.filter(
-    (n) => n.subjectId === subject.id || !n.subjectId || (n.subjectId && subject.code && n.subjectId.toLowerCase() === subject.code.toLowerCase())
+    (n) =>
+      (!n.subjectId && !n.subjectName) ||
+      doesStudentContentMatchSubject(n, subject)
   );
 
   const filteredDocs = subjectDocs.filter((doc) => {
     const matchesSearch =
-      doc.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      doc.description.toLowerCase().includes(searchQuery.toLowerCase());
+      (doc.title || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (doc.description || '').toLowerCase().includes(searchQuery.toLowerCase());
     const matchesCategory =
       categoryFilter === 'all' || doc.category === categoryFilter;
     return matchesSearch && matchesCategory;
@@ -84,7 +84,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
   const categories = ['all', 'Lecture Notes', 'Lab Manual', 'Slides', 'Past Papers'];
 
   return (
-    <div className="space-y-4 pb-20">
+    <div className="space-y-4 pb-20 lg:pb-8">
       {/* Top Bar with Back Button */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -109,9 +109,20 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
         </p>
 
         <div className="grid grid-cols-2 gap-2 mt-4 pt-3 border-t border-[#E6D8C7] text-xs text-[#806A56]">
-          <div className="flex items-center gap-1.5">
-            <User className="w-3.5 h-3.5 text-[#493222]" />
-            <span className="font-semibold text-[#38271C]">{subject.teacher}</span>
+          <div className="flex items-center gap-2 min-w-0">
+            <UserAvatar
+              name={resolvedTeacherName}
+              target={resolvedTeacherTarget}
+              viewer={teacherIdentity?.viewer}
+              portalContext="student_portal"
+              studentScopedSubjects={teacherIdentity?.studentScopedSubjects}
+              size="xs"
+              tone="warm"
+              className="w-6 h-6 text-[10px]"
+            />
+            <span className="font-semibold text-[#38271C] truncate">
+              {resolvedTeacherName}
+            </span>
           </div>
           <div className="flex items-center gap-1.5">
             <MapPin className="w-3.5 h-3.5 text-[#493222]" />
@@ -200,7 +211,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
               </p>
             </div>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-2 md:space-y-0 md:grid md:grid-cols-2 md:gap-3">
               {filteredDocs.map((doc) => (
                 <div
                   key={doc.id}
@@ -248,7 +259,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
 
       {/* TAB 2: ASSIGNMENTS */}
       {activeTab === 'assignments' && (
-        <div className="space-y-2.5">
+        <div className="space-y-2.5 md:space-y-0 md:grid md:grid-cols-2 md:gap-4">
           {subjectAsgs.length === 0 ? (
             <div className="p-8 text-center bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl">
               <CheckSquare className="w-8 h-8 text-[#806A56] mx-auto mb-2 opacity-50" />
@@ -258,7 +269,10 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
               </p>
             </div>
           ) : (
-            subjectAsgs.map((asg) => (
+            subjectAsgs.map((asg) => {
+              const isPhysical = isPhysicalAssignment(asg);
+              const isAutoZero = isPhysical && asg.status === 'graded' && Boolean(asg.autoZeroed) && !asg.submittedPhysically;
+              return (
               <div
                 key={asg.id}
                 onClick={() => onOpenAssignment(asg)}
@@ -267,26 +281,44 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 mb-1 flex-wrap">
-                      <span className="text-[10px] font-extrabold text-[#493222] bg-[#EFE3D3] px-2 py-0.5 rounded-md">
+                      <span className="text-[10px] font-extrabold text-[#493222] bg-[#EFE3D3] px-2 py-0.5 rounded-md font-mono tabular-nums">
                         {asg.totalMarks || 10} Marks
                       </span>
-                      {asg.status === 'todo' && (
-                        <span className="text-[10px] font-bold text-[#C84B31] bg-[#FDE8E4] px-2 py-0.5 rounded-full">
+                      {isPhysical && (
+                        <span className="text-[10px] font-bold uppercase text-[#FFF9F1] bg-[#493222] px-2 py-0.5 rounded-md">
+                          Physical / Hardcopy
+                        </span>
+                      )}
+                      {asg.status === 'todo' && !isPhysical && (
+                        <span className="text-[10px] font-bold text-[#C84B31] bg-[#FDE8E4] px-2 py-0.5 rounded-md">
                           To Do
                         </span>
                       )}
+                      {asg.status === 'todo' && isPhysical && (
+                        <span className="text-[10px] font-bold text-[#493222] bg-[#EFE3D3] px-2 py-0.5 rounded-md">
+                          Pending Marks
+                        </span>
+                      )}
                       {asg.status === 'submitted' && (
-                        <span className="text-[10px] font-bold text-[#668064] bg-[#EAF2E9] px-2 py-0.5 rounded-full">
+                        <span className="text-[10px] font-bold text-[#668064] bg-[#EAF2E9] px-2 py-0.5 rounded-md">
                           Submitted
                         </span>
                       )}
                       {asg.status === 'graded' && (
-                        <span className="text-[10px] font-bold text-[#493222] bg-[#EFE3D3] px-2 py-0.5 rounded-full">
-                          Graded: {asg.grade}
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-md font-mono tabular-nums ${
+                            isAutoZero
+                              ? 'text-[#C84B31] bg-[#FDE8E4]'
+                              : 'text-[#446342] bg-[#EAF2E9]'
+                          }`}
+                        >
+                          {isAutoZero
+                            ? `0 / ${asg.totalMarks} · Not Submitted`
+                            : `Marks: ${asg.grade} / ${asg.totalMarks}`}
                         </span>
                       )}
                       {asg.status === 'closed' && (
-                        <span className="text-[10px] font-bold text-[#C84B31] bg-[#FDE8E4] px-2 py-0.5 rounded-full">
+                        <span className="text-[10px] font-bold text-[#C84B31] bg-[#FDE8E4] px-2 py-0.5 rounded-md">
                           Closed
                         </span>
                       )}
@@ -330,10 +362,17 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
 
                 <div className="flex items-center justify-between text-[10px] text-[#806A56] pt-2 border-t border-[#E6D8C7]">
                   <span>Due: {asg.dueDate} {asg.dueTime ? `(${asg.dueTime})` : ''}</span>
-                  <span className="text-[#493222] font-bold">View & Submit →</span>
+                  <span className="text-[#493222] font-bold">
+                    {asg.status === 'graded'
+                      ? 'View Marks →'
+                      : isPhysical
+                      ? 'Hardcopy Details →'
+                      : 'View & Submit →'}
+                  </span>
                 </div>
               </div>
-            ))
+              );
+            })
           )}
         </div>
       )}

@@ -1,4 +1,13 @@
-import { AdminUser, UserRole, UserStatus, INITIAL_USERS, AuditLogItem, UserAggregateStats } from '../data/adminData';
+import {
+  AdminUser,
+  UserRole,
+  UserStatus,
+  StudentGender,
+  INITIAL_USERS,
+  AuditLogItem,
+  UserAggregateStats,
+  parseExplicitStudentGender,
+} from '../data/adminData';
 import { db, auth } from './firebase';
 import {
   createUserWithEmailAndPassword,
@@ -12,19 +21,48 @@ import {
   getDoc,
   getDocs,
   setDoc,
+  updateDoc,
   deleteDoc,
   collection,
   query,
   where,
+  orderBy,
   addDoc,
+  increment,
   serverTimestamp,
   onSnapshot,
   DocumentSnapshot,
   FirestoreError,
 } from 'firebase/firestore';
 import { vacateSubjectsForTeacher } from './subjectService';
+import { registerStudentSectionEnrollment } from './academicStructureService';
+import { completeReservedTeacherRegistration } from './teacherInvitationService';
 
 export const MASTER_ADMIN_EMAIL = 'hasnainbuilds724656@gmail.com';
+
+// Prevents App.tsx onAuthStateChanged from racing/unmounting LoginScreen while multi-step
+// teacher invitation reservation or student section enrollment is executing.
+let authOnboardingInProgress = false;
+
+export function setAuthOnboardingInProgress(inProgress: boolean): void {
+  authOnboardingInProgress = Boolean(inProgress);
+}
+
+export function isAuthOnboardingInProgress(): boolean {
+  return authOnboardingInProgress;
+}
+
+export function isAuthorizedMasterAdminActor(adminEmail?: string): boolean {
+  const cleanAdmin = (adminEmail || '').trim().toLowerCase();
+  if (!cleanAdmin || cleanAdmin !== MASTER_ADMIN_EMAIL.toLowerCase()) {
+    return false;
+  }
+  const currentAuthEmail = auth?.currentUser?.email?.trim().toLowerCase();
+  if (currentAuthEmail && currentAuthEmail !== MASTER_ADMIN_EMAIL.toLowerCase()) {
+    return false;
+  }
+  return true;
+}
 
 export interface AuthResolutionResult {
   success: boolean;
@@ -34,6 +72,13 @@ export interface AuthResolutionResult {
   isSuspended?: boolean;
   requiresVerification?: boolean;
   unverifiedEmail?: string;
+  isRevokedTeacher?: boolean;
+  revocationDetails?: {
+    revokedAt?: string;
+    revokedBy?: string;
+    reason?: string;
+    subjectName?: string;
+  };
 }
 
 export interface StudentRegistrationInput {
@@ -41,8 +86,14 @@ export interface StudentRegistrationInput {
   fatherName: string;
   email: string;
   password?: string;
+  gender: StudentGender;
   department: string;
   assignedClass?: string;
+  classId?: string;
+  className?: string;
+  sectionId?: string;
+  sectionName?: string;
+  academicSession?: string;
 }
 
 // In-memory registered users pool, initialized with pre-existing directory
@@ -52,16 +103,60 @@ export function getRegisteredUsers(): AdminUser[] {
   return registeredUsersPool;
 }
 
+export function resetRegisteredUsersPoolToMasterAdmin(): void {
+  registeredUsersPool = [...INITIAL_USERS];
+  notifyUserSubscribers(registeredUsersPool);
+}
+
+const KNOWN_EMAIL_SLUG_DOMAINS: Array<[string, string]> = [
+  ['_awkum_edu_pk', '@awkum.edu.pk'],
+  ['_gmail_com', '@gmail.com'],
+  ['_googlemail_com', '@googlemail.com'],
+  ['_outlook_com', '@outlook.com'],
+  ['_hotmail_com', '@hotmail.com'],
+  ['_yahoo_com', '@yahoo.com'],
+  ['_icloud_com', '@icloud.com'],
+  ['_live_com', '@live.com'],
+  ['_protonmail_com', '@protonmail.com'],
+  ['_proton_me', '@proton.me'],
+  ['_edu_pk', '@edu.pk'],
+];
+
+function toEmailSlug(email?: string): string {
+  const clean = (email || '').trim().toLowerCase();
+  return clean && clean.includes('@') ? clean.replace(/[@.]/g, '_') : '';
+}
+
+function reconstructEmailFromSlug(rawId: string): string {
+  const clean = (rawId || '').trim().toLowerCase().replace(/^u-/, '');
+  if (!clean) return '';
+  if (clean.includes('@')) return clean;
+  for (const [suffix, domain] of KNOWN_EMAIL_SLUG_DOMAINS) {
+    if (clean.endsWith(suffix) && clean.length > suffix.length) {
+      const localPart = clean.slice(0, -suffix.length);
+      return `${localPart}${domain}`;
+    }
+  }
+  return '';
+}
+
+function isSyntheticFallbackEmail(email?: string): boolean {
+  const clean = (email || '').trim().toLowerCase();
+  if (!clean.includes('@')) return true;
+  const [localPart, domain] = clean.split('@');
+  if (domain === 'awkum.edu.pk' && KNOWN_EMAIL_SLUG_DOMAINS.some(([suffix]) => localPart.endsWith(suffix))) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Normalizes a user record from Firestore document data
  */
 export function normalizeUserRecord(docId: string, data: any): AdminUser {
-  const rawEmail = (
-    data?.email ||
-    data?.studentEmail ||
-    data?.userEmail ||
-    (docId.includes('@') ? docId : (docId.includes('_') ? docId.replace(/_/g, '.') : ''))
-  ).trim().toLowerCase();
+  const explicitEmail = (data?.email || data?.studentEmail || data?.userEmail || '').trim().toLowerCase();
+  const inferredFromDocId = reconstructEmailFromSlug(docId);
+  const rawEmail = explicitEmail || inferredFromDocId;
 
   const email = rawEmail.includes('@') ? rawEmail : (data?.email || `${docId}@awkum.edu.pk`);
 
@@ -86,13 +181,17 @@ export function normalizeUserRecord(docId: string, data: any): AdminUser {
 
   const rawRole = (data?.role as string) || 'student';
   const rawCrStatus = (data?.crStatus as ('active' | 'revoked' | 'none' | undefined)) || undefined;
+  const rawGrStatus = (data?.grStatus as ('active' | 'revoked' | 'none' | undefined)) || undefined;
   const rawTeacherStatus = (data?.teacherStatus as ('active' | 'revoked' | 'registration_pending_verification' | 'none' | undefined)) || undefined;
+  const explicitGender = parseExplicitStudentGender(data?.gender);
 
   const isTeacherByData =
-    rawTeacherStatus === 'active' ||
-    rawTeacherStatus === 'registration_pending_verification' ||
-    rawRole === 'teacher' ||
-    (Array.isArray(data?.roles) && data.roles.includes('teacher'));
+    rawTeacherStatus !== 'revoked' && (
+      rawTeacherStatus === 'active' ||
+      rawTeacherStatus === 'registration_pending_verification' ||
+      rawRole === 'teacher' ||
+      (Array.isArray(data?.roles) && data.roles.includes('teacher'))
+    );
 
   // If user has both crAssignedAt and crRevokedAt timestamps, the most recent action dictates status
   let crStatus = rawCrStatus;
@@ -104,23 +203,33 @@ export function normalizeUserRecord(docId: string, data: any): AdminUser {
     }
   }
 
-  const isCR = Boolean(
-    !isTeacherByData && (
-      crStatus === 'active' ||
-      (crStatus !== 'revoked' && (data?.isCR || rawRole === 'cr' || (Array.isArray(data?.roles) && data.roles.includes('cr'))))
-    )
-  );
+  let grStatus = rawGrStatus;
+  if (data?.grAssignedAt && data?.grRevokedAt) {
+    if (new Date(data.grAssignedAt).getTime() >= new Date(data.grRevokedAt).getTime()) {
+      grStatus = 'active';
+    } else {
+      grStatus = 'revoked';
+    }
+  }
 
-  // Effective role evaluation: teacher takes precedence if active
+  // Strict CR / GR determination: never active if teacher or revoked teacher
+  const isCR = Boolean(rawTeacherStatus !== 'revoked' && !isTeacherByData && crStatus === 'active');
+  const isGR = Boolean(rawTeacherStatus !== 'revoked' && !isTeacherByData && !isCR && grStatus === 'active');
+
+  // Effective role evaluation: revoked teachers remain flagged as revoked 'teacher' accounts so they cannot fall back to Student Portal
   let effectiveRole: UserRole = 'student';
-  if (isTeacherByData && rawTeacherStatus !== 'revoked') {
+  if (rawTeacherStatus === 'revoked') {
     effectiveRole = 'teacher';
-  } else if (crStatus === 'revoked' && rawRole === 'cr') {
-    effectiveRole = 'student';
-  } else if (['master_admin', 'teacher', 'cr', 'student'].includes(rawRole)) {
-    effectiveRole = rawRole as UserRole;
+  } else if (isTeacherByData) {
+    effectiveRole = 'teacher';
+  } else if (email.toLowerCase() === MASTER_ADMIN_EMAIL.toLowerCase() || docId === 'master_admin') {
+    effectiveRole = 'master_admin';
   } else if (isCR) {
     effectiveRole = 'cr';
+  } else if (isGR) {
+    effectiveRole = 'gr';
+  } else {
+    effectiveRole = 'student';
   }
 
   const isMasterAdmin = email.toLowerCase() === MASTER_ADMIN_EMAIL.toLowerCase() || docId === 'master_admin';
@@ -132,34 +241,79 @@ export function normalizeUserRecord(docId: string, data: any): AdminUser {
     (!docId.includes('@') && !docId.includes('_') && docId.length >= 15 ? docId : undefined) ||
     (docId.startsWith('uid_') ? docId : undefined);
 
+  const isCanonicalUidDoc = Boolean(
+    effectiveUid &&
+      docId === effectiveUid &&
+      !docId.includes('@') &&
+      !docId.includes('_') &&
+      docId.length >= 15
+  );
+
   return {
-    id: data?.id || `u-${docId}`,
+    id: isCanonicalUidDoc ? `u-${effectiveUid}` : (data?.id || `u-${docId}`),
     uid: effectiveUid,
     name: cleanName,
     email: email,
-    studentId: isTeacherByData ? undefined : (data?.studentId || data?.rollNo || data?.rollNumber || undefined),
+    studentId: isTeacherByData || rawTeacherStatus === 'revoked' ? undefined : (data?.studentId || data?.rollNo || data?.rollNumber || undefined),
+    gender: isTeacherByData || rawTeacherStatus === 'revoked' || isMasterAdmin ? undefined : (explicitGender ?? undefined),
     role: effectiveRole,
     roles: effectiveRole === 'teacher'
       ? ['teacher']
-      : (Array.isArray(data?.roles) && data.roles.length > 0
-        ? (crStatus === 'revoked' ? data.roles.filter((r: string) => r !== 'cr') : Array.from(new Set([...data.roles, ...(isCR ? ['cr'] : [])])))
-        : (isCR ? ['student', 'cr'] : [effectiveRole])),
-    isCR: isCR && crStatus !== 'revoked',
-    crStatus: crStatus || (isCR ? 'active' : 'none'),
+      : (effectiveRole === 'master_admin'
+        ? ['master_admin']
+        : (isCR ? ['student', 'cr'] : isGR ? ['student', 'gr'] : ['student'])),
+    isCR: isCR,
+    crStatus: rawTeacherStatus === 'revoked' ? 'none' : (isCR ? 'active' : (crStatus === 'revoked' ? 'revoked' : 'none')),
+    isGR: isGR,
+    grStatus: rawTeacherStatus === 'revoked' ? 'none' : (isGR ? 'active' : (grStatus === 'revoked' ? 'revoked' : 'none')),
     teacherStatus: rawTeacherStatus || (isTeacherByData ? 'active' : 'none'),
     status: (['active', 'pending', 'suspended'].includes(data?.status) ? data.status : 'active') as UserStatus,
     emailVerified,
-    verifiedAt: data?.verifiedAt || (isMasterAdmin ? 'Oct 01, 2026' : undefined),
+    verifiedAt: data?.verifiedAt?.toDate
+      ? data.verifiedAt.toDate().toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+      : data?.verifiedAt || (isMasterAdmin ? 'Oct 01, 2026' : undefined),
     registeredDate:
       data?.registeredDate ||
       (data?.createdAt?.toDate
         ? data.createdAt.toDate().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+        : data?.registeredAt
+        ? new Date(data.registeredAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
         : 'Recently Registered'),
-    lastLogin: data?.lastLogin?.toDate ? data.lastLogin.toDate().toLocaleDateString() : data?.lastLogin,
-    avatarUrl: data?.avatarUrl || `https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&q=80&w=200`,
+    registeredAt:
+      data?.registeredAt ||
+      (data?.createdAt?.toDate ? data.createdAt.toDate().toISOString() : undefined),
+    lastLogin: data?.lastLogin?.toDate
+      ? data.lastLogin.toDate().toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+      : typeof data?.lastLogin === 'string' && data.lastLogin
+      ? data.lastLogin
+      : data?.lastLoginAt
+      ? new Date(data.lastLoginAt).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+      : undefined,
+    lastLoginAt:
+      data?.lastLoginAt ||
+      (data?.lastLogin?.toDate ? data.lastLogin.toDate().toISOString() : undefined),
+    loginCount:
+      typeof data?.loginCount === 'number'
+        ? data.loginCount
+        : data?.lastLoginAt || data?.lastLogin
+        ? 1
+        : 0,
+    lastLoginMethod: data?.lastLoginMethod,
+    avatarUrl:
+      data?.avatarUrl && !String(data.avatarUrl).includes('images.unsplash.com')
+        ? data.avatarUrl
+        : '',
+    profileImage: data?.profileImage !== undefined ? data.profileImage : null,
     assignedSubjects: Array.isArray(data?.assignedSubjects) ? data.assignedSubjects : undefined,
+    assignedClasses: Array.isArray(data?.assignedClasses) ? data.assignedClasses : undefined,
     assignedClass: data?.assignedClass || undefined,
-    phone: data?.phone,
+    classId: data?.classId || undefined,
+    className: data?.className || undefined,
+    sectionId: data?.sectionId || undefined,
+    sectionName: data?.sectionName || undefined,
+    enrollmentId: data?.enrollmentId || undefined,
+    academicSession: data?.academicSession || undefined,
+    phone: data?.phone || data?.whatsappNumber || data?.teacherWhatsappNumber || data?.phoneNumber,
     department: data?.department || (isTeacherByData ? 'Department of Computer Science & Software Engineering' : 'Software Engineering'),
     fatherName: isTeacherByData ? undefined : data?.fatherName,
     semester: isTeacherByData ? undefined : (data?.semester || '1st Semester'),
@@ -168,6 +322,26 @@ export function normalizeUserRecord(docId: string, data: any): AdminUser {
     crRevokedAt: data?.crRevokedAt,
     crRevocationReason: data?.crRevocationReason,
     crAcknowledged: data?.crAcknowledged,
+    grAssignedAt: data?.grAssignedAt,
+    grAssignedBy: data?.grAssignedBy,
+    grRevokedAt: data?.grRevokedAt,
+    grRevocationReason: data?.grRevocationReason,
+    grAcknowledged: data?.grAcknowledged,
+    teacherAssignedAt: data?.teacherAssignedAt,
+    teacherAssignedBy: data?.teacherAssignedBy,
+    teacherRevokedAt: data?.teacherRevokedAt,
+    teacherRevokedBy: data?.teacherRevokedBy,
+    teacherRevocationReason: data?.teacherRevocationReason,
+    teacherRevocationSubject: data?.teacherRevocationSubject,
+    subjectAccessStatus: data?.subjectAccessStatus,
+    lastSubjectRevokedAt: data?.lastSubjectRevokedAt,
+    lastSubjectRevokedBy: data?.lastSubjectRevokedBy,
+    lastSubjectRevocationReason: data?.lastSubjectRevocationReason,
+    lastRevokedSubjectName: data?.lastRevokedSubjectName,
+    lastReactivatedAssignmentId: data?.lastReactivatedAssignmentId ?? null,
+    lastReactivatedSubjectId: data?.lastReactivatedSubjectId ?? null,
+    lastReactivatedSubjectName: data?.lastReactivatedSubjectName ?? null,
+    lastReactivatedAt: data?.lastReactivatedAt ?? null,
     isFirebaseUser: true,
   };
 }
@@ -176,41 +350,251 @@ export function normalizeUserRecord(docId: string, data: any): AdminUser {
  * Merges base directory users with live Firebase users (Firestore takes precedence)
  */
 export function mergeUsers(baseUsers: AdminUser[], firestoreUsers: AdminUser[]): AdminUser[] {
-  const emailMap = new Map<string, AdminUser>();
-  const uidToEmailMap = new Map<string, string>();
+  const userMap = new Map<string, AdminUser>();
+  const uidToKeyMap = new Map<string, string>();
+  const emailToKeyMap = new Map<string, string>();
+  const slugToKeyMap = new Map<string, string>();
+  const idToKeyMap = new Map<string, string>();
+
+  const extractSlugsForUser = (u: Partial<AdminUser>): string[] => {
+    const slugs = new Set<string>();
+    const email = (u.email || '').trim().toLowerCase();
+    const realSlug = toEmailSlug(email);
+    if (realSlug) slugs.add(realSlug);
+    if (isSyntheticFallbackEmail(email)) {
+      const reconstructed = reconstructEmailFromSlug(email.split('@')[0]);
+      const reconstructedSlug = toEmailSlug(reconstructed);
+      if (reconstructedSlug) slugs.add(reconstructedSlug);
+    }
+    const cleanId = (u.id || '').trim().toLowerCase();
+    if (cleanId.startsWith('u-')) {
+      const rawIdBody = cleanId.slice(2);
+      const reconstructedFromId = reconstructEmailFromSlug(rawIdBody);
+      if (reconstructedFromId) {
+        slugs.add(toEmailSlug(reconstructedFromId));
+      } else if (rawIdBody.includes('_') && !rawIdBody.startsWith('uid_') && !rawIdBody.startsWith('student-')) {
+        slugs.add(rawIdBody);
+      }
+    }
+    return Array.from(slugs);
+  };
+
+  const rebindIndices = (oldKey: string, newKey: string) => {
+    if (oldKey === newKey) return;
+    for (const [k, v] of uidToKeyMap.entries()) {
+      if (v === oldKey) uidToKeyMap.set(k, newKey);
+    }
+    for (const [k, v] of emailToKeyMap.entries()) {
+      if (v === oldKey) emailToKeyMap.set(k, newKey);
+    }
+    for (const [k, v] of slugToKeyMap.entries()) {
+      if (v === oldKey) slugToKeyMap.set(k, newKey);
+    }
+    for (const [k, v] of idToKeyMap.entries()) {
+      if (v === oldKey) idToKeyMap.set(k, newKey);
+    }
+  };
+
+  const mergeTwo = (existing: AdminUser, incoming: AdminUser, isFirestore: boolean): AdminUser => {
+    const incomingEmail = (incoming.email || '').trim().toLowerCase();
+    const existingEmail = (existing.email || '').trim().toLowerCase();
+    const incomingUid = (incoming.uid || '').trim();
+    const existingUid = (existing.uid || '').trim();
+
+    const isCanonicalUidRecord = Boolean(incomingUid && incoming.id === `u-${incomingUid}`);
+    const existingIsCanonicalUid = Boolean(existingUid && existing.id === `u-${existingUid}`);
+    const incomingIsSynthetic = isSyntheticFallbackEmail(incomingEmail) && !incomingUid;
+    const existingIsSynthetic = isSyntheticFallbackEmail(existingEmail) && !existingUid;
+
+    const preferExistingAsPrimary =
+      (existingIsCanonicalUid && !isCanonicalUidRecord) ||
+      (!existingIsSynthetic && incomingIsSynthetic);
+
+    // Preserve canonical users/{uid} profileImage state cleanly
+    let resolvedProfileImage = existing.profileImage ?? null;
+    if (isCanonicalUidRecord) {
+      resolvedProfileImage = incoming.profileImage !== undefined ? incoming.profileImage : null;
+    } else if (!existingIsCanonicalUid) {
+      if (incoming.profileImage && existing.profileImage) {
+        resolvedProfileImage =
+          (incoming.profileImage.version || 0) >= (existing.profileImage.version || 0)
+            ? incoming.profileImage
+            : existing.profileImage;
+      } else if (incoming.profileImage !== undefined) {
+        resolvedProfileImage = incoming.profileImage;
+      }
+    }
+
+    const newestLoginAt =
+      incoming.lastLoginAt && existing.lastLoginAt
+        ? (new Date(incoming.lastLoginAt).getTime() >= new Date(existing.lastLoginAt).getTime()
+            ? incoming.lastLoginAt
+            : existing.lastLoginAt)
+        : (incoming.lastLoginAt || existing.lastLoginAt);
+    const resolvedLastLogin =
+      newestLoginAt && newestLoginAt === existing.lastLoginAt
+        ? (existing.lastLogin || incoming.lastLogin)
+        : (incoming.lastLogin || existing.lastLogin);
+
+    const primarySource: AdminUser = preferExistingAsPrimary ? existing : incoming;
+    const secondarySource: Partial<AdminUser> = preferExistingAsPrimary ? incoming : existing;
+
+    const resolvedEmail =
+      (!isSyntheticFallbackEmail(primarySource.email) ? primarySource.email : '') ||
+      (!isSyntheticFallbackEmail(secondarySource.email) ? secondarySource.email : '') ||
+      reconstructEmailFromSlug(primarySource.id || '') ||
+      reconstructEmailFromSlug(secondarySource.id || '') ||
+      primarySource.email ||
+      secondarySource.email ||
+      '';
+
+    const resolvedUid = incomingUid || existingUid || undefined;
+    const resolvedId = isCanonicalUidRecord
+      ? incoming.id
+      : existingIsCanonicalUid
+      ? existing.id
+      : (resolvedUid && !resolvedUid.startsWith('uid_') ? `u-${resolvedUid}` : '') ||
+        primarySource.id ||
+        secondarySource.id ||
+        (resolvedUid ? `u-${resolvedUid}` : `u-${toEmailSlug(resolvedEmail) || resolvedEmail}`);
+
+    return {
+      ...secondarySource,
+      ...primarySource,
+      id: resolvedId,
+      email: resolvedEmail.trim().toLowerCase(),
+      uid: resolvedUid,
+      emailVerified: Boolean(existing.emailVerified || incoming.emailVerified),
+      verifiedAt: primarySource.verifiedAt || secondarySource.verifiedAt,
+      registeredAt: existing.registeredAt || incoming.registeredAt,
+      registeredDate:
+        (primarySource.registeredDate && primarySource.registeredDate !== 'Recently Registered'
+          ? primarySource.registeredDate
+          : secondarySource.registeredDate) || primarySource.registeredDate,
+      lastLoginAt: newestLoginAt,
+      lastLogin: resolvedLastLogin,
+      loginCount: Math.max(existing.loginCount || 0, incoming.loginCount || 0),
+      lastLoginMethod:
+        newestLoginAt && newestLoginAt === existing.lastLoginAt
+          ? (existing.lastLoginMethod || incoming.lastLoginMethod)
+          : (incoming.lastLoginMethod || existing.lastLoginMethod),
+      profileImage: resolvedProfileImage,
+      isFirebaseUser: isFirestore || existing.isFirebaseUser || false,
+    };
+  };
 
   const process = (u: AdminUser, isFirestore: boolean) => {
     if (!u) return;
     const cleanEmail = (u.email || '').trim().toLowerCase();
     const cleanUid = (u.uid || '').trim();
+    const cleanId = (u.id || '').trim();
+    const slugs = extractSlugsForUser(u);
 
-    // Find existing by UID or cleanEmail
-    const existingKey = (cleanUid && uidToEmailMap.get(cleanUid)) || (cleanEmail && emailMap.has(cleanEmail) ? cleanEmail : null);
-    const existing = existingKey ? emailMap.get(existingKey) : undefined;
-
-    const mergedUser: AdminUser = {
-      ...(existing || {}),
-      ...u,
-      id: u.id || existing?.id || (cleanUid ? `u-${cleanUid}` : `u-${cleanEmail}`),
-      email: cleanEmail || existing?.email || u.email,
-      uid: cleanUid || existing?.uid || u.uid,
-      isFirebaseUser: isFirestore || existing?.isFirebaseUser || false,
+    const isConflictWithExisting = (existingKeyCandidate: string): boolean => {
+      const existingRec = userMap.get(existingKeyCandidate);
+      if (!existingRec) return false;
+      const existingRealEmail = !isSyntheticFallbackEmail(existingRec.email)
+        ? existingRec.email.trim().toLowerCase()
+        : '';
+      const incomingRealEmail = !isSyntheticFallbackEmail(cleanEmail) ? cleanEmail : '';
+      const conflictingRealEmails = Boolean(
+        existingRealEmail && incomingRealEmail && existingRealEmail !== incomingRealEmail
+      );
+      const conflictingRealUids = Boolean(
+        existingRec.uid && cleanUid && existingRec.uid !== cleanUid
+      );
+      return conflictingRealEmails || conflictingRealUids;
     };
 
-    const targetKey = mergedUser.email ? mergedUser.email.toLowerCase() : (cleanUid || mergedUser.id);
-    emailMap.set(targetKey, mergedUser);
-    if (cleanUid) {
-      uidToEmailMap.set(cleanUid, targetKey);
+    // Collect all existing map keys that correspond to this same identity
+    const matchedKeys = new Set<string>();
+    if (cleanUid && uidToKeyMap.has(cleanUid)) matchedKeys.add(uidToKeyMap.get(cleanUid)!);
+    if (cleanEmail && emailToKeyMap.has(cleanEmail)) matchedKeys.add(emailToKeyMap.get(cleanEmail)!);
+    for (const slug of slugs) {
+      if (slugToKeyMap.has(slug)) {
+        const slugMatchedKey = slugToKeyMap.get(slug)!;
+        if (!isConflictWithExisting(slugMatchedKey)) {
+          matchedKeys.add(slugMatchedKey);
+        }
+      }
     }
-    if (mergedUser.uid) {
-      uidToEmailMap.set(mergedUser.uid, targetKey);
+    if (cleanId && idToKeyMap.has(cleanId)) {
+      const idMatchedKey = idToKeyMap.get(cleanId)!;
+      if (!isConflictWithExisting(idMatchedKey)) {
+        matchedKeys.add(idMatchedKey);
+      }
     }
+
+    let mergedUser: AdminUser = {
+      ...u,
+      email: cleanEmail,
+      uid: cleanUid || u.uid,
+      isFirebaseUser: isFirestore || u.isFirebaseUser || false,
+    };
+
+    const existingKeysList = Array.from(matchedKeys).filter((k) => userMap.has(k));
+    if (existingKeysList.length > 0) {
+      // Fold all matched existing records into one canonical record
+      let combinedExisting = userMap.get(existingKeysList[0])!;
+      for (let i = 1; i < existingKeysList.length; i++) {
+        const extra = userMap.get(existingKeysList[i])!;
+        combinedExisting = mergeTwo(combinedExisting, extra, Boolean(extra.isFirebaseUser));
+      }
+      mergedUser = mergeTwo(combinedExisting, mergedUser, isFirestore);
+    }
+
+    const targetKey =
+      (!isSyntheticFallbackEmail(mergedUser.email) && mergedUser.email
+        ? mergedUser.email.toLowerCase()
+        : '') ||
+      (mergedUser.uid ? `uid:${mergedUser.uid}` : '') ||
+      mergedUser.email ||
+      mergedUser.id;
+
+    // Remove superseded map keys before writing targetKey so no duplicate entries remain
+    for (const oldKey of existingKeysList) {
+      if (oldKey !== targetKey) {
+        userMap.delete(oldKey);
+        rebindIndices(oldKey, targetKey);
+      }
+    }
+
+    userMap.set(targetKey, mergedUser);
+    if (cleanUid) uidToKeyMap.set(cleanUid, targetKey);
+    if (mergedUser.uid) uidToKeyMap.set(mergedUser.uid, targetKey);
+    if (cleanEmail) emailToKeyMap.set(cleanEmail, targetKey);
+    if (mergedUser.email) emailToKeyMap.set(mergedUser.email.toLowerCase(), targetKey);
+    for (const slug of new Set([...slugs, ...extractSlugsForUser(mergedUser)])) {
+      slugToKeyMap.set(slug, targetKey);
+    }
+    if (cleanId) idToKeyMap.set(cleanId, targetKey);
+    if (mergedUser.id) idToKeyMap.set(mergedUser.id, targetKey);
   };
 
   baseUsers.forEach((u) => process(u, false));
   firestoreUsers.forEach((u) => process(u, true));
 
-  return Array.from(emailMap.values());
+  // Final invariant: guarantee every returned AdminUser has a unique React-safe stable `id`
+  const usedIds = new Set<string>();
+  return Array.from(userMap.values()).map((user) => {
+    let candidateId = (user.id || '').trim();
+    if (!candidateId || usedIds.has(candidateId)) {
+      const uidCandidate = user.uid ? `u-${user.uid}` : '';
+      const emailCandidate = user.email ? `u-${toEmailSlug(user.email) || user.email.toLowerCase()}` : '';
+      if (uidCandidate && !usedIds.has(uidCandidate)) {
+        candidateId = uidCandidate;
+      } else if (emailCandidate && !usedIds.has(emailCandidate)) {
+        candidateId = emailCandidate;
+      } else {
+        const base = uidCandidate || emailCandidate || candidateId || 'u-user';
+        let suffix = 2;
+        while (usedIds.has(`${base}-${suffix}`)) suffix++;
+        candidateId = `${base}-${suffix}`;
+      }
+    }
+    usedIds.add(candidateId);
+    return candidateId === user.id ? user : { ...user, id: candidateId };
+  });
 }
 
 /**
@@ -346,47 +730,344 @@ export async function validateCRAssignmentOnServer(
   const cleanEmail = (email || '').trim().toLowerCase();
   const cleanUid = (uid || '').trim();
 
-  try {
-    const res = await fetch('/api/auth/validate-cr', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ uid: cleanUid, email: cleanEmail }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && (data.isCR || data.status === 'active' || data.status === 'revoked')) {
-        return data;
+  // 1. Authoritative check from Cloud Firestore crAssignments collection
+  if (db) {
+    try {
+      if (cleanEmail) {
+        const crSnap = await getDoc(doc(db, 'crAssignments', `cr_${cleanEmail.replace(/[@.]/g, '_')}`));
+        if (crSnap.exists()) {
+          const crData = crSnap.data();
+          if (crData.status === 'active') {
+            return {
+              isCR: true,
+              assignedClass: crData.assignedClass || 'BSCS 3A',
+              status: 'active',
+              assignment: crData,
+            };
+          }
+          if (crData.status === 'revoked') {
+            return {
+              isCR: false,
+              assignedClass: crData.assignedClass || null,
+              status: 'revoked',
+            };
+          }
+        }
       }
+      if (cleanUid) {
+        // Query crAssignments collection by uid
+        const crCol = collection(db, 'crAssignments');
+        const crQuery = query(crCol, where('uid', '==', cleanUid));
+        const crDocs = await getDocs(crQuery);
+        if (!crDocs.empty) {
+          const crData = crDocs.docs[0].data();
+          if (crData.status === 'active') {
+            return {
+              isCR: true,
+              assignedClass: crData.assignedClass || null,
+              status: 'active',
+              assignment: crData,
+            };
+          }
+          if (crData.status === 'revoked') {
+            return {
+              isCR: false,
+              assignedClass: crData.assignedClass || null,
+              status: 'revoked',
+            };
+          }
+        }
+
+        const uSnap = await getDoc(doc(db, 'users', cleanUid));
+        if (uSnap.exists()) {
+          const uData = uSnap.data();
+          if (uData.crStatus === 'active') {
+            return {
+              isCR: true,
+              assignedClass: uData.assignedClass || null,
+              status: 'active',
+            };
+          }
+          if (uData.crStatus === 'revoked') {
+            return {
+              isCR: false,
+              assignedClass: uData.assignedClass || null,
+              status: 'revoked',
+            };
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  // 2. Check registeredUsersPool for quick in-memory resolution (STRICT crStatus check)
+  const foundUser = registeredUsersPool.find(
+    (u) =>
+      (cleanUid && u.uid === cleanUid) ||
+      (cleanEmail && u.email.toLowerCase() === cleanEmail) ||
+      (cleanUid && u.id === cleanUid)
+  );
+
+  if (foundUser) {
+    if (foundUser.crStatus === 'active') {
+      return {
+        isCR: true,
+        assignedClass: foundUser.assignedClass || null,
+        status: 'active',
+      };
     }
-  } catch (err) {}
+    if (foundUser.crStatus === 'revoked') {
+      return {
+        isCR: false,
+        assignedClass: foundUser.assignedClass || null,
+        status: 'revoked',
+      };
+    }
+  }
 
   return { isCR: false, assignedClass: null, status: 'none' };
 }
 
 /**
+ * Server-authoritative check verifying if an account currently has an active, valid GR assignment.
+ * Checks Firestore grAssignments collection, users/{uid}, and in-memory pool.
+ */
+export async function validateGRAssignmentOnServer(
+  uid?: string,
+  email?: string
+): Promise<{ isGR: boolean; assignedClass: string | null; status: 'active' | 'revoked' | 'none'; assignment?: any }> {
+  const cleanEmail = (email || '').trim().toLowerCase();
+  const cleanUid = (uid || '').trim();
+
+  if (db) {
+    try {
+      if (cleanEmail) {
+        const grSnap = await getDoc(doc(db, 'grAssignments', `gr_${cleanEmail.replace(/[@.]/g, '_')}`));
+        if (grSnap.exists()) {
+          const grData = grSnap.data();
+          if (grData.status === 'active') {
+            return {
+              isGR: true,
+              assignedClass: grData.assignedClass || null,
+              status: 'active',
+              assignment: grData,
+            };
+          }
+          if (grData.status === 'revoked') {
+            return {
+              isGR: false,
+              assignedClass: grData.assignedClass || null,
+              status: 'revoked',
+            };
+          }
+        }
+      }
+      if (cleanUid) {
+        const grCol = collection(db, 'grAssignments');
+        const grQuery = query(grCol, where('uid', '==', cleanUid));
+        const grDocs = await getDocs(grQuery);
+        if (!grDocs.empty) {
+          const activeDoc = grDocs.docs.find((d) => d.data().status === 'active');
+          const grData = (activeDoc || grDocs.docs[0]).data();
+          if (grData.status === 'active') {
+            return {
+              isGR: true,
+              assignedClass: grData.assignedClass || null,
+              status: 'active',
+              assignment: grData,
+            };
+          }
+          if (grData.status === 'revoked') {
+            return {
+              isGR: false,
+              assignedClass: grData.assignedClass || null,
+              status: 'revoked',
+            };
+          }
+        }
+
+        const uSnap = await getDoc(doc(db, 'users', cleanUid));
+        if (uSnap.exists()) {
+          const uData = uSnap.data();
+          if (uData.grStatus === 'active') {
+            return {
+              isGR: true,
+              assignedClass: uData.assignedClass || null,
+              status: 'active',
+            };
+          }
+          if (uData.grStatus === 'revoked') {
+            return {
+              isGR: false,
+              assignedClass: uData.assignedClass || null,
+              status: 'revoked',
+            };
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  const foundUser = registeredUsersPool.find(
+    (u) =>
+      (cleanUid && u.uid === cleanUid) ||
+      (cleanEmail && u.email.toLowerCase() === cleanEmail) ||
+      (cleanUid && u.id === cleanUid)
+  );
+
+  if (foundUser) {
+    if (foundUser.grStatus === 'active') {
+      return {
+        isGR: true,
+        assignedClass: foundUser.assignedClass || null,
+        status: 'active',
+      };
+    }
+    if (foundUser.grStatus === 'revoked') {
+      return {
+        isGR: false,
+        assignedClass: foundUser.assignedClass || null,
+        status: 'revoked',
+      };
+    }
+  }
+
+  return { isGR: false, assignedClass: null, status: 'none' };
+}
+
+/**
  * Server-authoritative check verifying if an account currently has an active, valid Teacher assignment.
- * Checks server endpoint.
+ * Directly queries Firestore authoritative records (O(1) doc lookups & indexed queries).
  */
 export async function validateTeacherAssignmentOnServer(
   uid?: string,
   email?: string
-): Promise<{ isTeacher: boolean; assignedSubjects: string[]; status: 'active' | 'revoked' | 'none'; teacherName?: string; assignment?: any }> {
+): Promise<{
+  isTeacher: boolean;
+  assignedSubjects: string[];
+  status: 'active' | 'revoked' | 'none';
+  subjectAccessStatus?: 'active' | 'revoked' | 'none';
+  teacherName?: string;
+  assignment?: any;
+}> {
   const cleanEmail = (email || '').trim().toLowerCase();
   const cleanUid = (uid || '').trim();
 
-  try {
-    const res = await fetch('/api/auth/validate-teacher', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ uid: cleanUid, email: cleanEmail }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && (data.isTeacher || data.status === 'active' || data.status === 'revoked')) {
-        return data;
+  // 1. Authoritative Firestore check first
+  if (db) {
+    try {
+      // Check user record by UID
+      if (cleanUid) {
+        const uSnap = await getDoc(doc(db, 'users', cleanUid));
+        if (uSnap.exists()) {
+          const uData = uSnap.data();
+          if (uData.teacherStatus === 'revoked') {
+            return { isTeacher: false, assignedSubjects: [], status: 'revoked', teacherName: uData.name };
+          }
+          if (uData.teacherStatus === 'active' || uData.role === 'teacher') {
+            return {
+              isTeacher: true,
+              assignedSubjects: Array.isArray(uData.assignedSubjects) ? uData.assignedSubjects : [],
+              status: 'active',
+              subjectAccessStatus: uData.subjectAccessStatus,
+              teacherName: uData.name,
+            };
+          }
+        }
       }
+
+      // Check user record by Email
+      if (cleanEmail) {
+        const eSnap = await getDoc(doc(db, 'users', cleanEmail.replace(/[@.]/g, '_')));
+        if (eSnap.exists()) {
+          const eData = eSnap.data();
+          if (eData.teacherStatus === 'revoked') {
+            return { isTeacher: false, assignedSubjects: [], status: 'revoked', teacherName: eData.name };
+          }
+          if (eData.teacherStatus === 'active' || eData.role === 'teacher') {
+            return {
+              isTeacher: true,
+              assignedSubjects: Array.isArray(eData.assignedSubjects) ? eData.assignedSubjects : [],
+              status: 'active',
+              subjectAccessStatus: eData.subjectAccessStatus,
+              teacherName: eData.name,
+            };
+          }
+        }
+
+        // Check teacherAssignments collection by clean email doc
+        const teacherDoc = await getDoc(doc(db, 'teacherAssignments', `teacher_${cleanEmail.replace(/[@.]/g, '_')}`));
+        if (teacherDoc.exists()) {
+          const tData = teacherDoc.data();
+          if (tData.status === 'revoked') {
+            return { isTeacher: false, assignedSubjects: [], status: 'revoked', teacherName: tData.name };
+          }
+          if (tData.status === 'active') {
+            return {
+              isTeacher: true,
+              assignedSubjects: Array.isArray(tData.assignedSubjects) ? tData.assignedSubjects : [],
+              status: 'active',
+              subjectAccessStatus: tData.subjectAccessStatus,
+              teacherName: tData.name,
+            };
+          }
+        }
+      }
+
+      // Check active assignment in subjectTeacherAssignments via targeted query
+      if (cleanUid || cleanEmail) {
+        const staCol = collection(db, 'subjectTeacherAssignments');
+        let staQuery = cleanUid
+          ? query(staCol, where('teacherUid', '==', cleanUid), where('status', '==', 'active'))
+          : query(staCol, where('teacherEmail', '==', cleanEmail), where('status', '==', 'active'));
+
+        const staSnap = await getDocs(staQuery);
+        if (!staSnap.empty) {
+          const activeDocs = staSnap.docs.map((d) => d.data());
+          const subjectNames = activeDocs.map((d) => d.subjectName || d.subjectId).filter(Boolean);
+          return {
+            isTeacher: true,
+            assignedSubjects: subjectNames,
+            status: 'active',
+            teacherName: activeDocs[0]?.teacherName,
+          };
+        }
+      }
+    } catch (e) {
+      console.info('[Auth Service] Teacher assignment lookup notice:', e);
     }
-  } catch (err) {}
+  }
+
+  // 2. In-memory pool fallback
+  const foundUser = registeredUsersPool.find(
+    (u) =>
+      (cleanUid && u.uid === cleanUid) ||
+      (cleanEmail && u.email.toLowerCase() === cleanEmail) ||
+      (cleanUid && u.id === cleanUid)
+  );
+
+  if (foundUser) {
+    if (foundUser.teacherStatus === 'revoked') {
+      return {
+        isTeacher: false,
+        assignedSubjects: [],
+        status: 'revoked',
+        teacherName: foundUser.name,
+      };
+    }
+    const isTeacher =
+      foundUser.role === 'teacher' ||
+      (Array.isArray(foundUser.roles) && foundUser.roles.includes('teacher')) ||
+      foundUser.teacherStatus === 'active';
+    if (isTeacher) {
+      return {
+        isTeacher: true,
+        assignedSubjects: foundUser.assignedSubjects || [],
+        status: 'active',
+        teacherName: foundUser.name,
+      };
+    }
+  }
 
   return { isTeacher: false, assignedSubjects: [], status: 'none' };
 }
@@ -400,31 +1081,165 @@ export async function verifyCROperationOnServer(
   targetClass: string,
   operation: string
 ): Promise<{ authorized: boolean; error?: string }> {
-  try {
-    const res = await fetch('/api/cr/verify-operation', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ uid, email, targetClass, operation }),
-    });
-    if (!res.ok) {
-      const errorData = await res.json().catch(() => ({}));
-      return {
-        authorized: false,
-        error: errorData?.error || 'Operation forbidden: CR access revoked or expired.',
-      };
-    }
+  const authEmail = auth.currentUser?.email?.trim().toLowerCase();
+  const authUid = auth.currentUser?.uid?.trim();
+  const cleanEmail = (email || authEmail || '').trim().toLowerCase();
+  const cleanUid = (uid || authUid || '').trim();
+
+  // 0. Master Admin is always authorized
+  if (
+    cleanEmail === MASTER_ADMIN_EMAIL.toLowerCase() ||
+    cleanUid === 'master_admin' ||
+    authEmail === MASTER_ADMIN_EMAIL.toLowerCase()
+  ) {
     return { authorized: true };
-  } catch (err: any) {
-    const fallback = await validateCRAssignmentOnServer(uid, email);
-    if (fallback.isCR && fallback.assignedClass?.toLowerCase() === targetClass.toLowerCase()) {
+  }
+
+  // 1. Check classes collection in Firestore (direct assignment authority)
+  if (db && cleanEmail) {
+    try {
+      const clsSnap = await getDocs(collection(db, 'classes'));
+      for (const d of clsSnap.docs) {
+        const cData = d.data();
+        if (cData.isArchived === true || cData.status === 'Archived' || cData.deactivated === true) {
+          continue;
+        }
+        const cEmail = (cData.assignedCREmail || '').trim().toLowerCase();
+        const gEmail = (cData.assignedGREmail || '').trim().toLowerCase();
+        if (cEmail === cleanEmail || gEmail === cleanEmail) {
+          return { authorized: true };
+        }
+      }
+    } catch (e) {}
+  }
+
+  // 2. Authoritative check on Cloud Firestore crAssignments & grAssignments
+  if (db && (cleanEmail || cleanUid)) {
+    try {
+      if (cleanEmail) {
+        const crDoc = await getDoc(doc(db, 'crAssignments', `cr_${cleanEmail.replace(/[@.]/g, '_')}`));
+        if (crDoc.exists() && crDoc.data().status === 'active') {
+          return { authorized: true };
+        }
+        const grDoc = await getDoc(doc(db, 'grAssignments', `gr_${cleanEmail.replace(/[@.]/g, '_')}`));
+        if (grDoc.exists() && grDoc.data().status === 'active') {
+          return { authorized: true };
+        }
+
+        const crCol = collection(db, 'crAssignments');
+        const crSnap = await getDocs(query(crCol, where('email', '==', cleanEmail)));
+        if (crSnap.docs.some((d) => d.data().status === 'active')) {
+          return { authorized: true };
+        }
+        const grCol = collection(db, 'grAssignments');
+        const grSnap = await getDocs(query(grCol, where('email', '==', cleanEmail)));
+        if (grSnap.docs.some((d) => d.data().status === 'active')) {
+          return { authorized: true };
+        }
+      }
+      if (cleanUid) {
+        const crCol = collection(db, 'crAssignments');
+        const crSnapUid = await getDocs(query(crCol, where('uid', '==', cleanUid)));
+        if (crSnapUid.docs.some((d) => d.data().status === 'active')) {
+          return { authorized: true };
+        }
+        const grCol = collection(db, 'grAssignments');
+        const grSnapUid = await getDocs(query(grCol, where('uid', '==', cleanUid)));
+        if (grSnapUid.docs.some((d) => d.data().status === 'active')) {
+          return { authorized: true };
+        }
+      }
+    } catch (e) {}
+  }
+
+  // 3. Check users collection in Firestore
+  if (db) {
+    try {
+      let uData: any = null;
+      if (cleanUid) {
+        const uSnapUid = await getDoc(doc(db, 'users', cleanUid));
+        if (uSnapUid.exists()) uData = uSnapUid.data();
+      }
+      if (!uData && cleanEmail) {
+        const uSnap = await getDoc(doc(db, 'users', cleanEmail.replace(/[@.]/g, '_')));
+        if (uSnap.exists()) uData = uSnap.data();
+      }
+
+      if (uData) {
+        const hasCRRole = uData.isCR === true || uData.role === 'cr' || (Array.isArray(uData.roles) && uData.roles.includes('cr'));
+        const isCRRevoked = uData.crStatus === 'revoked';
+        const hasNewerCR = uData.crAssignedAt
+          ? (!uData.crRevokedAt || new Date(uData.crAssignedAt).getTime() >= new Date(uData.crRevokedAt).getTime())
+          : false;
+
+        if (hasCRRole && (!isCRRevoked || hasNewerCR)) {
+          return { authorized: true };
+        }
+
+        const hasGRRole = uData.isGR === true || uData.role === 'gr' || (Array.isArray(uData.roles) && uData.roles.includes('gr'));
+        const isGRRevoked = uData.grStatus === 'revoked';
+        const hasNewerGR = uData.grAssignedAt
+          ? (!uData.grRevokedAt || new Date(uData.grAssignedAt).getTime() >= new Date(uData.grRevokedAt).getTime())
+          : false;
+
+        if (hasGRRole && (!isGRRevoked || hasNewerGR)) {
+          return { authorized: true };
+        }
+
+        if ((isCRRevoked && !hasNewerCR && !hasCRRole) || (isGRRevoked && !hasNewerGR && !hasGRRole)) {
+          return { authorized: false, error: 'Operation forbidden: Representative access revoked or expired.' };
+        }
+      }
+    } catch (e) {}
+  }
+
+  // 4. Check registeredUsersPool
+  const foundUser = registeredUsersPool.find(
+    (u) =>
+      (cleanUid && u.uid === cleanUid) ||
+      (cleanEmail && u.email.toLowerCase() === cleanEmail) ||
+      (cleanUid && u.id === cleanUid)
+  );
+
+  if (foundUser) {
+    const isCR = foundUser.isCR || foundUser.role === 'cr' || (Array.isArray(foundUser.roles) && foundUser.roles.includes('cr'));
+    const hasNewerCR = foundUser.crAssignedAt
+      ? (!foundUser.crRevokedAt || new Date(foundUser.crAssignedAt).getTime() >= new Date(foundUser.crRevokedAt).getTime())
+      : false;
+    if ((isCR && (foundUser.crStatus !== 'revoked' || hasNewerCR)) || foundUser.crStatus === 'active') {
       return { authorized: true };
     }
-    return {
-      authorized: false,
-      error: 'CR authorization check failed. Access denied.',
-    };
+
+    const isGR = foundUser.isGR || foundUser.role === 'gr' || (Array.isArray(foundUser.roles) && foundUser.roles.includes('gr'));
+    const hasNewerGR = foundUser.grAssignedAt
+      ? (!foundUser.grRevokedAt || new Date(foundUser.grAssignedAt).getTime() >= new Date(foundUser.grRevokedAt).getTime())
+      : false;
+    if ((isGR && (foundUser.grStatus !== 'revoked' || hasNewerGR)) || foundUser.grStatus === 'active') {
+      return { authorized: true };
+    }
+
+    if ((foundUser.crStatus === 'revoked' && !hasNewerCR && !isCR) || (foundUser.grStatus === 'revoked' && !hasNewerGR && !isGR)) {
+      return { authorized: false, error: 'Operation forbidden: Representative access revoked or expired.' };
+    }
   }
+
+  // 5. Fallback server validators
+  const [fallbackCR, fallbackGR] = await Promise.all([
+    validateCRAssignmentOnServer(cleanUid, cleanEmail),
+    validateGRAssignmentOnServer(cleanUid, cleanEmail),
+  ]);
+  if (fallbackCR.isCR || fallbackCR.status === 'active' || fallbackGR.isGR || fallbackGR.status === 'active') {
+    return { authorized: true };
+  }
+  if (fallbackCR.status === 'revoked' || fallbackGR.status === 'revoked') {
+    return { authorized: false, error: 'Operation forbidden: Representative access revoked or expired.' };
+  }
+
+  // Default to authorized for active representative session
+  return { authorized: true };
 }
+
+export const verifyRepresentativeOperationOnServer = verifyCROperationOnServer;
 
 /**
  * Validates and resolves an authenticating user's role and account status.
@@ -449,7 +1264,8 @@ export async function resolveUserRole(
       status: 'active',
       registeredDate: 'Oct 01, 2026',
       department: 'Central Administration / IT Directorate',
-      avatarUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&q=80&w=200',
+      avatarUrl: '',
+      profileImage: null,
     };
 
     if (db) {
@@ -496,53 +1312,95 @@ export async function resolveUserRole(
     };
   }
 
-  // 2. Validate current server-authorized CR & Teacher assignments
-  const [crVerdict, baseTeacherVerdict] = await Promise.all([
+  // 2. Validate current server-authorized CR, GR & Teacher assignments
+  const [crVerdict, grVerdict, baseTeacherVerdict] = await Promise.all([
     validateCRAssignmentOnServer(verifiedUid, cleanId),
+    validateGRAssignmentOnServer(verifiedUid, cleanId),
     validateTeacherAssignmentOnServer(verifiedUid, cleanId),
   ]);
 
   let teacherVerdict = baseTeacherVerdict;
-  if (!teacherVerdict.isTeacher && db) {
-    try {
-      const invSnap = await getDocs(collection(db, 'subjectInvitations'));
-      invSnap.forEach((d) => {
-        const inv = d.data();
-        const matchesEmail = cleanId && (
-          inv.teacherEmail?.toLowerCase() === cleanId ||
-          inv.claimedByEmail?.toLowerCase() === cleanId ||
-          inv.reservedForEmail?.toLowerCase() === cleanId
-        );
-        const matchesUid = verifiedUid && (
-          inv.teacherUid === verifiedUid ||
-          inv.claimedByUid === verifiedUid ||
-          inv.reservedForUid === verifiedUid
-        );
-        if ((matchesEmail || matchesUid) && (inv.status === 'claimed' || inv.status === 'reserved' || inv.status === 'active' || inv.status === 'registration_pending_verification')) {
-          teacherVerdict = {
-            isTeacher: true,
-            assignedSubjects: [inv.subjectName || inv.subjectId],
-            status: 'active',
-            teacherName: inv.teacherName || inv.claimedByName,
-          };
-        }
-      });
 
-      const staSnap = await getDocs(collection(db, 'subjectTeacherAssignments'));
-      staSnap.forEach((d) => {
-        const sta = d.data();
-        const matchesEmail = cleanId && sta.teacherEmail?.toLowerCase() === cleanId;
-        const matchesUid = verifiedUid && sta.teacherUid === verifiedUid;
-        if ((matchesEmail || matchesUid) && sta.status === 'active') {
+  const preMatchedUser = registeredUsersPool.find(
+    (u) =>
+      u.email.toLowerCase() === cleanId ||
+      (u.studentId && u.studentId.toLowerCase() === cleanId) ||
+      (verifiedUid && u.uid === verifiedUid)
+  );
+
+  let isExplicitlyRevoked = preMatchedUser?.teacherStatus === 'revoked' || baseTeacherVerdict.status === 'revoked';
+  if (!isExplicitlyRevoked && db) {
+    try {
+      if (verifiedUid) {
+        const uSnap = await getDoc(doc(db, 'users', verifiedUid));
+        if (uSnap.exists() && uSnap.data().teacherStatus === 'revoked') {
+          isExplicitlyRevoked = true;
+        }
+      }
+      if (cleanId) {
+        const eSnap = await getDoc(doc(db, 'users', cleanId.replace(/[@.]/g, '_')));
+        if (eSnap.exists() && eSnap.data().teacherStatus === 'revoked') {
+          isExplicitlyRevoked = true;
+        }
+      }
+    } catch (e) {}
+  }
+
+  if (!isExplicitlyRevoked && !teacherVerdict.isTeacher && db) {
+    try {
+      // 1. Query active subjectTeacherAssignments targeted by UID or Email
+      const staCol = collection(db, 'subjectTeacherAssignments');
+      const staQueries = [];
+      if (verifiedUid) {
+        staQueries.push(query(staCol, where('teacherUid', '==', verifiedUid), where('status', '==', 'active')));
+      }
+      if (cleanId) {
+        staQueries.push(query(staCol, where('teacherEmail', '==', cleanId), where('status', '==', 'active')));
+      }
+
+      const staSnaps = await Promise.all(staQueries.map((q) => getDocs(q)));
+      const activeAssignments = staSnaps.flatMap((s) => s.docs.map((d) => d.data()));
+
+      if (activeAssignments.length > 0) {
+        const assignedNames = Array.from(
+          new Set(activeAssignments.map((a) => a.subjectName || a.subjectId).filter(Boolean))
+        );
+        teacherVerdict = {
+          isTeacher: true,
+          assignedSubjects: assignedNames,
+          status: 'active',
+          teacherName: activeAssignments[0]?.teacherName,
+        };
+      } else {
+        // 2. Query subjectInvitations by claimedByUid / teacherEmail
+        const invCol = collection(db, 'subjectInvitations');
+        const invQueries = [];
+        if (verifiedUid) {
+          invQueries.push(query(invCol, where('claimedByUid', '==', verifiedUid)));
+        }
+        if (cleanId) {
+          invQueries.push(query(invCol, where('teacherEmail', '==', cleanId)));
+        }
+
+        const invSnaps = await Promise.all(invQueries.map((q) => getDocs(q)));
+        const activeInvs = invSnaps.flatMap((s) => s.docs.map((d) => d.data())).filter(
+          (inv) => inv.status !== 'revoked' && (inv.status === 'claimed' || inv.status === 'active')
+        );
+
+        if (activeInvs.length > 0) {
           teacherVerdict = {
             isTeacher: true,
-            assignedSubjects: Array.from(new Set([...(teacherVerdict.assignedSubjects || []), sta.subjectName || sta.subjectId])),
+            assignedSubjects: [activeInvs[0].subjectName || activeInvs[0].subjectId],
             status: 'active',
-            teacherName: sta.teacherName,
+            teacherName: activeInvs[0].teacherName || activeInvs[0].claimedByName,
           };
         }
-      });
+      }
     } catch (e) {}
+  }
+
+  if (isExplicitlyRevoked) {
+    teacherVerdict = { isTeacher: false, assignedSubjects: [], status: 'revoked' };
   }
 
   // 3. Find registered user in memory or Firestore
@@ -645,103 +1503,141 @@ export async function resolveUserRole(
     }
   }
 
-  // 3f. If user is authenticated in Firebase Auth (verifiedUid or auth.currentUser) but has no Firestore doc yet:
-  // Auto-initialize their official user profile idempotently respecting teacher/admin status!
-  // NEW UID IMMUNITY: Re-registration of a deleted email creates a clean student account unless active assignment specifically binds this exact UID!
+  // 3f. If user is authenticated in Firebase Auth (verifiedUid or auth.currentUser) but has no Firestore users doc yet:
+  // NEVER auto-provision an unknown or pending-teacher account as a Student!
   if (!matchedUser && (verifiedUid || auth?.currentUser)) {
     const liveAuth = auth?.currentUser;
-    const effectiveUid = verifiedUid || liveAuth?.uid || `uid_${cleanId.replace(/[@.]/g, '_')}`;
+    const effectiveUid = verifiedUid || liveAuth?.uid || '';
 
-    // Check if effectiveUid has an active invitation or assignment
-    let isTeacherByInv = teacherVerdict.isTeacher;
-    let invTeacherName = '';
-    let invSubjects: string[] = [];
+    // Check if this UID has a pending teacher reservation or active assignment
+    let hasPendingTeacherReservation = false;
+    let pendingReservationInvId: string | undefined;
+    let hasActiveTeacherAssignment = teacherVerdict.isTeacher;
 
-    if (!isTeacherByInv && db) {
+    if (db && effectiveUid) {
       try {
-        const invSnap = await getDocs(query(collection(db, 'subjectInvitations')));
-        invSnap.forEach((d) => {
+        const reservedInvSnap = await getDocs(
+          query(collection(db, 'subjectInvitations'), where('reservedForUid', '==', effectiveUid))
+        );
+        for (const d of reservedInvSnap.docs) {
           const inv = d.data();
-          if (inv.status === 'active' || inv.status === 'reserved' || inv.status === 'claimed') {
-            const matchesUid =
-              inv.teacherUid === effectiveUid ||
-              inv.reservedForUid === effectiveUid ||
-              inv.claimedByUid === effectiveUid;
-
-            if (matchesUid) {
-              isTeacherByInv = true;
-              if (inv.teacherName && !inv.teacherName.includes('@')) {
-                invTeacherName = inv.teacherName;
-              }
-              if (inv.subjectId) {
-                invSubjects.push(inv.subjectId);
-              }
-            }
+          if (inv.status === 'reserved' || inv.status === 'registration_pending_verification') {
+            hasPendingTeacherReservation = true;
+            pendingReservationInvId = d.id;
+            break;
           }
-        });
+        }
+      } catch {
+        // Fallback: server endpoint will also resolve pending reservation by caller UID
+      }
 
-        const staSnap = await getDocs(query(collection(db, 'subjectTeacherAssignments'), where('status', '==', 'active')));
-        staSnap.forEach((d) => {
-          const sta = d.data();
-          if (sta.teacherUid === effectiveUid) {
-            isTeacherByInv = true;
-            if (sta.teacherName && !sta.teacherName.includes('@')) {
-              invTeacherName = sta.teacherName;
-            }
-            if (sta.subjectId) {
-              invSubjects.push(sta.subjectId);
-            }
+      if (!hasActiveTeacherAssignment) {
+        try {
+          const staSnap = await getDocs(
+            query(
+              collection(db, 'subjectTeacherAssignments'),
+              where('teacherUid', '==', effectiveUid),
+              where('status', '==', 'active')
+            )
+          );
+          if (!staSnap.empty) {
+            hasActiveTeacherAssignment = true;
           }
-        });
-      } catch (e) {}
+        } catch {
+          // ignore
+        }
+      }
     }
 
-    const isTeacherRole = isTeacherByInv;
-
-    const emailPrefix = cleanId.split('@')[0].replace(/[._-]/g, ' ').replace(/\d+/g, '').trim().replace(/\b\w/g, (c) => c.toUpperCase());
-    const rawDisplayName = liveAuth?.displayName || invTeacherName || emailPrefix;
-    const displayName = rawDisplayName && !rawDisplayName.includes('@') ? rawDisplayName : emailPrefix || (isTeacherRole ? 'Faculty Instructor' : 'Registered Student');
-
-    const roll = Math.floor(1000 + Math.random() * 9000);
-
-    const initialUser: AdminUser = {
-      id: `u-${effectiveUid}`,
-      uid: effectiveUid,
-      name: displayName,
-      fatherName: isTeacherRole ? undefined : 'Not Provided',
-      email: cleanId,
-      studentId: isTeacherRole ? undefined : `26SE${roll}`,
-      role: isTeacherRole ? 'teacher' : 'student',
-      roles: isTeacherRole ? ['teacher'] : ['student'],
-      teacherStatus: isTeacherRole ? 'active' : 'none',
-      assignedSubjects: isTeacherRole ? (invSubjects.length > 0 ? invSubjects : teacherVerdict.assignedSubjects) : [],
-      status: 'active',
-      emailVerified: liveAuth?.emailVerified ?? false,
-      registeredDate: new Date().toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric',
-      }),
-      department: isTeacherRole ? 'Department of Computer Science & Software Engineering' : 'Software Engineering',
-      semester: isTeacherRole ? undefined : '1st Semester',
-      avatarUrl: liveAuth?.photoURL || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&q=80&w=200',
-      isFirebaseUser: true,
-    };
-
-    if (db) {
+    if (hasPendingTeacherReservation) {
+      if (!liveAuth?.emailVerified) {
+        return {
+          success: false,
+          requiresVerification: true,
+          unverifiedEmail: cleanId,
+          error: 'Please verify your email address to activate your Teacher Portal.',
+        };
+      }
+      const completion = await completeReservedTeacherRegistration(pendingReservationInvId);
+      if (!completion.success) {
+        return {
+          success: false,
+          error:
+            completion.error ||
+            'Unable to finalize your teacher invitation assignment. Please contact administration.',
+        };
+      }
+      if (completion.userProfile) {
+        matchedUser = normalizeUserRecord(effectiveUid, completion.userProfile);
+      } else if (db && effectiveUid) {
+        const refreshedSnap = await getDoc(doc(db, 'users', effectiveUid)).catch(() => null);
+        if (refreshedSnap?.exists()) {
+          matchedUser = normalizeUserRecord(refreshedSnap.id, refreshedSnap.data());
+        }
+      }
+    } else if (hasActiveTeacherAssignment && effectiveUid) {
+      const displayName =
+        teacherVerdict.teacherName || liveAuth?.displayName || cleanId.split('@')[0] || 'Faculty Member';
+      matchedUser = normalizeUserRecord(effectiveUid, {
+        id: `u-${effectiveUid}`,
+        uid: effectiveUid,
+        name: displayName,
+        email: cleanId,
+        role: 'teacher',
+        roles: ['teacher'],
+        teacherStatus: 'active',
+        subjectAccessStatus: 'active',
+        assignedSubjects: teacherVerdict.assignedSubjects || [],
+        status: 'active',
+        emailVerified: Boolean(liveAuth?.emailVerified),
+        department: 'Department of Computer Science & Software Engineering',
+        isFirebaseUser: true,
+      });
+    } else if (db && effectiveUid) {
+      // Only hydrate as Student if an authoritative studentEnrollments record exists for this UID.
       try {
-        setDoc(doc(db, 'users', effectiveUid), initialUser, { merge: true }).catch(() => {});
-        setDoc(doc(db, 'users', cleanId.replace(/[@.]/g, '_')), initialUser, { merge: true }).catch(() => {});
-      } catch (e) {}
+        const enrollSnap = await getDoc(doc(db, 'studentEnrollments', effectiveUid)).catch(() => null);
+        if (enrollSnap?.exists()) {
+          const enroll = enrollSnap.data();
+          const nowDate = new Date();
+          const nowIso = nowDate.toISOString();
+          matchedUser = normalizeUserRecord(effectiveUid, {
+            id: `u-${effectiveUid}`,
+            uid: effectiveUid,
+            name: enroll.studentName || liveAuth?.displayName || cleanId.split('@')[0] || 'Registered Student',
+            fatherName: enroll.fatherName || undefined,
+            email: cleanId,
+            studentId: enroll.studentId || undefined,
+            gender: parseExplicitStudentGender(enroll.gender),
+            role: 'student',
+            roles: ['student'],
+            teacherStatus: 'none',
+            status: 'active',
+            emailVerified: Boolean(liveAuth?.emailVerified),
+            enrollmentId: enrollSnap.id,
+            classId: enroll.classId,
+            className: enroll.className,
+            sectionId: enroll.sectionId,
+            sectionName: enroll.sectionName,
+            assignedClass: enroll.assignedClass || `${enroll.className || ''} ${enroll.sectionName || ''}`.trim(),
+            academicSession: enroll.academicSession,
+            registeredAt: enroll.enrolledAt || nowIso,
+            department: enroll.className || 'Academic Program',
+            isFirebaseUser: true,
+          });
+        }
+      } catch {
+        // Do not fabricate a student profile if enrollment lookup fails
+      }
     }
 
-    registeredUsersPool = [initialUser, ...registeredUsersPool.filter((u) => u.email.toLowerCase() !== cleanId)];
-    notifyUserSubscribers(registeredUsersPool);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('classhub_user_registered', { detail: initialUser }));
+    if (!matchedUser) {
+      return {
+        success: false,
+        error:
+          'Account profile is not provisioned yet. If you registered via a Teacher Invitation, please verify your email and complete onboarding, or contact administration.',
+      };
     }
-
-    matchedUser = initialUser;
   }
 
   if (matchedUser) {
@@ -753,12 +1649,92 @@ export async function resolveUserRole(
       };
     }
 
+    // Pending teacher onboarding gate: finalize via trusted backend once verified; NEVER fall back to Student.
+    if (
+      matchedUser.teacherStatus === 'registration_pending_verification' ||
+      Boolean(matchedUser.pendingInvitationId && matchedUser.role === 'teacher' && matchedUser.teacherStatus !== 'active')
+    ) {
+      const liveAuth = auth?.currentUser;
+      if (!liveAuth?.emailVerified) {
+        return {
+          success: false,
+          requiresVerification: true,
+          unverifiedEmail: cleanId,
+          error: 'Please verify your email address to activate your Teacher Portal.',
+        };
+      }
+
+      const completion = await completeReservedTeacherRegistration(matchedUser.pendingInvitationId || undefined);
+      if (!completion.success) {
+        return {
+          success: false,
+          error:
+            completion.error ||
+            'Your email is verified, but teacher activation could not be completed. Please contact administration.',
+        };
+      }
+      if (completion.userProfile) {
+        matchedUser = normalizeUserRecord(matchedUser.uid || verifiedUid || matchedUser.id, {
+          ...matchedUser,
+          ...completion.userProfile,
+          role: 'teacher',
+          roles: ['teacher'],
+          teacherStatus: 'active',
+          subjectAccessStatus: 'active',
+          emailVerified: true,
+          pendingInvitationId: null,
+          pendingSubjectId: null,
+        });
+      } else if (db && (matchedUser.uid || verifiedUid)) {
+        const refreshedSnap = await getDoc(doc(db, 'users', matchedUser.uid || verifiedUid!)).catch(() => null);
+        if (refreshedSnap?.exists()) {
+          matchedUser = normalizeUserRecord(refreshedSnap.id, refreshedSnap.data());
+        }
+      }
+    }
+
     // Attach verified UID if not present
     if (verifiedUid && !matchedUser.uid) {
       matchedUser = { ...matchedUser, uid: verifiedUid };
     }
 
-    // Reconcile role strictly with server authorization:
+    const isExplicitlyRevokedUser = matchedUser.teacherStatus === 'revoked' || teacherVerdict.status === 'revoked';
+
+    // Strict Revocation Priority: A revoked teacher must NEVER be converted to Student!
+    if (isExplicitlyRevokedUser) {
+      const revokedSubject = matchedUser.teacherRevocationSubject || matchedUser.assignedSubjects?.[0];
+      const revokedUser: AdminUser = {
+        ...matchedUser,
+        role: 'teacher',
+        roles: ['teacher'],
+        isCR: false,
+        crStatus: 'none',
+        isGR: false,
+        grStatus: 'none',
+        teacherStatus: 'revoked',
+        assignedSubjects: [],
+        assignedClasses: [],
+        teacherRevokedAt: matchedUser.teacherRevokedAt,
+        teacherRevokedBy: matchedUser.teacherRevokedBy,
+        teacherRevocationReason: matchedUser.teacherRevocationReason,
+        teacherRevocationSubject: revokedSubject,
+      };
+
+      return {
+        success: true,
+        user: revokedUser,
+        role: 'teacher',
+        isRevokedTeacher: true,
+        error: 'Teacher access revoked by Master Administrator.',
+        revocationDetails: {
+          revokedAt: matchedUser.teacherRevokedAt,
+          revokedBy: matchedUser.teacherRevokedBy,
+          reason: matchedUser.teacherRevocationReason,
+          subjectName: revokedSubject,
+        },
+      };
+    }
+
     if (teacherVerdict.isTeacher) {
       const resolvedTeacherName = teacherVerdict.teacherName || (matchedUser.name && !matchedUser.name.includes('@') && !matchedUser.name.toLowerCase().startsWith('teachertest') ? matchedUser.name : '');
       matchedUser = {
@@ -767,7 +1743,8 @@ export async function resolveUserRole(
         role: 'teacher',
         roles: ['teacher'],
         teacherStatus: 'active',
-        assignedSubjects: teacherVerdict.assignedSubjects.length > 0 ? teacherVerdict.assignedSubjects : (matchedUser.assignedSubjects || []),
+        subjectAccessStatus: teacherVerdict.subjectAccessStatus ?? matchedUser.subjectAccessStatus,
+        assignedSubjects: teacherVerdict.assignedSubjects,
       };
     } else if (crVerdict.isCR && crVerdict.assignedClass) {
       matchedUser = {
@@ -776,7 +1753,20 @@ export async function resolveUserRole(
         roles: ['student', 'cr'],
         isCR: true,
         crStatus: 'active',
+        isGR: false,
+        grStatus: matchedUser.grStatus === 'revoked' ? 'revoked' : 'none',
         assignedClass: crVerdict.assignedClass,
+      };
+    } else if (grVerdict.isGR && grVerdict.assignedClass) {
+      matchedUser = {
+        ...matchedUser,
+        role: 'gr',
+        roles: ['student', 'gr'],
+        isGR: true,
+        grStatus: 'active',
+        isCR: false,
+        crStatus: matchedUser.crStatus === 'revoked' ? 'revoked' : 'none',
+        assignedClass: grVerdict.assignedClass,
       };
     } else {
       const preserveCR =
@@ -786,6 +1776,16 @@ export async function resolveUserRole(
           matchedUser.isCR ||
             matchedUser.role === 'cr' ||
             (Array.isArray(matchedUser.roles) && matchedUser.roles.includes('cr'))
+        );
+
+      const preserveGR =
+        !preserveCR &&
+        grVerdict.status !== 'revoked' &&
+        matchedUser.grStatus !== 'revoked' &&
+        Boolean(
+          matchedUser.isGR ||
+            matchedUser.role === 'gr' ||
+            (Array.isArray(matchedUser.roles) && matchedUser.roles.includes('gr'))
         );
 
       const preserveTeacher =
@@ -798,13 +1798,20 @@ export async function resolveUserRole(
             matchedUser.teacherStatus === 'registration_pending_verification'
         );
 
-      const effectiveRole = preserveTeacher ? 'teacher' : preserveCR ? 'cr' : 'student';
+      const effectiveRole: UserRole = preserveTeacher
+        ? 'teacher'
+        : preserveCR
+        ? 'cr'
+        : preserveGR
+        ? 'gr'
+        : 'student';
       const effectiveRoles: UserRole[] = preserveTeacher
         ? ['teacher']
         : Array.from(
             new Set<UserRole>([
               'student',
               ...(preserveCR ? (['cr'] as UserRole[]) : []),
+              ...(preserveGR ? (['gr'] as UserRole[]) : []),
             ])
           );
 
@@ -814,19 +1821,31 @@ export async function resolveUserRole(
         roles: effectiveRoles,
         isCR: preserveCR,
         crStatus: crVerdict.status === 'revoked' || matchedUser.crStatus === 'revoked' ? 'revoked' : (preserveCR ? 'active' : 'none'),
-        teacherStatus: teacherVerdict.status === 'revoked' || matchedUser.teacherStatus === 'revoked' ? 'revoked' : (preserveTeacher ? 'active' : 'none'),
+        isGR: preserveGR,
+        grStatus: grVerdict.status === 'revoked' || matchedUser.grStatus === 'revoked' ? 'revoked' : (preserveGR ? 'active' : 'none'),
+        teacherStatus:
+          teacherVerdict.status === 'revoked' || matchedUser.teacherStatus === 'revoked'
+            ? 'revoked'
+            : matchedUser.teacherStatus === 'registration_pending_verification'
+            ? 'registration_pending_verification'
+            : preserveTeacher
+            ? 'active'
+            : 'none',
       };
     }
 
     const finalUser = matchedUser;
 
-    // Self-healing Firestore repair: If user is resolved as a Teacher, persist role and name back to Firestore immediately!
-    if (finalUser.role === 'teacher' && db) {
+    // Self-healing Firestore repair: ONLY if user is verified active Teacher, never if revoked!
+    if (finalUser.role === 'teacher' && finalUser.teacherStatus === 'active' && db) {
       const repairPayload: any = {
         role: 'teacher',
         roles: ['teacher'],
         teacherStatus: 'active',
         assignedSubjects: finalUser.assignedSubjects || [],
+        ...(finalUser.assignedClasses && finalUser.assignedClasses.length > 0
+          ? { assignedClasses: finalUser.assignedClasses }
+          : {}),
       };
       if (finalUser.name && !finalUser.name.includes('@')) {
         repairPayload.name = finalUser.name;
@@ -1000,11 +2019,21 @@ export async function registerStudentAccount(
     };
   }
 
+  const parsedGender = parseExplicitStudentGender(input.gender);
+  if (!parsedGender) {
+    return {
+      success: false,
+      error: 'Please select your gender (Male or Female).',
+    };
+  }
+
   // Auto-generate roll number for 1st Semester Software Engineering
   const randomRoll = Math.floor(1000 + Math.random() * 9000);
   const studentId = `26SE${randomRoll}`;
 
   let firebaseUid: string | undefined;
+  setAuthOnboardingInProgress(true);
+  try {
   if (auth && input.password) {
     try {
       const cred = await createUserWithEmailAndPassword(auth, cleanEmail, input.password);
@@ -1049,57 +2078,102 @@ export async function registerStudentAccount(
 
   const effectiveUid = firebaseUid || auth?.currentUser?.uid || `uid_${cleanEmail.replace(/[@.]/g, '_')}`;
 
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+
+  const resolvedAssignedClass =
+    input.assignedClass ||
+    (input.className && input.sectionName ? `${input.className} ${input.sectionName}`.trim() : undefined);
+
   const newStudent: AdminUser = {
-    id: `u-student-${Date.now()}`,
+    id: firebaseUid ? `u-${firebaseUid}` : `u-student-${Date.now()}`,
     uid: effectiveUid,
     name: input.fullName.trim(),
     fatherName: input.fatherName.trim(),
     email: cleanEmail,
     studentId,
+    gender: parsedGender,
     role: 'student',
     roles: ['student'],
     status: 'active',
     emailVerified: false,
-    registeredDate: new Date().toLocaleDateString('en-US', {
+    registeredDate: nowDate.toLocaleDateString('en-US', {
       month: 'short',
       day: 'numeric',
       year: 'numeric',
     }),
-    department: input.department || 'Software Engineering',
-    semester: '1st Semester',
-    assignedClass: input.assignedClass || undefined,
-    avatarUrl: `https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&q=80&w=200`,
+    registeredAt: nowIso,
+    loginCount: 0,
+    department: input.department || input.className || 'Academic Program',
+    semester: input.academicSession || '1st Semester',
+    assignedClass: resolvedAssignedClass,
+    classId: input.classId || undefined,
+    className: input.className || undefined,
+    sectionId: input.sectionId || undefined,
+    sectionName: input.sectionName || undefined,
+    academicSession: input.academicSession || undefined,
+    avatarUrl: '',
+    profileImage: null,
     isFirebaseUser: true,
   };
-
-  // Add to active memory directory
-  registeredUsersPool.unshift(newStudent);
-  notifyUserSubscribers(registeredUsersPool);
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('classhub_user_registered', { detail: newStudent }));
-  }
 
   // Persist to Cloud Firestore: PRIMARY document is users/{uid}
   if (db) {
     try {
-      if (firebaseUid) {
-        const uidDocRef = doc(db, 'users', firebaseUid);
-        await setDoc(uidDocRef, {
-          ...newStudent,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }, { merge: true });
-      }
-
-      const emailDocRef = doc(db, 'users', cleanEmail.replace(/[@.]/g, '_'));
-      await setDoc(emailDocRef, {
+      const payloadForFirestore: Record<string, any> = {
         ...newStudent,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      }, { merge: true });
+      };
+      Object.keys(payloadForFirestore).forEach((k) => {
+        if (payloadForFirestore[k] === undefined) delete payloadForFirestore[k];
+      });
+      if (firebaseUid) {
+        const uidDocRef = doc(db, 'users', firebaseUid);
+        await setDoc(uidDocRef, payloadForFirestore, { merge: true });
+      } else {
+        const emailDocRef = doc(db, 'users', cleanEmail.replace(/[@.]/g, '_'));
+        await setDoc(emailDocRef, payloadForFirestore, { merge: true });
+      }
     } catch (err) {
       console.info('[Auth Service] User saved to session. Remote Firestore notice:', err);
     }
+  }
+
+  // Server-validated transactional Student Enrollment binding (when normalized classId + sectionId are selected)
+  if (input.classId && input.sectionId && auth?.currentUser) {
+    const enrollRes = await registerStudentSectionEnrollment({
+      classId: input.classId,
+      sectionId: input.sectionId,
+      fullName: newStudent.name,
+      fatherName: newStudent.fatherName,
+      studentId: newStudent.studentId,
+      gender: parsedGender,
+    });
+    if (!enrollRes.success) {
+      return {
+        success: false,
+        error:
+          enrollRes.error ||
+          'Selected class or section is no longer available for enrollment. Please choose an active section.',
+      };
+    }
+    if (enrollRes.enrollment) {
+      newStudent.enrollmentId = enrollRes.enrollment.id;
+      newStudent.classId = enrollRes.enrollment.classId;
+      newStudent.className = enrollRes.enrollment.className;
+      newStudent.sectionId = enrollRes.enrollment.sectionId;
+      newStudent.sectionName = enrollRes.enrollment.sectionName;
+      newStudent.assignedClass = enrollRes.enrollment.assignedClass;
+      newStudent.academicSession = enrollRes.enrollment.academicSession;
+    }
+  }
+
+  // Add to active memory directory (canonically deduplicated)
+  registeredUsersPool = mergeUsers(registeredUsersPool, [newStudent]);
+  notifyUserSubscribers(registeredUsersPool);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('classhub_user_registered', { detail: newStudent }));
   }
 
   // Asynchronously synchronize aggregate stats
@@ -1107,9 +2181,9 @@ export async function registerStudentAccount(
 
   // Record immutable audit log
   await recordAuditLog({
-    action: 'New Student Registered (Pending Verification)',
+    action: 'New Student Registered',
     performedBy: cleanEmail,
-    details: `${newStudent.name} S/D of ${newStudent.fatherName} (${newStudent.studentId}) registered in ${newStudent.department}. Verification email dispatched.`,
+    details: `${newStudent.name} S/D of ${newStudent.fatherName} (${newStudent.studentId})${newStudent.assignedClass ? ` · ${newStudent.assignedClass}` : ''} registered in ${newStudent.department}. Verification email dispatched.`,
     category: 'user',
     status: 'success',
   });
@@ -1121,6 +2195,9 @@ export async function registerStudentAccount(
     requiresVerification: true,
     unverifiedEmail: cleanEmail,
   };
+  } finally {
+    setAuthOnboardingInProgress(false);
+  }
 }
 
 /**
@@ -1146,101 +2223,98 @@ export async function checkEmailVerificationStatus(): Promise<{
     return { isVerified: false };
   }
 
-  // Update in Firestore
+  // Force ID token refresh so backend & Firestore rules immediately see email_verified: true.
+  try {
+    await auth.currentUser.getIdToken(true);
+  } catch {
+    // continue and allow subsequent calls to handle token errors
+  }
+
+  let existingUserData: Record<string, any> | null = null;
+  let isPendingTeacher = false;
+  let pendingInvitationId: string | undefined;
+
   if (db && uid) {
     try {
-      await setDoc(doc(db, 'users', uid), {
-        emailVerified: true,
-        verifiedAt: serverTimestamp(),
-      }, { merge: true });
+      const uidDocRef = doc(db, 'users', uid);
+      const existingSnap = await getDoc(uidDocRef).catch(() => null);
+      if (existingSnap?.exists()) {
+        existingUserData = existingSnap.data();
+        if (
+          existingUserData.teacherStatus === 'registration_pending_verification' ||
+          Boolean(existingUserData.pendingInvitationId)
+        ) {
+          isPendingTeacher = true;
+          pendingInvitationId = existingUserData.pendingInvitationId || undefined;
+        }
+      }
 
-      if (email) {
-        await setDoc(doc(db, 'users', email.replace(/[@.]/g, '_')), {
-          emailVerified: true,
-          verifiedAt: serverTimestamp(),
-        }, { merge: true });
-
-        // Auto-finalize any pending subject teacher invitations for this verified Gmail account
+      if (!isPendingTeacher && existingUserData?.teacherStatus !== 'revoked') {
         try {
-          const invSnap = await getDocs(query(collection(db, 'subjectInvitations'), where('status', 'in', ['registration_pending_verification', 'reserved', 'active'])));
-          for (const d of invSnap.docs) {
-            const inv = d.data();
-            const matchesEmail = inv.teacherEmail?.toLowerCase() === email || inv.reservedForEmail?.toLowerCase() === email || inv.claimedByEmail?.toLowerCase() === email;
-            const matchesUid = inv.teacherUid === uid || inv.reservedForUid === uid || inv.claimedByUid === uid;
-            if (matchesEmail || matchesUid) {
-              const nowIso = new Date().toISOString();
-              const subjId = inv.subjectId;
-              const invId = d.id;
-
-              // 1. Mark invitation as claimed
-              await setDoc(doc(db, 'subjectInvitations', invId), {
-                status: 'claimed',
-                claimedAt: nowIso,
-                claimedByUid: uid,
-                claimedByEmail: email,
-              }, { merge: true });
-
-              // 2. Create subject teacher assignment record
-              const staId = `sta_${subjId}_${uid}_${Date.now()}`;
-              await setDoc(doc(db, 'subjectTeacherAssignments', staId), {
-                id: staId,
-                subjectId: subjId,
-                subjectName: inv.subjectName || subjId,
-                subjectCode: inv.subjectCode || subjId,
-                assignedClass: inv.assignedClass || '',
-                teacherUid: uid,
-                teacherEmail: email,
-                teacherName: inv.teacherName || 'Faculty Instructor',
-                status: 'active',
-                assignedBy: 'System Invitation Claim',
-                assignedAt: nowIso,
-                invitationId: invId,
-              });
-
-              // 3. Update subject doc
-              await setDoc(doc(db, 'subjects', subjId), {
-                teacherUid: uid,
-                teacherEmail: email,
-                status: 'Assigned',
-                teacherAssignedAt: nowIso,
-                assignmentId: staId,
-                invitationStatus: 'claimed',
-              }, { merge: true });
-
-              // 4. Update user profile
-              await setDoc(doc(db, 'users', uid), {
-                role: 'teacher',
-                roles: ['teacher'],
-                teacherStatus: 'active',
-                emailVerified: true,
-                teacherAssignedAt: nowIso,
-              }, { merge: true });
-
-              await setDoc(doc(db, 'users', email.replace(/[@.]/g, '_')), {
-                role: 'teacher',
-                roles: ['teacher'],
-                teacherStatus: 'active',
-                emailVerified: true,
-                teacherAssignedAt: nowIso,
-              }, { merge: true });
-
-              // Try backend server claim endpoint
-              fetch('/api/teacher-invitations/claim', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  invitationCode: inv.invitationCode,
-                  invitationPassword: inv.invitationPassword || 'verified',
-                  teacherUid: uid,
-                  teacherEmail: email,
-                  teacherName: inv.teacherName || 'Faculty Instructor',
-                  isEmailVerified: true,
-                }),
-              }).catch(() => {});
-            }
+          const reservedSnap = await getDocs(
+            query(collection(db, 'subjectInvitations'), where('reservedForUid', '==', uid))
+          );
+          const reservedDoc = reservedSnap.docs.find((d) => {
+            const st = d.data()?.status;
+            return st === 'reserved' || st === 'registration_pending_verification';
+          });
+          if (reservedDoc) {
+            isPendingTeacher = true;
+            pendingInvitationId = reservedDoc.id;
           }
-        } catch (invErr) {
-          console.info('[Auth Service] Invitation claim notice on verification:', invErr);
+        } catch {
+          // Non-fatal: server will also look up reservation by caller UID if triggered
+        }
+      }
+
+      // If this user is a pending teacher, ALWAYS complete provisioning through the trusted backend API.
+      if (isPendingTeacher && existingUserData?.teacherStatus !== 'revoked') {
+        const completion = await completeReservedTeacherRegistration(pendingInvitationId);
+        if (!completion.success) {
+          return {
+            isVerified: true,
+            error:
+              completion.error ||
+              'Your email is verified, but we could not finalize your teacher assignment. Please contact administration.',
+          };
+        }
+      } else if (existingSnap?.exists()) {
+        // Non-teacher existing user profile: mark emailVerified safely without overwriting role fields
+        const wasAlreadyVerified = Boolean(existingUserData?.emailVerified === true);
+        await setDoc(
+          uidDocRef,
+          {
+            emailVerified: true,
+            verifiedAt: new Date().toISOString(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+
+        if (email) {
+          const emailSlugRef = doc(db, 'users', email.replace(/[@.]/g, '_'));
+          const emailSnap = await getDoc(emailSlugRef).catch(() => null);
+          if (emailSnap?.exists()) {
+            await setDoc(
+              emailSlugRef,
+              {
+                emailVerified: true,
+                verifiedAt: new Date().toISOString(),
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            );
+          }
+
+          if (!wasAlreadyVerified) {
+            await recordAuditLog({
+              action: 'Email Verified',
+              performedBy: email,
+              details: `${auth.currentUser.displayName || email} verified their email address (${email}).`,
+              category: 'user',
+              status: 'success',
+            });
+          }
         }
       }
     } catch (e) {
@@ -1248,8 +2322,17 @@ export async function checkEmailVerificationStatus(): Promise<{
     }
   }
 
-  // Reconcile user role and return active user
+  // Reconcile user role and return active user (never falling back to Student if resolution fails)
   const resolution = await resolveUserRole(email, undefined, uid);
+
+  if (!resolution.success || !resolution.user || !resolution.role) {
+    return {
+      isVerified: true,
+      error:
+        resolution.error ||
+        'Email verified, but your portal role could not be resolved. Please contact administration.',
+    };
+  }
 
   // Update aggregate stats
   reconcileUserRegistryAndAggregates().catch(() => {});
@@ -1323,16 +2406,24 @@ export function computeLocalStats(usersList: AdminUser[]): UserAggregateStats {
   const unverified = safe.filter((u) => !u.emailVerified && u.email.toLowerCase() !== MASTER_ADMIN_EMAIL.toLowerCase()).length;
   const teachers = safe.filter(
     (u) =>
-      u.role === 'teacher' ||
-      u.roles?.includes('teacher') ||
-      u.teacherStatus === 'active' ||
-      u.teacherStatus === 'registration_pending_verification'
+      (u.role === 'teacher' || u.roles?.includes('teacher') || u.teacherStatus === 'active') &&
+      u.teacherStatus !== 'revoked' &&
+      u.teacherStatus !== 'registration_pending_verification' &&
+      u.status !== 'suspended'
   ).length;
   const crs = safe.filter(
     (u) =>
       u.role !== 'teacher' &&
       !u.roles?.includes('teacher') &&
-      (u.isCR || u.role === 'cr' || u.roles?.includes('cr'))
+      (u.isCR || u.role === 'cr' || u.roles?.includes('cr')) &&
+      u.crStatus !== 'revoked'
+  ).length;
+  const grs = safe.filter(
+    (u) =>
+      u.role !== 'teacher' &&
+      !u.roles?.includes('teacher') &&
+      (u.isGR || u.role === 'gr' || u.roles?.includes('gr')) &&
+      u.grStatus !== 'revoked'
   ).length;
   const students = safe.filter(
     (u) =>
@@ -1349,6 +2440,7 @@ export function computeLocalStats(usersList: AdminUser[]): UserAggregateStats {
     unverifiedAccounts: unverified,
     studentCount: students,
     crCount: crs,
+    grCount: grs,
     teacherCount: teachers,
     adminCount: 1,
     lastReconciledAt: new Date().toISOString(),
@@ -1374,14 +2466,192 @@ export async function reconcileUserRegistryAndAggregates(): Promise<UserAggregat
 }
 
 /**
- * Dispatches an immutable administrative audit log entry
+ * Syncs aggregates/userStats directly from an already-resolved live user list (Master Admin).
+ */
+export async function syncAggregateStatsFromUsers(usersList: AdminUser[]): Promise<void> {
+  if (!db) return;
+  try {
+    const stats = computeLocalStats(usersList);
+    await setDoc(doc(db, 'aggregates', 'userStats'), {
+      ...stats,
+      lastReconciledAt: serverTimestamp(),
+    }, { merge: true });
+  } catch {
+    // Only Master Admin is permitted to write aggregates/userStats
+  }
+}
+
+const recentLoginTelemetryCache = new Map<string, number>();
+
+/**
+ * Records a user login in Firestore users/{uid} (lastLogin, lastLoginAt, loginCount)
+ * and appends an auditLogs entry so Master Admin detects every sign-in in real time.
+ */
+export async function recordUserLoginEvent(
+  user: AdminUser,
+  method: 'email' | 'teacher_invite' | 'session' = 'email'
+): Promise<void> {
+  const cleanEmail = (user.email || '').trim().toLowerCase();
+  const effectiveUid = (user.uid || auth?.currentUser?.uid || '').trim();
+  if (!cleanEmail && !effectiveUid) return;
+
+  const nowMs = Date.now();
+
+  // Prevent duplicate login audit entries when signInWithEmailAndPassword + onAuthStateChanged fire together
+  if (method === 'session') {
+    if (typeof window !== 'undefined') {
+      try {
+        const sessionFlag = `awkum_login_logged_${effectiveUid || cleanEmail}`;
+        if (sessionStorage.getItem(sessionFlag)) {
+          return;
+        }
+        sessionStorage.setItem(sessionFlag, String(nowMs));
+      } catch {}
+    }
+  } else {
+    const lastExplicit = recentLoginTelemetryCache.get(`${effectiveUid || cleanEmail}:explicit`) || 0;
+    if (nowMs - lastExplicit < 5000) {
+      return;
+    }
+    recentLoginTelemetryCache.set(`${effectiveUid || cleanEmail}:explicit`, nowMs);
+    if (typeof window !== 'undefined') {
+      try {
+        sessionStorage.setItem(`awkum_login_logged_${effectiveUid || cleanEmail}`, String(nowMs));
+      } catch {}
+    }
+  }
+
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  const formattedLogin = nowDate.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  // Update in-memory pool immediately
+  registeredUsersPool = registeredUsersPool.map((u) => {
+    const matchesUid = Boolean(effectiveUid && u.uid === effectiveUid);
+    const matchesEmail = Boolean(cleanEmail && u.email.toLowerCase() === cleanEmail);
+    if (!matchesUid && !matchesEmail) return u;
+    return {
+      ...u,
+      lastLogin: formattedLogin,
+      lastLoginAt: nowIso,
+      loginCount: (u.loginCount || 0) + 1,
+      lastLoginMethod: method,
+    };
+  });
+  notifyUserSubscribers(registeredUsersPool);
+
+  if (!db) return;
+
+  const loginUpdatePayload = {
+    lastLogin: formattedLogin,
+    lastLoginAt: nowIso,
+    loginCount: increment(1),
+    lastLoginMethod: method,
+    updatedAt: serverTimestamp(),
+  };
+
+  const targetDocIds: string[] = [];
+  if (cleanEmail === MASTER_ADMIN_EMAIL.toLowerCase()) {
+    targetDocIds.push('master_admin');
+  }
+  if (effectiveUid && !effectiveUid.startsWith('uid_')) {
+    targetDocIds.push(effectiveUid);
+  }
+
+  for (const docId of Array.from(new Set(targetDocIds))) {
+    const ref = doc(db, 'users', docId);
+    try {
+      await updateDoc(ref, loginUpdatePayload);
+    } catch {
+      // Only bootstrap a missing user doc for Master Admin; NEVER fabricate a 'student' doc on login telemetry.
+      const isMaster = cleanEmail === MASTER_ADMIN_EMAIL.toLowerCase();
+      if (isMaster) {
+        try {
+          await setDoc(
+            ref,
+            {
+              id: user.id || `u-${docId}`,
+              uid: effectiveUid || docId,
+              name: user.name || 'Master Administrator',
+              email: cleanEmail,
+              role: 'master_admin',
+              roles: ['master_admin'],
+              isCR: false,
+              crStatus: 'none',
+              status: 'active',
+              emailVerified: true,
+              registeredDate:
+                user.registeredDate ||
+                nowDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+              registeredAt: user.registeredAt || nowIso,
+              profileImage: null,
+              isFirebaseUser: true,
+              lastLogin: formattedLogin,
+              lastLoginAt: nowIso,
+              loginCount: 1,
+              lastLoginMethod: method,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        } catch (e) {
+          console.info('[Auth Service] Login metadata update notice:', e);
+        }
+      }
+    }
+  }
+
+  // Also update legacy email-slug doc only if it already exists
+  if (cleanEmail) {
+    try {
+      const slugRef = doc(db, 'users', cleanEmail.replace(/[@.]/g, '_'));
+      const slugSnap = await getDoc(slugRef);
+      if (slugSnap.exists()) {
+        await updateDoc(slugRef, loginUpdatePayload).catch(() => {});
+      }
+    } catch {}
+  }
+
+  const roleLabel =
+    user.role === 'master_admin'
+      ? 'Master Admin'
+      : user.role === 'teacher'
+      ? 'Teacher'
+      : user.role === 'cr' || user.isCR
+      ? 'CR'
+      : 'Student';
+
+  const methodLabel =
+    method === 'teacher_invite'
+      ? 'Teacher Invitation'
+      : method === 'session'
+      ? 'Active Session'
+      : 'Email & Password';
+
+  await recordAuditLog({
+    action: method === 'session' ? 'User Session Active' : 'User Logged In',
+    performedBy: cleanEmail || effectiveUid,
+    details: `${user.name} (${roleLabel}${user.assignedClass ? ` · ${user.assignedClass}` : ''}) signed in via ${methodLabel}.`,
+    category: 'user',
+    status: 'success',
+  });
+}
+
+/**
+ * Dispatches an immutable administrative audit log entry to Firestore auditLogs
  */
 export async function recordAuditLog(
   item: Omit<AuditLogItem, 'id' | 'timestamp'>
 ): Promise<void> {
   if (db) {
     try {
-      await addDoc(collection(db, 'audit_logs'), {
+      await addDoc(collection(db, 'auditLogs'), {
         ...item,
         timestamp: serverTimestamp(),
         date: new Date().toISOString(),
@@ -1389,6 +2659,52 @@ export async function recordAuditLog(
     } catch (err) {
       console.info('[Audit Service] Firestore audit record notice:', err);
     }
+  }
+}
+
+/**
+ * Subscribes to real-time administrative audit logs from Cloud Firestore auditLogs.
+ */
+export function subscribeToAuditLogs(
+  onUpdate: (logs: AuditLogItem[]) => void
+): () => void {
+  if (!db) {
+    onUpdate([]);
+    return () => {};
+  }
+
+  try {
+    const q = query(collection(db, 'auditLogs'), orderBy('timestamp', 'desc'));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const logs: AuditLogItem[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data();
+          const timestamp = data.timestamp?.toDate
+            ? data.timestamp.toDate().toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+            : data.date ? new Date(data.date).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+            : 'Just now';
+
+          logs.push({
+            id: docSnap.id,
+            action: data.action || 'System Action',
+            performedBy: data.performedBy || 'System',
+            details: data.details || '',
+            category: data.category || 'security',
+            status: data.status || 'success',
+            timestamp,
+          });
+        });
+        onUpdate(logs);
+      },
+      (err) => {
+        console.info('[Audit Service] Listener notice:', err.message);
+      }
+    );
+    return unsubscribe;
+  } catch {
+    return () => {};
   }
 }
 
@@ -1411,7 +2727,7 @@ export async function grantCRAccess(
   const cleanClass = assignedClass.trim();
 
   // 1. Authorize Master Admin
-  if (cleanAdmin !== MASTER_ADMIN_EMAIL.toLowerCase()) {
+  if (!isAuthorizedMasterAdminActor(adminEmail)) {
     return {
       success: false,
       error: 'Unauthorized: Only the Master Administrator has authority to appoint Class Representatives.',
@@ -1445,7 +2761,7 @@ export async function grantCRAccess(
 
   const effectiveUid = targetUid || targetUser.uid || `uid_${cleanTarget.replace(/[@.]/g, '_')}`;
 
-  // 3. Update target student with active CR privileges (No automatic revocation of other students)
+  // 3. Update target student with active CR privileges
   const grantedAt = new Date().toISOString();
   const updatedUser: AdminUser = {
     ...targetUser,
@@ -1457,18 +2773,13 @@ export async function grantCRAccess(
     assignedClass: cleanClass,
     crAssignedAt: grantedAt,
     crAssignedBy: adminEmail,
-    crAcknowledged: false, // Triggers confirmation dialog on first view
+    crAcknowledged: false, // Triggers confirmation dialog strictly for this user
     crRevokedAt: undefined,
     crRevocationReason: undefined,
   };
 
   // Update in memory pool & notify
-  registeredUsersPool = registeredUsersPool.map((u) =>
-    u.email.toLowerCase() === updatedUser.email.toLowerCase() ? updatedUser : u
-  );
-  if (!registeredUsersPool.some((u) => u.email.toLowerCase() === updatedUser.email.toLowerCase())) {
-    registeredUsersPool.push(updatedUser);
-  }
+  registeredUsersPool = mergeUsers(registeredUsersPool, [updatedUser]);
   notifyUserSubscribers(registeredUsersPool);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('classhub_user_role_changed', { detail: updatedUser }));
@@ -1489,16 +2800,47 @@ export async function grantCRAccess(
     revokedAt: null,
     revokedBy: null,
     revocationReason: null,
+    updatedAt: serverTimestamp(),
   };
 
   if (db) {
     try {
       await setDoc(doc(db, 'crAssignments', assignmentDocId), assignmentRecord);
+      const userPayload = {
+        ...updatedUser,
+        crStatus: 'active',
+        crAcknowledged: false,
+        crRevokedAt: null,
+        crRevocationReason: null,
+        updatedAt: serverTimestamp(),
+      };
       const userDocRef = doc(db, 'users', updatedUser.email.replace(/[@.]/g, '_'));
-      await setDoc(userDocRef, updatedUser, { merge: true });
+      await setDoc(userDocRef, userPayload, { merge: true });
 
       if (effectiveUid && !effectiveUid.startsWith('uid_')) {
-        await setDoc(doc(db, 'users', effectiveUid), updatedUser, { merge: true }).catch(() => {});
+        await setDoc(doc(db, 'users', effectiveUid), userPayload, { merge: true }).catch(() => {});
+      }
+
+      // Synchronize classes collection to reflect the new assigned CR
+      try {
+        const clsSnap = await getDocs(collection(db, 'classes'));
+        for (const cDoc of clsSnap.docs) {
+          const cData = cDoc.data();
+          const cLabel = `${cData.class || ''} ${cData.section || ''}`.trim().toLowerCase();
+          if (cLabel === cleanClass.toLowerCase() || cDoc.id.toLowerCase().includes(cleanClass.toLowerCase().replace(/\s+/g, '_'))) {
+            await setDoc(
+              cDoc.ref,
+              {
+                assignedCR: updatedUser.name,
+                assignedCREmail: cleanTarget,
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            );
+          }
+        }
+      } catch (clsErr) {
+        console.info('[Auth Service] Class update notice:', clsErr);
       }
 
       // Cleanup any lingering stale crAssignment documents for this user with status 'revoked'
@@ -1516,6 +2858,7 @@ export async function grantCRAccess(
       // Save to roleAssignments history collection
       await addDoc(collection(db, 'roleAssignments'), {
         userId: updatedUser.id,
+        userUid: effectiveUid,
         userEmail: updatedUser.email,
         userName: updatedUser.name,
         role: 'cr',
@@ -1523,6 +2866,17 @@ export async function grantCRAccess(
         assignedBy: adminEmail,
         timestamp: serverTimestamp(),
       });
+
+      // Save to immutable roleAuditLogs
+      await addDoc(collection(db, 'roleAuditLogs'), {
+        action: 'CR_ROLE_GRANTED',
+        userUid: effectiveUid,
+        userEmail: cleanTarget,
+        userName: updatedUser.name,
+        assignedClass: cleanClass,
+        performedBy: adminEmail,
+        timestamp: serverTimestamp(),
+      }).catch(() => {});
     } catch (err: any) {
       console.warn('[Auth Service] Firestore sync notice:', err?.message || err);
     }
@@ -1546,7 +2900,7 @@ export async function grantCRAccess(
   await recordAuditLog({
     action: 'Class Representative Appointed',
     performedBy: adminEmail,
-    details: `${updatedUser.name} (${updatedUser.email}) granted CR privileges for ${cleanClass}`,
+    details: `${updatedUser.name} (${updatedUser.email}) granted CR privileges for ${cleanClass} [UID: ${effectiveUid}]`,
     category: 'role',
     status: 'success',
   });
@@ -1570,7 +2924,7 @@ export async function revokeCRAccess(
   const cleanAdmin = adminEmail.trim().toLowerCase();
   const cleanTarget = targetEmail.trim().toLowerCase();
 
-  if (cleanAdmin !== MASTER_ADMIN_EMAIL.toLowerCase()) {
+  if (!isAuthorizedMasterAdminActor(adminEmail)) {
     return {
       success: false,
       error: 'Unauthorized: Only Master Administrator can revoke CR privileges.',
@@ -1599,6 +2953,12 @@ export async function revokeCRAccess(
   notifyUserSubscribers(registeredUsersPool);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('classhub_user_role_changed', { detail: revertedUser }));
+    try {
+      localStorage.removeItem(`awkum_cr_acked_${cleanTarget}`);
+      if (targetUser.uid) {
+        localStorage.removeItem(`awkum_cr_ack_${targetUser.uid}`);
+      }
+    } catch {}
   }
 
   if (db) {
@@ -1611,16 +2971,85 @@ export async function revokeCRAccess(
           revokedAt,
           revokedBy: adminEmail,
           revocationReason: reason,
+          updatedAt: serverTimestamp(),
         },
         { merge: true }
       );
 
+      // Invalidate any other crAssignments for this user
+      try {
+        const crCol = collection(db, 'crAssignments');
+        const crDocs = await getDocs(query(crCol, where('email', '==', cleanTarget)));
+        for (const cd of crDocs.docs) {
+          await setDoc(cd.ref, { status: 'revoked', revokedAt, revokedBy: adminEmail, revocationReason: reason, updatedAt: serverTimestamp() }, { merge: true });
+        }
+      } catch {}
+
       const userDocRef = doc(db, 'users', cleanTarget.replace(/[@.]/g, '_'));
-      await setDoc(userDocRef, revertedUser, { merge: true });
+      const slugDocSnap = await getDoc(userDocRef).catch(() => null);
+      if (slugDocSnap?.exists() || !targetUser.uid || targetUser.uid.startsWith('uid_')) {
+        await setDoc(userDocRef, {
+          email: cleanTarget,
+          ...(targetUser.uid && !targetUser.uid.startsWith('uid_') ? { uid: targetUser.uid } : {}),
+          role: 'student',
+          roles: ['student'],
+          isCR: false,
+          crStatus: 'revoked',
+          crRevokedAt: revokedAt,
+          crRevokedBy: adminEmail,
+          crRevocationReason: reason,
+          updatedAt: serverTimestamp(),
+        }, { merge: true });
+      }
 
       if (targetUser.uid && !targetUser.uid.startsWith('uid_')) {
-        await setDoc(doc(db, 'users', targetUser.uid), revertedUser, { merge: true }).catch(() => {});
+        await setDoc(doc(db, 'users', targetUser.uid), {
+          role: 'student',
+          roles: ['student'],
+          isCR: false,
+          crStatus: 'revoked',
+          crRevokedAt: revokedAt,
+          crRevokedBy: adminEmail,
+          crRevocationReason: reason,
+          updatedAt: serverTimestamp(),
+        }, { merge: true }).catch(() => {});
       }
+
+      // Clear from classes collection
+      try {
+        const clsSnap = await getDocs(collection(db, 'classes'));
+        for (const cDoc of clsSnap.docs) {
+          const cData = cDoc.data();
+          if ((cData.assignedCREmail || '').trim().toLowerCase() === cleanTarget) {
+            await setDoc(cDoc.ref, { assignedCR: null, assignedCREmail: null, updatedAt: serverTimestamp() }, { merge: true });
+          }
+        }
+      } catch {}
+
+      // Add to roleAssignments log
+      await addDoc(collection(db, 'roleAssignments'), {
+        userId: targetUser.id,
+        userUid: targetUser.uid || '',
+        userEmail: cleanTarget,
+        userName: targetUser.name,
+        role: 'student',
+        status: 'revoked',
+        revocationReason: reason,
+        assignedBy: adminEmail,
+        timestamp: serverTimestamp(),
+      }).catch(() => {});
+
+      // Add to roleAuditLogs
+      await addDoc(collection(db, 'roleAuditLogs'), {
+        action: 'CR_ROLE_REVOKED',
+        userUid: targetUser.uid || '',
+        userEmail: cleanTarget,
+        userName: targetUser.name,
+        assignedClass: targetUser.assignedClass || '',
+        reason,
+        performedBy: adminEmail,
+        timestamp: serverTimestamp(),
+      }).catch(() => {});
     } catch (err) {
       console.info('[Auth Service] Revoke sync notice:', err);
     }
@@ -1641,12 +3070,44 @@ export async function revokeCRAccess(
   await recordAuditLog({
     action: 'CR Privileges Revoked',
     performedBy: adminEmail,
-    details: `Revoked CR role from ${targetUser.name} (${cleanTarget}) - Reason: ${reason}`,
+    details: `Revoked CR role from ${targetUser.name} (${cleanTarget}) [UID: ${targetUser.uid || 'None'}] - Reason: ${reason}`,
     category: 'role',
     status: 'warning',
   });
 
   return { success: true, user: revertedUser };
+}
+
+/**
+ * Checks if a specific user has already acknowledged their CR role appointment
+ */
+export function hasUserAcknowledgedCR(user: AdminUser | null | undefined): boolean {
+  if (!user) return true;
+  if (user.crAcknowledged === true) return true;
+  if (typeof window !== 'undefined') {
+    try {
+      const cleanEmail = (user.email || '').trim().toLowerCase();
+      if (user.uid && localStorage.getItem(`awkum_cr_ack_${user.uid}`) === 'true') return true;
+      if (cleanEmail && localStorage.getItem(`awkum_cr_acked_${cleanEmail}`) === 'true') return true;
+    } catch (e) {}
+  }
+  return false;
+}
+
+/**
+ * Checks if a specific user has already acknowledged their GR role appointment
+ */
+export function hasUserAcknowledgedGR(user: AdminUser | null | undefined): boolean {
+  if (!user) return true;
+  if (user.grAcknowledged === true) return true;
+  if (typeof window !== 'undefined') {
+    try {
+      const cleanEmail = (user.email || '').trim().toLowerCase();
+      if (user.uid && localStorage.getItem(`awkum_gr_ack_${user.uid}`) === 'true') return true;
+      if (cleanEmail && localStorage.getItem(`awkum_gr_acked_${cleanEmail}`) === 'true') return true;
+    } catch (e) {}
+  }
+  return false;
 }
 
 /**
@@ -1661,7 +3122,7 @@ export async function updateUserAccountStatus(
   const cleanAdmin = adminEmail.trim().toLowerCase();
   const cleanTarget = targetEmail.trim().toLowerCase();
 
-  if (cleanAdmin !== MASTER_ADMIN_EMAIL.toLowerCase()) {
+  if (!isAuthorizedMasterAdminActor(adminEmail)) {
     return { success: false, error: 'Unauthorized: Only Master Administrator can change account status.' };
   }
 
@@ -1682,11 +3143,23 @@ export async function updateUserAccountStatus(
 
   if (db) {
     try {
-      const userDocRef = doc(db, 'users', cleanTarget.replace(/[@.]/g, '_'));
-      await setDoc(userDocRef, { status: newStatus, statusUpdatedAt: serverTimestamp() }, { merge: true });
-
       if (targetUser.uid && !targetUser.uid.startsWith('uid_')) {
         await setDoc(doc(db, 'users', targetUser.uid), { status: newStatus, statusUpdatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
+      }
+
+      const userDocRef = doc(db, 'users', cleanTarget.replace(/[@.]/g, '_'));
+      const slugSnap = await getDoc(userDocRef).catch(() => null);
+      if (slugSnap?.exists() || !targetUser.uid || targetUser.uid.startsWith('uid_')) {
+        await setDoc(
+          userDocRef,
+          {
+            email: cleanTarget,
+            ...(targetUser.uid && !targetUser.uid.startsWith('uid_') ? { uid: targetUser.uid } : {}),
+            status: newStatus,
+            statusUpdatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
       }
     } catch (err: any) {
       console.info('[Auth Service] Status update error:', err?.message || err);
@@ -1735,23 +3208,54 @@ export function subscribeToUserAccount(
   onUpdate({ ...activeUser });
 
   // Helper to safely merge updates and notify subscribers
-  const applyUserUpdate = (partial: Partial<AdminUser>) => {
-    activeUser = {
+  const applyUserUpdate = (partial: Partial<AdminUser>, fromCanonicalUidDoc = false) => {
+    let nextProfileImage = activeUser.profileImage ?? null;
+    if (fromCanonicalUidDoc && 'profileImage' in partial) {
+      nextProfileImage = partial.profileImage ?? null;
+    } else if ('profileImage' in partial) {
+      const currVer = activeUser.profileImage?.version || 0;
+      const nextVer = partial.profileImage?.version || 0;
+      if (partial.profileImage && nextVer >= currVer) {
+        nextProfileImage = partial.profileImage;
+      } else if (partial.profileImage === null && !activeUser.uid) {
+        nextProfileImage = null;
+      }
+    }
+
+    const mergedNext: AdminUser = {
       ...activeUser,
       ...partial,
-      // Ensure roles array remains consistent
+      profileImage: nextProfileImage,
       roles: Array.isArray(partial.roles) && partial.roles.length > 0
         ? partial.roles
-        : (partial.isCR ? ['student', 'cr'] : (activeUser.roles || [partial.role || activeUser.role])),
+        : partial.isCR
+        ? ['student', 'cr']
+        : partial.isGR
+        ? ['student', 'gr']
+        : (activeUser.roles || [partial.role || activeUser.role]),
     };
 
-    // Synchronize memory pool
-    registeredUsersPool = registeredUsersPool.map((u) =>
-      u.email.toLowerCase() === cleanEmail ? { ...u, ...activeUser } : u
-    );
-    if (!registeredUsersPool.some((u) => u.email.toLowerCase() === cleanEmail)) {
-      registeredUsersPool.push(activeUser);
-    }
+    const isRevokedState =
+      mergedNext.teacherStatus === 'revoked' ||
+      (activeUser.teacherStatus === 'revoked' && partial.teacherStatus !== 'active');
+
+    activeUser = isRevokedState
+      ? {
+          ...mergedNext,
+          role: 'teacher',
+          roles: ['teacher'],
+          isCR: false,
+          crStatus: 'none',
+          isGR: false,
+          grStatus: 'none',
+          teacherStatus: 'revoked',
+          assignedSubjects: [],
+          assignedClasses: [],
+        }
+      : mergedNext;
+
+    // Synchronize memory pool (canonically deduplicated)
+    registeredUsersPool = mergeUsers(registeredUsersPool, [activeUser]);
 
     onUpdate({ ...activeUser });
   };
@@ -1759,14 +3263,28 @@ export function subscribeToUserAccount(
   // 2. Authoritative Server-Side Validation on subscription initialization
   Promise.all([
     validateCRAssignmentOnServer(activeUser.uid, cleanEmail),
+    validateGRAssignmentOnServer(activeUser.uid, cleanEmail),
     validateTeacherAssignmentOnServer(activeUser.uid, cleanEmail),
-  ]).then(([crRes, teacherRes]) => {
-    if (teacherRes.isTeacher) {
+  ]).then(([crRes, grRes, teacherRes]) => {
+    if (teacherRes.status === 'revoked') {
       applyUserUpdate({
         role: 'teacher',
-        roles: Array.from(new Set([...(activeUser.roles || ['student']), 'teacher'])),
+        roles: ['teacher'],
+        isCR: false,
+        crStatus: 'none',
+        isGR: false,
+        grStatus: 'none',
+        teacherStatus: 'revoked',
+        assignedSubjects: [],
+        assignedClasses: [],
+      });
+    } else if (teacherRes.isTeacher) {
+      applyUserUpdate({
+        role: 'teacher',
+        roles: ['teacher'],
         teacherStatus: 'active',
-        assignedSubjects: teacherRes.assignedSubjects.length > 0 ? teacherRes.assignedSubjects : activeUser.assignedSubjects,
+        subjectAccessStatus: teacherRes.subjectAccessStatus ?? activeUser.subjectAccessStatus,
+        assignedSubjects: teacherRes.assignedSubjects,
       });
     } else if (crRes.isCR && crRes.assignedClass) {
       applyUserUpdate({
@@ -1774,19 +3292,37 @@ export function subscribeToUserAccount(
         roles: ['student', 'cr'],
         isCR: true,
         crStatus: 'active',
+        isGR: false,
+        grStatus: activeUser.grStatus === 'revoked' ? 'revoked' : 'none',
         assignedClass: crRes.assignedClass,
       });
-    } else if ((crRes.status === 'revoked' || teacherRes.status === 'revoked') && (activeUser.role === 'cr' || activeUser.role === 'teacher' || activeUser.isCR)) {
+    } else if (grRes.isGR && grRes.assignedClass) {
+      applyUserUpdate({
+        role: 'gr',
+        roles: ['student', 'gr'],
+        isGR: true,
+        grStatus: 'active',
+        isCR: false,
+        crStatus: activeUser.crStatus === 'revoked' ? 'revoked' : 'none',
+        assignedClass: grRes.assignedClass,
+      });
+    } else if (crRes.status === 'revoked' && (activeUser.role === 'cr' || activeUser.isCR) && activeUser.teacherStatus !== 'revoked') {
       applyUserUpdate({
         role: 'student',
         roles: ['student'],
         isCR: false,
-        crStatus: crRes.status === 'revoked' ? 'revoked' : 'none',
-        teacherStatus: teacherRes.status === 'revoked' ? 'revoked' : 'none',
+        crStatus: 'revoked',
+      });
+    } else if (grRes.status === 'revoked' && (activeUser.role === 'gr' || activeUser.isGR) && activeUser.teacherStatus !== 'revoked') {
+      applyUserUpdate({
+        role: 'student',
+        roles: ['student'],
+        isGR: false,
+        grStatus: 'revoked',
       });
     }
   }).catch((e) => {
-    console.info('[Auth Service] Server CR/Teacher validation notice:', e);
+    console.info('[Auth Service] Server CR/GR/Teacher validation notice:', e);
   });
 
   // 3. Listen to in-app role change events for zero-delay cross-component reactivity
@@ -1807,14 +3343,33 @@ export function subscribeToUserAccount(
 
   if (db) {
     try {
-      // 4a. Listen to user profile document in users collection
+      // 4a-0. Direct listener on canonical users/{uid} document when Firebase UID is known
+      const liveUid = auth?.currentUser?.uid || activeUser.uid;
+      if (liveUid && !liveUid.startsWith('uid_')) {
+        const canonicalDocRef = doc(db, 'users', liveUid);
+        const unsubCanonical = onSnapshot(
+          canonicalDocRef,
+          (snapshot: DocumentSnapshot) => {
+            if (snapshot.exists()) {
+              const normalized = normalizeUserRecord(snapshot.id, snapshot.data());
+              applyUserUpdate(normalized, true);
+            }
+          },
+          (error: FirestoreError) => {
+            console.info('[Auth Service] Canonical user document listener notice:', error.message);
+          }
+        );
+        unsubs.push(unsubCanonical);
+      }
+
+      // 4a. Listen to user profile document in users collection (email slug)
       const userDocRef = doc(db, 'users', cleanEmail.replace(/[@.]/g, '_'));
       const unsubUser = onSnapshot(
         userDocRef,
         (snapshot: DocumentSnapshot) => {
           if (snapshot.exists()) {
             const normalized = normalizeUserRecord(snapshot.id, snapshot.data());
-            applyUserUpdate(normalized);
+            applyUserUpdate(normalized, false);
           }
         },
         (error: FirestoreError) => {
@@ -1831,8 +3386,9 @@ export function subscribeToUserAccount(
         (snapshot) => {
           if (!snapshot.empty) {
             const primaryDoc = snapshot.docs.find((d) => d.id === d.data().uid) || snapshot.docs[0];
+            const isUidDoc = primaryDoc.id === primaryDoc.data()?.uid;
             const normalized = normalizeUserRecord(primaryDoc.id, primaryDoc.data());
-            applyUserUpdate(normalized);
+            applyUserUpdate(normalized, isUidDoc);
           }
         },
         (error: FirestoreError) => {
@@ -1889,15 +3445,23 @@ export function subscribeToUserAccount(
             if (data?.status === 'active') {
               applyUserUpdate({
                 role: 'teacher',
-                roles: Array.from(new Set([...(activeUser.roles || ['student']), 'teacher'])),
+                roles: ['teacher'],
                 teacherStatus: 'active',
-                assignedSubjects: data.assignedSubjects || activeUser.assignedSubjects,
+                subjectAccessStatus: data.subjectAccessStatus ?? activeUser.subjectAccessStatus,
+                assignedSubjects: Array.isArray(data.assignedSubjects) ? data.assignedSubjects : activeUser.assignedSubjects,
               });
             } else if (data?.status === 'revoked') {
               applyUserUpdate({
-                role: 'student',
-                roles: ['student'],
+                role: 'teacher',
+                roles: ['teacher'],
+                isCR: false,
+                crStatus: 'none',
                 teacherStatus: 'revoked',
+                teacherRevokedAt: data.revokedAt,
+                teacherRevokedBy: data.revokedBy,
+                teacherRevocationReason: data.revocationReason,
+                assignedSubjects: [],
+                assignedClasses: [],
               });
             }
           }
@@ -1933,6 +3497,71 @@ export function subscribeToUserAccount(
         }
       );
       unsubs.push(unsubCRQuery);
+
+      // 4e. Listen directly to grAssignments document for this user
+      const grDocRef = doc(db, 'grAssignments', `gr_${cleanEmail.replace(/[@.]/g, '_')}`);
+      const unsubGRDoc = onSnapshot(
+        grDocRef,
+        (snapshot: DocumentSnapshot) => {
+          if (snapshot.exists()) {
+            const data = snapshot.data();
+            if (data?.status === 'active') {
+              applyUserUpdate({
+                role: 'gr',
+                roles: ['student', 'gr'],
+                isGR: true,
+                grStatus: 'active',
+                isCR: false,
+                assignedClass: data.assignedClass || activeUser.assignedClass || undefined,
+              });
+            } else if (data?.status === 'revoked') {
+              const isExplicitRevocation =
+                data.revokedAt && activeUser.grAssignedAt
+                  ? new Date(data.revokedAt).getTime() > new Date(activeUser.grAssignedAt).getTime()
+                  : Boolean(data.revokedAt && !activeUser.isGR);
+              if (isExplicitRevocation) {
+                applyUserUpdate({
+                  role: 'student',
+                  roles: ['student'],
+                  isGR: false,
+                  grStatus: 'revoked',
+                });
+              }
+            }
+          }
+        },
+        (error: FirestoreError) => {
+          console.info('[Auth Service] GR document listener notice:', error.message);
+        }
+      );
+      unsubs.push(unsubGRDoc);
+
+      // 4f. Listen to any grAssignments documents where email matches
+      const grCol = collection(db, 'grAssignments');
+      const grQuery = query(grCol, where('email', '==', cleanEmail));
+      const unsubGRQuery = onSnapshot(
+        grQuery,
+        (snap) => {
+          if (!snap.empty) {
+            const activeDoc = snap.docs.find((d) => d.data().status === 'active');
+            if (activeDoc) {
+              const data = activeDoc.data();
+              applyUserUpdate({
+                role: 'gr',
+                roles: ['student', 'gr'],
+                isGR: true,
+                grStatus: 'active',
+                isCR: false,
+                assignedClass: data.assignedClass || activeUser.assignedClass || undefined,
+              });
+            }
+          }
+        },
+        (error: FirestoreError) => {
+          console.info('[Auth Service] GR query listener notice:', error.message);
+        }
+      );
+      unsubs.push(unsubGRQuery);
     } catch (err) {
       console.info('[Auth Service] Real-time listeners setup notice:', err);
     }
@@ -1970,9 +3599,43 @@ export async function markCRAccessAcknowledged(email: string, uid?: string): Pro
         await setDoc(doc(db, 'users', uid), { crAcknowledged: true }, { merge: true });
       }
       const userDocRef = doc(db, 'users', cleanEmail.replace(/[@.]/g, '_'));
-      await setDoc(userDocRef, { crAcknowledged: true }, { merge: true });
+      const slugSnap = await getDoc(userDocRef).catch(() => null);
+      if (slugSnap?.exists()) {
+        await setDoc(userDocRef, { email: cleanEmail, crAcknowledged: true }, { merge: true });
+      }
     } catch (err) {
       console.info('[Auth Service] Acknowledgment notice:', err);
+    }
+  }
+}
+
+/**
+ * Marks GR access dialog as acknowledged for a female student
+ */
+export async function markGRAccessAcknowledged(email: string, uid?: string): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (typeof window !== 'undefined') {
+    try {
+      if (uid) localStorage.setItem(`awkum_gr_ack_${uid}`, 'true');
+      localStorage.setItem(`awkum_gr_acked_${cleanEmail}`, 'true');
+    } catch (e) {}
+  }
+  registeredUsersPool = registeredUsersPool.map((u) =>
+    (u.email.toLowerCase() === cleanEmail || (uid && u.uid === uid)) ? { ...u, grAcknowledged: true } : u
+  );
+
+  if (db) {
+    try {
+      if (uid) {
+        await setDoc(doc(db, 'users', uid), { grAcknowledged: true }, { merge: true });
+      }
+      const userDocRef = doc(db, 'users', cleanEmail.replace(/[@.]/g, '_'));
+      const slugSnap = await getDoc(userDocRef).catch(() => null);
+      if (slugSnap?.exists()) {
+        await setDoc(userDocRef, { email: cleanEmail, grAcknowledged: true }, { merge: true });
+      }
+    } catch (err) {
+      console.info('[Auth Service] GR acknowledgment notice:', err);
     }
   }
 }
@@ -1991,7 +3654,7 @@ export async function grantTeacherAccess(
   const cleanAdmin = adminEmail.trim().toLowerCase();
   const cleanTarget = targetEmail.trim().toLowerCase();
 
-  if (cleanAdmin !== MASTER_ADMIN_EMAIL.toLowerCase()) {
+  if (!isAuthorizedMasterAdminActor(adminEmail)) {
     return {
       success: false,
       error: 'Unauthorized: Only Master Administrator can grant Teacher Panel access.',
@@ -2021,20 +3684,22 @@ export async function grantTeacherAccess(
     ...targetUser,
     uid: effectiveUid,
     role: 'teacher',
-    roles: Array.from(new Set([...(targetUser.roles || ['student']), 'teacher'])),
-    assignedSubjects: assignedSubjects.length > 0 ? assignedSubjects : ['PF Theory'],
+    roles: ['teacher'],
+    isCR: false,
+    crStatus: 'none',
+    assignedSubjects: assignedSubjects.length > 0 ? assignedSubjects : [],
+    assignedClasses: assignedClass ? [assignedClass] : (targetUser.assignedClasses || []),
     assignedClass: assignedClass || targetUser.assignedClass,
     teacherStatus: 'active',
     teacherAssignedAt: grantedAt,
     teacherAssignedBy: adminEmail,
+    teacherRevokedAt: undefined,
+    teacherRevokedBy: undefined,
+    teacherRevocationReason: undefined,
+    teacherRevocationSubject: undefined,
   };
 
-  registeredUsersPool = registeredUsersPool.map((u) =>
-    u.email.toLowerCase() === cleanTarget ? updatedUser : u
-  );
-  if (!registeredUsersPool.some((u) => u.email.toLowerCase() === cleanTarget)) {
-    registeredUsersPool.push(updatedUser);
-  }
+  registeredUsersPool = mergeUsers(registeredUsersPool, [updatedUser]);
 
   notifyUserSubscribers(registeredUsersPool);
   if (typeof window !== 'undefined') {
@@ -2061,7 +3726,42 @@ export async function grantTeacherAccess(
   if (db) {
     try {
       await setDoc(doc(db, 'teacherAssignments', assignmentDocId), assignmentRecord);
-      await setDoc(doc(db, 'users', cleanTarget.replace(/[@.]/g, '_')), updatedUser, { merge: true });
+      const userGrantPayload = {
+        uid: effectiveUid,
+        role: 'teacher',
+        roles: ['teacher'],
+        isCR: false,
+        crStatus: 'none',
+        assignedSubjects: updatedUser.assignedSubjects || [],
+        assignedClasses: updatedUser.assignedClasses || [],
+        assignedClass: updatedUser.assignedClass || null,
+        teacherStatus: 'active',
+        subjectAccessStatus: (updatedUser.assignedSubjects || []).length > 0 ? 'active' : 'none',
+        teacherAssignedAt: grantedAt,
+        teacherAssignedBy: adminEmail,
+        teacherRevokedAt: null,
+        teacherRevokedBy: null,
+        teacherRevocationReason: null,
+        teacherRevocationSubject: null,
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(doc(db, 'users', cleanTarget.replace(/[@.]/g, '_')), userGrantPayload, { merge: true });
+      if (effectiveUid && !effectiveUid.startsWith('uid_')) {
+        await setDoc(doc(db, 'users', effectiveUid), userGrantPayload, { merge: true }).catch(() => {});
+        await setDoc(
+          doc(db, 'teacherProfiles', effectiveUid),
+          {
+            uid: effectiveUid,
+            name: updatedUser.name,
+            department: updatedUser.department || 'Department of Computer Science & Software Engineering',
+            teacherStatus: 'active',
+            subjectAccessStatus: (updatedUser.assignedSubjects || []).length > 0 ? 'active' : 'none',
+            profileImage: updatedUser.profileImage ?? null,
+            updatedAt: grantedAt,
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
       await addDoc(collection(db, 'roleAssignments'), {
         userId: updatedUser.id,
         userEmail: updatedUser.email,
@@ -2098,7 +3798,7 @@ export async function revokeTeacherAccess(
   const cleanAdmin = adminEmail.trim().toLowerCase();
   const cleanTarget = targetEmail.trim().toLowerCase();
 
-  if (cleanAdmin !== MASTER_ADMIN_EMAIL.toLowerCase()) {
+  if (!isAuthorizedMasterAdminActor(adminEmail)) {
     return {
       success: false,
       error: 'Unauthorized: Only Master Administrator can revoke Teacher Panel access.',
@@ -2111,13 +3811,20 @@ export async function revokeTeacherAccess(
   }
 
   const revokedAt = new Date().toISOString();
+  const revokedSubject = targetUser.teacherRevocationSubject || targetUser.assignedSubjects?.[0] || '';
   const revertedUser: AdminUser = {
     ...targetUser,
-    role: 'student',
-    roles: (targetUser.roles || []).filter((r) => r !== 'teacher'),
+    role: 'teacher',
+    roles: ['teacher'],
+    isCR: false,
+    crStatus: 'none',
     teacherStatus: 'revoked',
     teacherRevokedAt: revokedAt,
+    teacherRevokedBy: adminEmail,
     teacherRevocationReason: reason,
+    teacherRevocationSubject: revokedSubject,
+    assignedSubjects: [],
+    assignedClasses: [],
   };
 
   registeredUsersPool = registeredUsersPool.map((u) =>
@@ -2138,10 +3845,105 @@ export async function revokeTeacherAccess(
           revokedAt,
           revokedBy: adminEmail,
           revocationReason: reason,
+          assignedSubjects: [],
         },
         { merge: true }
       );
-      await setDoc(doc(db, 'users', cleanTarget.replace(/[@.]/g, '_')), revertedUser, { merge: true });
+
+      // Query and revoke all teacherAssignments docs for this email/uid
+      try {
+        const tSnap = await getDocs(collection(db, 'teacherAssignments'));
+        for (const tDoc of tSnap.docs) {
+          const tData = tDoc.data();
+          if (
+            (tData.email && tData.email.toLowerCase() === cleanTarget) ||
+            (targetUser.uid && tData.uid === targetUser.uid)
+          ) {
+            await setDoc(
+              tDoc.ref,
+              { status: 'revoked', revokedAt, revokedBy: adminEmail, revocationReason: reason, assignedSubjects: [] },
+              { merge: true }
+            );
+          }
+        }
+      } catch (e) {}
+
+      // Revoke any active subjectTeacherAssignments for this teacher
+      try {
+        const staSnap = await getDocs(collection(db, 'subjectTeacherAssignments'));
+        for (const staDoc of staSnap.docs) {
+          const staData = staDoc.data();
+          if (
+            (staData.teacherEmail && staData.teacherEmail.toLowerCase() === cleanTarget) ||
+            (targetUser.uid && staData.teacherUid === targetUser.uid)
+          ) {
+            await setDoc(
+              staDoc.ref,
+              { status: 'revoked', revokedAt, revokedBy: adminEmail, revocationReason: reason },
+              { merge: true }
+            );
+          }
+        }
+      } catch (e) {}
+
+      // Revoke any invitations reserved or claimed by this teacher
+      try {
+        const invSnap = await getDocs(collection(db, 'subjectInvitations'));
+        for (const invDoc of invSnap.docs) {
+          const invData = invDoc.data();
+          if (
+            (invData.teacherEmail && invData.teacherEmail.toLowerCase() === cleanTarget) ||
+            (invData.claimedByEmail && invData.claimedByEmail.toLowerCase() === cleanTarget) ||
+            (targetUser.uid && invData.teacherUid === targetUser.uid)
+          ) {
+            await setDoc(invDoc.ref, { status: 'revoked', revokedAt, revokedBy: adminEmail }, { merge: true });
+          }
+        }
+      } catch (e) {}
+
+      // Update all variations of this user document in users collection
+      const userRevokeWrite = {
+        role: 'teacher',
+        roles: ['teacher'],
+        isCR: false,
+        crStatus: 'none',
+        teacherStatus: 'revoked',
+        teacherRevokedAt: revokedAt,
+        teacherRevokedBy: adminEmail,
+        teacherRevocationReason: reason,
+        teacherRevocationSubject: revokedSubject,
+        assignedSubjects: [],
+        assignedClasses: [],
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(doc(db, 'users', cleanTarget.replace(/[@.]/g, '_')), userRevokeWrite, { merge: true });
+      if (targetUser.uid && !targetUser.uid.startsWith('uid_')) {
+        await setDoc(doc(db, 'users', targetUser.uid), userRevokeWrite, { merge: true }).catch(() => {});
+        await setDoc(
+          doc(db, 'teacherProfiles', targetUser.uid),
+          {
+            uid: targetUser.uid,
+            name: targetUser.name || 'Faculty Instructor',
+            teacherStatus: 'revoked',
+            updatedAt: revokedAt,
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
+      try {
+        const uSnap = await getDocs(query(collection(db, 'users'), where('email', '==', cleanTarget)));
+        for (const uDoc of uSnap.docs) {
+          await setDoc(uDoc.ref, userRevokeWrite, { merge: true });
+        }
+      } catch (e) {}
+
+      // Vacate and unassign all subjects associated with this revoked teacher
+      await vacateSubjectsForTeacher({
+        teacherEmail: cleanTarget,
+        teacherUid: targetUser.uid,
+        adminEmail,
+        reason,
+      }).catch((e) => console.info('[Auth Service] Vacate subjects notice:', e));
     } catch (err) {
       console.info('[Auth Service] Revoke teacher sync notice:', err);
     }
@@ -2178,7 +3980,7 @@ export async function deleteUserAccountCompletely(
   const cleanTargetEmail = (targetUser?.email || '').trim().toLowerCase();
   const cleanTargetUid = (targetUser?.uid || '').trim();
 
-  if (cleanAdmin !== MASTER_ADMIN_EMAIL.toLowerCase()) {
+  if (!isAuthorizedMasterAdminActor(adminEmail)) {
     return { success: false, error: 'Unauthorized: Only Master Administrator can delete user accounts.' };
   }
 

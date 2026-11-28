@@ -9,12 +9,14 @@ import {
   ArrowLeft,
   CheckCircle2,
   Calendar,
-  Sparkles,
   HelpCircle,
   RotateCcw,
   FileSpreadsheet,
+  MessageCircle,
 } from 'lucide-react';
 import { ClassStudentItem } from '../../data/classRosterData';
+import { AdminUser, RepresentativeRoleType, StudentGender, normalizeStudentGender } from '../../data/adminData';
+import { UserAvatar } from '../common/UserAvatar';
 import {
   AttendanceSession,
   getDailyAttendanceSession,
@@ -22,15 +24,23 @@ import {
   formatDateKey,
   formatDisplayDate,
   StudentAttendanceRecord,
+  getSubjectSessionKey,
 } from '../../lib/attendanceService';
 import { downloadAttendancePDF, markReportGenerated } from '../../lib/pdfReportService';
+import { shareAttendanceOnWhatsApp } from '../../lib/attendanceImageService';
 import { CRAttendanceCorrectionModal } from './CRAttendanceCorrectionModal';
 import { CRPdfModal } from './CRPdfModal';
 
 interface CRAttendanceMarkingViewProps {
   assignedClass: string;
   crUser: { id: string; name: string; email: string };
+  viewer?: AdminUser;
   roster: ClassStudentItem[];
+  todaySubjectSessions?: AttendanceSession[];
+  preselectedSession?: AttendanceSession | null;
+  representativeMode?: RepresentativeRoleType;
+  genderScope?: StudentGender;
+  onSelectSubjectSession?: (session: AttendanceSession) => void;
   onBackToDashboard: () => void;
   onGoToHistory?: () => void;
   onAttendanceFinalized: (session: AttendanceSession) => void;
@@ -39,14 +49,45 @@ interface CRAttendanceMarkingViewProps {
 export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = ({
   assignedClass,
   crUser,
+  viewer,
   roster,
+  todaySubjectSessions = [],
+  preselectedSession = null,
+  representativeMode = 'cr',
+  genderScope,
+  onSelectSubjectSession,
   onBackToDashboard,
   onGoToHistory,
   onAttendanceFinalized,
 }) => {
+  const isGR = representativeMode === 'gr';
+  const resolvedGenderScope: StudentGender = genderScope || (isGR ? 'female' : 'male');
+  const repShort = isGR ? 'GR' : 'CR';
+  const groupLabel = isGR ? 'Girls' : 'Boys';
+  const isTrackFinalized = (sess: AttendanceSession | null | undefined): boolean => {
+    if (!sess) return false;
+    const track = resolvedGenderScope === 'female' ? sess.femaleTrack : sess.maleTrack;
+    if (track) return Boolean(track.finalized);
+    return !isGR && Boolean(sess.finalized && !sess.femaleTrack);
+  };
   const [selectedDate, setSelectedDate] = useState<string>(formatDateKey());
+  const [activeSession, setActiveSession] = useState<AttendanceSession | null>(
+    preselectedSession || (todaySubjectSessions.length > 0 ? todaySubjectSessions[0] : null)
+  );
   const [existingSession, setExistingSession] = useState<AttendanceSession | null>(null);
   const [isLoadingSession, setIsLoadingSession] = useState(false);
+
+  // Sync activeSession if preselectedSession changes from parent
+  useEffect(() => {
+    if (preselectedSession) {
+      setActiveSession(preselectedSession);
+      if (preselectedSession.date) {
+        setSelectedDate(preselectedSession.date);
+      }
+    } else if (!activeSession && todaySubjectSessions.length > 0) {
+      setActiveSession(todaySubjectSessions[0]);
+    }
+  }, [preselectedSession, todaySubjectSessions]);
 
   // Student status map: rollNumber -> 'present' | 'absent'
   const [attendanceMap, setAttendanceMap] = useState<Record<string, 'present' | 'absent'>>({});
@@ -66,26 +107,33 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
   // Correction Workflow Modal
   const [showCorrectionModal, setShowCorrectionModal] = useState(false);
 
-  // Check if session exists whenever selectedDate or assignedClass changes
+  // Check if session exists whenever selectedDate, assignedClass, or activeSession changes
   useEffect(() => {
     let isMounted = true;
     setIsLoadingSession(true);
     setSaveError(null);
 
-    getDailyAttendanceSession(assignedClass, selectedDate).then((sess) => {
+    getDailyAttendanceSession(
+      assignedClass,
+      selectedDate,
+      activeSession?.subjectId,
+      activeSession?.startTime
+    ).then((sess) => {
       if (!isMounted) return;
       setIsLoadingSession(false);
       setExistingSession(sess);
 
-      if (sess && sess.finalized) {
-        // Populate from existing finalized session
+      if (sess && isTrackFinalized(sess)) {
+        // Populate from existing finalized session for this gender track
         const map: Record<string, 'present' | 'absent'> = {};
-        Object.values(sess.records).forEach((r) => {
-          map[r.rollNumber] = r.status;
+        Object.values(sess.records || {}).forEach((r) => {
+          if (normalizeStudentGender(r.gender, 'male') === resolvedGenderScope) {
+            map[r.rollNumber] = r.status;
+          }
         });
         setAttendanceMap(map);
       } else {
-        // Unselected initial state as requested
+        // Unselected initial state as requested: neither present nor absent
         setAttendanceMap({});
       }
     });
@@ -93,7 +141,9 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
     return () => {
       isMounted = false;
     };
-  }, [assignedClass, selectedDate, roster]);
+  }, [assignedClass, selectedDate, activeSession?.subjectId, activeSession?.startTime, roster, resolvedGenderScope]);
+
+  const currentTrackFinalized = isTrackFinalized(existingSession);
 
   // Derived counts
   const totalEnrolled = roster.length;
@@ -120,7 +170,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
   });
 
   const toggleStatus = (rollNumber: string, status: 'present' | 'absent') => {
-    if (existingSession?.finalized) return; // Prevent silent modification of finalized records
+    if (currentTrackFinalized) return; // Prevent silent modification of finalized records
     setAttendanceMap((prev) => ({
       ...prev,
       [rollNumber]: status,
@@ -128,7 +178,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
   };
 
   const handleMarkAll = (status: 'present' | 'absent') => {
-    if (existingSession?.finalized) return;
+    if (currentTrackFinalized) return;
     const newMap: Record<string, 'present' | 'absent'> = {};
     roster.forEach((st) => {
       newMap[st.rollNumber] = status;
@@ -151,17 +201,33 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         const status = attendanceMap[st.rollNumber] === 'present' ? 'present' : 'absent';
         records[st.rollNumber] = {
           studentId: st.id,
+          ...(st.uid ? { studentUid: st.uid } : {}),
           studentName: st.name,
           studentEmail: st.email,
           rollNumber: st.rollNumber,
+          gender: st.gender || resolvedGenderScope,
           status,
-          notes: status === 'present' ? 'Attended' : 'Unexcused / Unmarked',
+          notes: status === 'present' ? 'Attended' : (attendanceMap[st.rollNumber] === 'absent' ? 'Absent' : 'Unmarked (Absent)'),
         };
       });
 
+      const sessionKey = activeSession?.subjectId && activeSession?.startTime
+        ? getSubjectSessionKey(assignedClass, selectedDate, activeSession.subjectId, activeSession.startTime)
+        : `${assignedClass.replace(/\s+/g, '_')}_${selectedDate}`;
+
       const newSession: AttendanceSession = {
-        id: `${assignedClass.replace(/\s+/g, '_')}_${selectedDate}`,
+        id: sessionKey,
         classId: assignedClass,
+        subjectId: activeSession?.subjectId,
+        subjectName: activeSession?.subjectName,
+        subjectCode: activeSession?.subjectCode,
+        startTime: activeSession?.startTime,
+        endTime: activeSession?.endTime,
+        displayTime: activeSession?.displayTime || (activeSession?.startTime ? `${activeSession.startTime} - ${activeSession.endTime}` : undefined),
+        teacherName: activeSession?.teacherName,
+        teacherEmail: activeSession?.teacherEmail,
+        room: activeSession?.room,
+        occurrenceId: activeSession?.occurrenceId,
         date: selectedDate,
         displayDate: formatDisplayDate(dateObj),
         dayOfWeek,
@@ -172,6 +238,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         presentCount,
         absentCount,
         attendancePercentage: attendanceRate,
+        status: 'done',
         finalized: true,
         finalizedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         records,
@@ -179,7 +246,10 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         pdfGeneratedAt: new Date().toISOString(),
       };
 
-      const result = await saveDailyAttendanceSession(newSession, false);
+      const result = await saveDailyAttendanceSession(newSession, false, undefined, {
+        genderScope: resolvedGenderScope,
+        representativeRole: representativeMode,
+      });
 
       if (!result.success) {
         setSaveError(result.error || 'Failed to save attendance record.');
@@ -212,26 +282,116 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
           <span>Dashboard</span>
         </button>
 
-        <span className="px-2.5 py-0.5 bg-[#493222] text-[#FFF9F1] text-[10px] font-bold rounded-md">
-          {assignedClass}
-        </span>
+        <div className="flex items-center gap-1.5">
+          <span className="px-2.5 py-0.5 bg-[#EAF2E9] text-[#4E694C] border border-[#C5DEC3] text-[10px] font-bold rounded-md">
+            {groupLabel} Attendance · {repShort}
+          </span>
+          <span className="px-2.5 py-0.5 bg-[#493222] text-[#FFF9F1] text-[10px] font-bold rounded-md">
+            {assignedClass}
+          </span>
+        </div>
       </div>
 
       <div>
         <h1 className="text-xl font-bold text-[#38271C] tracking-tight">
-          Mark Daily Whole-Class Attendance
+          {activeSession?.subjectName
+            ? `Mark ${groupLabel} Attendance: ${activeSession.subjectName}`
+            : `Mark ${groupLabel} Attendance`}
         </h1>
         <p className="text-xs text-[#806A56] mt-0.5">
-          One single official session per date covering all enrolled students in {assignedClass}
+          {activeSession?.subjectName
+            ? `${groupLabel}-only track for ${activeSession.subjectCode || 'Course'} · ${activeSession.displayTime || (activeSession.startTime ? `${activeSession.startTime} - ${activeSession.endTime}` : 'Scheduled Class')}`
+            : `Strict ${groupLabel.toLowerCase()}-only attendance track for ${assignedClass}. ${isGR ? 'CR' : 'GR'} records merge independently into the same daily session.`}
         </p>
       </div>
+
+      {/* 1.5 Today's Scheduled Subject Sessions Selector */}
+      {todaySubjectSessions.length > 0 && (
+        <div className="p-3 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold text-[#806A56] uppercase tracking-wider">
+              Today's Scheduled Classes ({assignedClass})
+            </span>
+            <span className="text-[10px] font-semibold text-[#806A56]">
+              {todaySubjectSessions.length} Classes Today
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+            {todaySubjectSessions.map((sess) => {
+              const isSelected =
+                activeSession?.subjectId === sess.subjectId &&
+                activeSession?.startTime === sess.startTime;
+              const isDone = isTrackFinalized(sess);
+              const isPending = !isDone && (sess.status === 'pending' || sess.status === 'done');
+
+              return (
+                <button
+                  key={sess.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveSession(sess);
+                    onSelectSubjectSession?.(sess);
+                  }}
+                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
+                    isSelected
+                      ? 'bg-[#493222] text-[#FFF9F1] border-[#38271C] shadow-sm'
+                      : 'bg-white hover:bg-[#F8F0E5] text-[#38271C] border-[#E6D8C7]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1.5 mb-1">
+                    <span
+                      className={`text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded ${
+                        isSelected
+                          ? 'bg-[#FFF9F1]/20 text-amber-200'
+                          : 'bg-[#EFE3D3] text-[#493222]'
+                      }`}
+                    >
+                      {sess.subjectCode || 'CLASS'}
+                    </span>
+                    <span
+                      className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
+                        isDone
+                          ? isSelected
+                            ? 'bg-emerald-400/30 text-emerald-200'
+                            : 'bg-[#EAF2E9] text-[#668064]'
+                          : isPending
+                          ? isSelected
+                            ? 'bg-amber-400/30 text-amber-200 animate-pulse'
+                            : 'bg-amber-100 text-amber-800'
+                          : isSelected
+                          ? 'bg-white/20 text-[#FFF9F1]'
+                          : 'bg-slate-100 text-slate-600'
+                      }`}
+                    >
+                      {isDone ? 'Finalized' : isPending ? 'Pending' : 'Upcoming'}
+                    </span>
+                  </div>
+
+                  <h4 className="font-bold text-xs truncate">
+                    {sess.subjectName}
+                  </h4>
+                  <div
+                    className={`flex items-center justify-between text-[10px] mt-1 ${
+                      isSelected ? 'text-[#FFF9F1]/80' : 'text-[#806A56]'
+                    }`}
+                  >
+                    <span>{sess.displayTime || (sess.startTime ? `${sess.startTime} - ${sess.endTime}` : 'Session')}</span>
+                    <span>{sess.room || 'Room'}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* 2. Date Selection & Status Banner */}
       <div className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl shadow-2xs space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Calendar className="w-4 h-4 text-[#493222]" />
-            <span className="text-xs font-bold text-[#38271C]">Select Attendance Date:</span>
+            <span className="text-xs font-bold text-[#38271C]">Date:</span>
             <input
               type="date"
               value={selectedDate}
@@ -241,10 +401,10 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
           </div>
 
           {/* Existing record status indicator */}
-          {existingSession?.finalized && (
+          {currentTrackFinalized && existingSession && (
             <div className="flex items-center gap-2 self-start sm:self-auto">
               <span className="px-2.5 py-1 bg-[#EAF2E9] text-[#668064] text-[10px] font-bold rounded-full flex items-center gap-1">
-                <Check className="w-3 h-3" /> Record Finalized
+                <Check className="w-3 h-3" /> {groupLabel} Track Finalized
               </span>
               <button
                 type="button"
@@ -258,12 +418,12 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         </div>
 
         {/* Existing Session Alert */}
-        {existingSession?.finalized && (
+        {currentTrackFinalized && existingSession && (
           <div className="p-3 bg-[#EAF2E9]/60 border border-[#C5DEC3] rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[#668064]">
             <div className="flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>
-                Attendance for <strong>{existingSession.displayDate}</strong> is locked and archived.
+                {groupLabel} attendance for <strong>{existingSession.subjectName || existingSession.classId}</strong> ({existingSession.displayDate}) is locked &amp; archived.
               </span>
             </div>
             <div className="flex items-center gap-1.5 self-end sm:self-auto">
@@ -280,7 +440,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
                 className="px-2.5 py-1 bg-[#493222] text-[#FFF9F1] rounded-lg font-bold text-[11px] hover:bg-[#38271C] flex items-center gap-1 cursor-pointer"
               >
                 <FileDown className="w-3.5 h-3.5" />
-                <span>Download PDF</span>
+                <span>Download Subject PDF</span>
               </button>
             </div>
           </div>
@@ -321,7 +481,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         </div>
 
         {/* Quick Marking Buttons */}
-        {!existingSession?.finalized && (
+        {!currentTrackFinalized && (
           <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
             <button
               type="button"
@@ -345,9 +505,11 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
       <div className="bg-white border border-[#E6D8C7] rounded-3xl overflow-hidden shadow-2xs divide-y divide-[#E6D8C7]">
         {roster.length === 0 ? (
           <div className="p-8 text-center text-xs text-[#806A56] space-y-1.5">
-            <p className="font-bold text-sm text-[#38271C]">No students are assigned to this class yet.</p>
+            <p className="font-bold text-sm text-[#38271C]">
+              No {resolvedGenderScope === 'female' ? 'female' : 'male'} students are registered in this section yet.
+            </p>
             <p className="text-[11px] text-[#806A56]">
-              Once students are enrolled into {assignedClass}, they will appear here automatically.
+              Once {resolvedGenderScope === 'female' ? 'female' : 'male'} students are enrolled into {assignedClass}, they will appear here automatically for {repShort} attendance marking.
             </p>
           </div>
         ) : filteredRoster.length === 0 ? (
@@ -357,19 +519,36 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         ) : (
           filteredRoster.map((st, index) => {
             const isPresent = attendanceMap[st.rollNumber] === 'present';
+            const isAbsent = attendanceMap[st.rollNumber] === 'absent';
             return (
               <div
                 key={st.id}
                 className="p-3.5 flex items-center justify-between gap-3 hover:bg-[#F8F0E5]/50 transition-colors"
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <span className="w-6 text-[11px] font-bold text-[#806A56] text-center">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-5 text-[11px] font-bold text-[#806A56] text-center shrink-0">
                     {index + 1}
                   </span>
+                  <UserAvatar
+                    name={st.name}
+                    target={{
+                      uid: st.uid,
+                      id: st.id,
+                      email: st.email,
+                      assignedClass: st.class || assignedClass,
+                      profileImage: st.profileImage ?? null,
+                    }}
+                    viewer={viewer}
+                    portalContext="cr_portal"
+                    fallbackAvatarUrl={st.avatarUrl}
+                    size="sm"
+                    shape="circle"
+                    tone="warm"
+                  />
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
                       <span className="font-bold text-xs text-[#38271C] truncate">{st.name}</span>
-                      <span className="font-mono text-[10px] font-bold px-1.5 py-0.2 bg-[#EFE3D3] text-[#493222] rounded">
+                      <span className="font-mono text-[10px] font-bold px-1.5 py-0.2 bg-[#EFE3D3] text-[#493222] rounded shrink-0">
                         {st.rollNumber}
                       </span>
                     </div>
@@ -383,7 +562,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    disabled={existingSession?.finalized}
+                    disabled={currentTrackFinalized}
                     onClick={() => toggleStatus(st.rollNumber, 'present')}
                     className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer disabled:opacity-80 ${
                       isPresent
@@ -397,10 +576,10 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
 
                   <button
                     type="button"
-                    disabled={existingSession?.finalized}
+                    disabled={currentTrackFinalized}
                     onClick={() => toggleStatus(st.rollNumber, 'absent')}
                     className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer disabled:opacity-80 ${
-                      !isPresent
+                      isAbsent
                         ? 'bg-[#C84B31] text-white shadow-xs'
                         : 'bg-[#F8F0E5] text-[#806A56] hover:bg-[#EFE3D3]'
                     }`}
@@ -416,14 +595,14 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
       </div>
 
       {/* 6. Bottom Sticky Finalize Bar */}
-      {!existingSession?.finalized && (
+      {!currentTrackFinalized && roster.length > 0 && (
         <div className="sticky bottom-4 z-20 p-4 bg-[#FFF9F1]/95 backdrop-blur-md border border-[#E6D8C7] rounded-2xl shadow-xl flex items-center justify-between gap-3">
           <div>
             <span className="text-xs font-bold text-[#38271C] block">
-              {presentCount} Present · {absentCount} Absent
+              {presentCount} Present · {absentCount} Absent ({groupLabel})
             </span>
             <span className="text-[11px] text-[#806A56]">
-              {attendanceRate}% Class Attendance Rate
+              {attendanceRate}% {groupLabel} Attendance Rate
             </span>
           </div>
 
@@ -433,7 +612,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
             className="px-5 py-2.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer active:scale-95"
           >
             <CalendarCheck className="w-4 h-4" />
-            <span>Review & Save</span>
+            <span>Review &amp; Save</span>
           </button>
         </div>
       )}
@@ -443,10 +622,10 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
           <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 max-w-sm w-full shadow-2xl text-[#38271C] space-y-4">
             <h3 className="font-serif text-lg font-bold text-[#38271C]">
-              Review Daily Attendance
+              Review {activeSession?.subjectName ? `${activeSession.subjectName} Attendance` : 'Class Attendance'}
             </h3>
             <p className="text-xs text-[#806A56] leading-relaxed">
-              You are finalizing whole-class attendance for <strong className="text-[#38271C]">{assignedClass}</strong> on{' '}
+              You are finalizing attendance for <strong className="text-[#38271C]">{activeSession?.subjectName || assignedClass}</strong> ({activeSession?.displayTime || 'Scheduled Session'}) on{' '}
               <strong className="text-[#38271C]">{formatDisplayDate(new Date(selectedDate))}</strong>.
             </p>
 
@@ -526,38 +705,63 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
             </div>
 
             <h3 className="font-serif text-xl font-bold text-[#38271C]">
-              Attendance Saved Successfully
+              {savedSession.subjectName ? `${savedSession.subjectName} Attendance Saved` : 'Attendance Saved Successfully'}
             </h3>
 
             <p className="text-xs text-[#806A56] leading-relaxed">
-              Official daily attendance record for <strong className="text-[#38271C]">{savedSession.classId}</strong> on{' '}
-              <strong className="text-[#38271C]">{savedSession.displayDate}</strong> has been finalized and archived.
+              Official attendance record for <strong className="text-[#38271C]">{savedSession.subjectName || savedSession.classId}</strong> ({savedSession.displayTime || savedSession.displayDate}) has been finalized and archived.
             </p>
 
             {/* Quick Metrics Recap */}
             <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl grid grid-cols-3 gap-2 text-center text-xs">
               <div>
-                <span className="text-[10px] font-bold text-[#668064] uppercase block">Present</span>
-                <span className="text-sm font-bold text-[#668064]">{savedSession.presentCount}</span>
+                <span className="text-[10px] font-bold text-[#668064] uppercase block">Present ({groupLabel})</span>
+                <span className="text-sm font-bold text-[#668064] tabular-nums">
+                  {(resolvedGenderScope === 'female' ? savedSession.femaleTrack?.presentCount : savedSession.maleTrack?.presentCount) ?? presentCount}
+                </span>
               </div>
               <div>
-                <span className="text-[10px] font-bold text-[#C84B31] uppercase block">Absent</span>
-                <span className="text-sm font-bold text-[#C84B31]">{savedSession.absentCount}</span>
+                <span className="text-[10px] font-bold text-[#C84B31] uppercase block">Absent ({groupLabel})</span>
+                <span className="text-sm font-bold text-[#C84B31] tabular-nums">
+                  {(resolvedGenderScope === 'female' ? savedSession.femaleTrack?.absentCount : savedSession.maleTrack?.absentCount) ?? absentCount}
+                </span>
               </div>
               <div>
                 <span className="text-[10px] font-bold text-[#493222] uppercase block">Rate</span>
-                <span className="text-sm font-bold text-[#493222]">{savedSession.attendancePercentage}%</span>
+                <span className="text-sm font-bold text-[#493222] tabular-nums">
+                  {(resolvedGenderScope === 'female' ? savedSession.femaleTrack?.attendancePercentage : savedSession.maleTrack?.attendancePercentage) ?? attendanceRate}%
+                </span>
               </div>
             </div>
 
-            {/* Three Screen 09 Action Buttons */}
+            {/* Action Buttons */}
             <div className="space-y-2 pt-1">
               <button
                 type="button"
-                onClick={() => setPreviewingPdfSession(savedSession)}
+                onClick={() => downloadAttendancePDF(savedSession)}
                 className="w-full py-2.5 px-4 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
               >
                 <FileDown className="w-4 h-4" />
+                <span>Download Subject PDF</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await shareAttendanceOnWhatsApp(savedSession, savedSession.teacherWhatsappNumber);
+                  alert(res.message);
+                }}
+                className="w-full py-2.5 px-4 bg-[#EAF2E9] hover:bg-[#D5E8D3] text-[#1E6F3B] border border-[#C5DEC3] text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
+              >
+                <MessageCircle className="w-4 h-4 fill-current" />
+                <span>Share Roster Image on WhatsApp</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPreviewingPdfSession(savedSession)}
+                className="w-full py-2 px-4 bg-[#F8F0E5] hover:bg-[#EFE3D3] border border-[#E6D8C7] text-[#493222] text-xs font-bold rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              >
                 <span>View PDF Report</span>
               </button>
 
@@ -605,6 +809,8 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
           session={existingSession}
           roster={roster}
           crName={crUser.name}
+          representativeMode={representativeMode}
+          genderScope={resolvedGenderScope}
           onClose={() => setShowCorrectionModal(false)}
           onSuccess={(revised) => {
             setExistingSession(revised);

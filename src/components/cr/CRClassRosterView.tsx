@@ -1,23 +1,47 @@
 import React, { useState } from 'react';
 import { Search, Users, Check, X, ArrowLeft, Filter, Phone, Mail, GraduationCap } from 'lucide-react';
 import { ClassStudentItem } from '../../data/classRosterData';
+import { AdminUser, RepresentativeRoleType, StudentGender } from '../../data/adminData';
 import { AttendanceSession } from '../../lib/attendanceService';
+import { UserAvatar } from '../common/UserAvatar';
 
 interface CRClassRosterViewProps {
   assignedClass: string;
   roster: ClassStudentItem[];
+  viewer?: AdminUser;
   todaySession: AttendanceSession | null;
+  representativeMode?: RepresentativeRoleType;
+  genderScope?: StudentGender;
   onBackToDashboard: () => void;
 }
 
 export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
   assignedClass,
   roster,
+  viewer,
   todaySession,
+  representativeMode = 'cr',
+  genderScope,
   onBackToDashboard,
 }) => {
+  const isGR = representativeMode === 'gr';
+  const resolvedGenderScope: StudentGender = genderScope || (isGR ? 'female' : 'male');
+  const groupLabel = isGR ? 'Girls' : 'Boys';
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'present' | 'absent'>('all');
+
+  const isTrackFinalized = Boolean(
+    todaySession &&
+      (resolvedGenderScope === 'female'
+        ? todaySession.femaleTrack?.finalized
+        : todaySession.maleTrack?.finalized || (!todaySession.femaleTrack && todaySession.finalized))
+  );
+  const scopedPresentCount = roster.filter(
+    (st) => todaySession?.records?.[st.rollNumber]?.status === 'present'
+  ).length;
+  const scopedAbsentCount = roster.filter(
+    (st) => todaySession?.records?.[st.rollNumber]?.status === 'absent'
+  ).length;
 
   const filtered = roster.filter((st) => {
     const todayStatus = todaySession?.records[st.rollNumber]?.status;
@@ -56,10 +80,10 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
 
       <div>
         <h1 className="text-xl font-bold text-[#38271C] tracking-tight">
-          Class Students Roster
+          {groupLabel} Class Roster
         </h1>
         <p className="text-xs text-[#806A56] mt-0.5">
-          Official enrollment directory for {assignedClass} ({roster.length} registered students)
+          {isGR ? 'Female' : 'Male'} enrollment directory for {assignedClass} ({roster.length} registered {groupLabel.toLowerCase()})
         </p>
       </div>
 
@@ -77,7 +101,7 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
         </div>
 
         {/* Tab Filters */}
-        {todaySession?.finalized && (
+        {isTrackFinalized && (
           <div className="flex items-center gap-1.5 pt-1">
             <span className="text-[10px] font-bold text-[#806A56] mr-1">Filter:</span>
             <button
@@ -98,7 +122,7 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
                   : 'bg-white text-[#668064] hover:bg-[#EAF2E9]'
               }`}
             >
-              Present Today ({todaySession.presentCount})
+              Present Today ({scopedPresentCount})
             </button>
             <button
               onClick={() => setFilterMode('absent')}
@@ -108,7 +132,7 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
                   : 'bg-white text-[#C84B31] hover:bg-[#FDE8E4]'
               }`}
             >
-              Absent Today ({todaySession.absentCount})
+              Absent Today ({scopedAbsentCount})
             </button>
           </div>
         )}
@@ -119,9 +143,11 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
         {roster.length === 0 ? (
           <div className="p-8 text-center text-xs text-[#806A56] bg-white rounded-2xl border border-[#E6D8C7] space-y-1.5">
             <Users className="w-8 h-8 mx-auto text-[#806A56]/50" />
-            <p className="font-bold text-sm text-[#38271C]">No students are assigned to this class yet.</p>
+            <p className="font-bold text-sm text-[#38271C]">
+              No {isGR ? 'female' : 'male'} students are registered in this section yet.
+            </p>
             <p className="text-[11px] text-[#806A56]">
-              Enrolled students will appear here once registered for {assignedClass}.
+              Enrolled {isGR ? 'female' : 'male'} students will appear here once registered for {assignedClass}.
             </p>
           </div>
         ) : filtered.length === 0 ? (
@@ -137,9 +163,23 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
                 className="p-3.5 bg-white border border-[#E6D8C7] rounded-2xl shadow-2xs hover:shadow-xs transition-shadow flex items-center justify-between gap-3"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-xl bg-[#EFE3D3] text-[#493222] font-bold text-sm flex items-center justify-center shrink-0">
-                    {st.name.charAt(0)}
-                  </div>
+                  <UserAvatar
+                    name={st.name}
+                    target={{
+                      uid: st.uid,
+                      id: st.id,
+                      email: st.email,
+                      assignedClass: st.class || assignedClass,
+                      profileImage: st.profileImage ?? null,
+                    }}
+                    viewer={viewer}
+                    portalContext="cr_portal"
+                    fallbackAvatarUrl={st.avatarUrl}
+                    size="md"
+                    shape="rounded"
+                    tone="warm"
+                    className="w-10 h-10 rounded-xl"
+                  />
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="font-bold text-xs sm:text-sm text-[#38271C] truncate">

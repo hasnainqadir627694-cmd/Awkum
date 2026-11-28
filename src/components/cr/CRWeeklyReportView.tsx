@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { Calendar, FileDown, ArrowLeft, Check, X, ShieldCheck } from 'lucide-react';
 import { ClassStudentItem } from '../../data/classRosterData';
+import { RepresentativeRoleType, StudentGender } from '../../data/adminData';
 import { AttendanceSession } from '../../lib/attendanceService';
 import { generateWeeklyAttendancePDF } from '../../lib/pdfReportService';
 
@@ -8,6 +9,8 @@ interface CRWeeklyReportViewProps {
   assignedClass: string;
   roster: ClassStudentItem[];
   sessions: AttendanceSession[];
+  representativeMode?: RepresentativeRoleType;
+  genderScope?: StudentGender;
   onBackToDashboard: () => void;
 }
 
@@ -15,8 +18,17 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
   assignedClass,
   roster,
   sessions,
+  representativeMode = 'cr',
+  genderScope,
   onBackToDashboard,
 }) => {
+  const isGR = representativeMode === 'gr';
+  const resolvedGenderScope: StudentGender = genderScope || (isGR ? 'female' : 'male');
+  const groupLabel = isGR ? 'Girls' : 'Boys';
+  const isTrackFinalized = (s: AttendanceSession) =>
+    resolvedGenderScope === 'female'
+      ? Boolean(s.femaleTrack?.finalized)
+      : Boolean(s.maleTrack?.finalized || (!s.femaleTrack && s.finalized));
   // Helper to get Monday of current week
   const getMondayOfCurrentWeek = (d: Date = new Date()) => {
     const date = new Date(d);
@@ -48,11 +60,11 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
   const weekEndDateStr = weekDays[6].display;
   const yearStr = currentWeekStart.getFullYear();
 
-  // Filter sessions occurring within this week
+  // Filter sessions occurring within this week for the active gender track
   const weekSessions = useMemo(() => {
     const dateSet = new Set(weekDays.map((d) => d.dateStr));
-    return sessions.filter((s) => dateSet.has(s.date) && s.finalized);
-  }, [sessions, weekDays]);
+    return sessions.filter((s) => dateSet.has(s.date) && isTrackFinalized(s));
+  }, [sessions, weekDays, resolvedGenderScope]);
 
   const handlePrevWeek = () => {
     const prev = new Date(currentWeekStart);
@@ -90,10 +102,10 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-[#38271C] tracking-tight">
-            Weekly Attendance Report
+            Weekly {groupLabel} Attendance Report
           </h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Automatically aggregated from finalized daily whole-class sessions
+            Automatically aggregated from finalized daily {groupLabel.toLowerCase()} attendance tracks
           </p>
         </div>
 
@@ -212,7 +224,7 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
               {roster.length === 0 && (
                 <tr>
                   <td colSpan={12} className="p-8 text-center text-xs text-[#806A56]">
-                    No students enrolled in {assignedClass}.
+                    No {isGR ? 'female' : 'male'} students enrolled in {assignedClass}.
                   </td>
                 </tr>
               )}

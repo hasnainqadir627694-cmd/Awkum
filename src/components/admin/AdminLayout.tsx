@@ -8,6 +8,7 @@ import {
   Briefcase,
   UserCheck,
   CalendarCheck,
+  CalendarDays,
   CheckSquare,
   Megaphone,
   Palette,
@@ -17,16 +18,17 @@ import {
   Menu,
   X,
   Search,
-  Bell,
   ChevronDown,
   Database,
   RefreshCw,
+  ShieldAlert,
 } from 'lucide-react';
 import { AwkumEmblem } from '../common/AwkumLogo';
+import { UserAvatar } from '../common/UserAvatar';
 import { AdminUser, AuditLogItem, INITIAL_AUDIT_LOGS, INITIAL_USERS, UserRole } from '../../data/adminData';
 import { AdminDashboardOverview } from './AdminDashboardOverview';
 import { UserManagementView } from './UserManagementView';
-import { ClassesSectionsView } from './ClassesSectionsView';
+import { AcademicStructureView } from './AcademicStructureView';
 import { SubjectsManagementView } from './SubjectsManagementView';
 import { TeacherAssignmentsView } from './TeacherAssignmentsView';
 import { CRAssignmentsView } from './CRAssignmentsView';
@@ -37,8 +39,11 @@ import { BrandingAppearanceView } from './BrandingAppearanceView';
 import { SystemActivityLogsView } from './SystemActivityLogsView';
 import { SettingsSecurityView } from './SettingsSecurityView';
 import { PanelAccessManagementView } from './PanelAccessManagementView';
+import { DangerZoneResetView } from './DangerZoneResetView';
+import { AcademicCalendarView } from './AcademicCalendarView';
 import {
   recordAuditLog,
+  subscribeToAuditLogs,
   grantCRAccess,
   grantTeacherAccess,
   revokeCRAccess,
@@ -49,8 +54,11 @@ import {
   getAllRegisteredUsersFromFirestore,
   getRegisteredUsers,
   updateUserAccountStatus,
+  syncAggregateStatsFromUsers,
+  isAuthorizedMasterAdminActor,
 } from '../../lib/authService';
 import { revokeSubjectTeacher } from '../../lib/subjectService';
+import { revokeSectionGR } from '../../lib/academicStructureService';
 
 interface AdminLayoutProps {
   currentUser: AdminUser;
@@ -62,18 +70,23 @@ export type AdminViewType =
   | 'users'
   | 'panel-access'
   | 'classes'
+  | 'calendar'
   | 'subjects'
   | 'teachers'
   | 'crs'
+  | 'grs'
   | 'attendance'
   | 'assignments'
   | 'announcements'
   | 'branding'
   | 'logs'
-  | 'settings';
+  | 'settings'
+  | 'danger-zone';
 
 export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout }) => {
   const [activeView, setActiveView] = useState<AdminViewType>('dashboard');
+  const canAccessDangerZone =
+    currentUser.role === 'master_admin' && isAuthorizedMasterAdminActor(currentUser.email);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [users, setUsers] = useState<AdminUser[]>(() => getRegisteredUsers());
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>(INITIAL_AUDIT_LOGS);
@@ -92,8 +105,9 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
     // Initial fetch from Firestore
     getAllRegisteredUsersFromFirestore()
       .then((initialUsers) => {
-        if (Array.isArray(initialUsers) && initialUsers.length > 0) {
+        if (Array.isArray(initialUsers)) {
           setUsers(initialUsers);
+          syncAggregateStatsFromUsers(initialUsers).catch(() => {});
         }
         setIsFirebaseSyncing(false);
         setLastSyncTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
@@ -105,14 +119,17 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
 
     // Real-time listener for user registrations and role updates
     const unsubscribe = subscribeToAllUsers((liveUsers) => {
-      if (Array.isArray(liveUsers) && liveUsers.length > 0) {
+      if (Array.isArray(liveUsers)) {
         setUsers(liveUsers);
+        syncAggregateStatsFromUsers(liveUsers).catch(() => {});
         setLastSyncTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
       }
     });
 
     const handleCustomReg = () => {
-      setUsers([...getRegisteredUsers()]);
+      const updated = [...getRegisteredUsers()];
+      setUsers(updated);
+      syncAggregateStatsFromUsers(updated).catch(() => {});
     };
     window.addEventListener('classhub_user_registered', handleCustomReg);
     window.addEventListener('classhub_user_role_changed', handleCustomReg);
@@ -124,11 +141,19 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
     };
   }, []);
 
+  // Real-time synchronization of system audit logs from Firebase Firestore
+  useEffect(() => {
+    const unsubLogs = subscribeToAuditLogs((liveLogs) => {
+      setAuditLogs(liveLogs);
+    });
+    return () => unsubLogs();
+  }, []);
+
   const handleRefreshFirebaseUsers = async () => {
     setIsFirebaseSyncing(true);
     try {
       const fresh = await getAllRegisteredUsersFromFirestore();
-      if (Array.isArray(fresh) && fresh.length > 0) {
+      if (Array.isArray(fresh)) {
         setUsers(fresh);
       }
       setLastSyncTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
@@ -159,6 +184,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
                 status: updates.status === 'suspended' ? 'warning' : 'success',
               };
               setAuditLogs((prevLogs) => [logItem, ...prevLogs]);
+              recordAuditLog(logItem).catch(() => {});
             }
 
             return updated;
@@ -187,16 +213,82 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
     }
   };
 
-  const handleRevokeRole = async (targetUser: AdminUser, role: 'teacher' | 'cr', subjectId?: string) => {
+  const handleRevokeRole = async (targetUser: AdminUser, role: 'teacher' | 'cr' | 'gr', subjectId?: string) => {
     if (role === 'teacher') {
       if (subjectId) {
-        await revokeSubjectTeacher({ subjectId, adminEmail: currentUser.email });
+        const res = await revokeSubjectTeacher({ subjectId, adminEmail: currentUser.email });
+        if (!res.success) {
+          throw new Error(res.error || 'Failed to revoke subject assignment.');
+        }
       } else {
-        await revokeTeacherAccess(currentUser.email, targetUser.email);
+        const res = await revokeTeacherAccess(currentUser.email, targetUser.email);
+        if (!res.success) {
+          throw new Error(res.error || 'Failed to revoke Teacher role.');
+        }
       }
     } else if (role === 'cr') {
-      await revokeCRAccess(currentUser.email, targetUser.email);
+      const res = await revokeCRAccess(currentUser.email, targetUser.email);
+      if (!res.success) {
+        throw new Error(res.error || 'Failed to revoke CR role.');
+      }
+    } else if (role === 'gr') {
+      if (!targetUser.sectionId) {
+        throw new Error('Open Girl Representatives to revoke this section GR assignment.');
+      }
+      const res = await revokeSectionGR(targetUser.sectionId, 'Revoked by Master Administrator');
+      if (!res.success) {
+        throw new Error(res.error || 'Failed to revoke GR role.');
+      }
     }
+
+    setUsers((prev) =>
+      prev.map((u) => {
+        if (u.id === targetUser.id || u.email.toLowerCase() === targetUser.email.toLowerCase()) {
+          if (role === 'teacher') {
+            if (subjectId) {
+              const remaining = (u.assignedSubjects || []).filter((s) => s !== subjectId);
+              return {
+                ...u,
+                teacherStatus: 'active',
+                subjectAccessStatus: remaining.length === 0 ? 'revoked' : 'active',
+                role: 'teacher',
+                roles: ['teacher'],
+                assignedSubjects: remaining,
+              };
+            }
+            return {
+              ...u,
+              teacherStatus: 'revoked',
+              role: 'teacher',
+              roles: ['teacher'],
+              isCR: false,
+              crStatus: 'none',
+              assignedSubjects: [],
+              assignedClasses: [],
+              teacherRevocationSubject: u.teacherRevocationSubject || u.assignedSubjects?.[0],
+            };
+          } else if (role === 'cr') {
+            return {
+              ...u,
+              crStatus: 'revoked',
+              isCR: false,
+              role: u.role === 'cr' ? 'student' : u.role,
+              roles: (u.roles || []).filter((r) => r !== 'cr'),
+            };
+          } else if (role === 'gr') {
+            return {
+              ...u,
+              grStatus: 'revoked',
+              isGR: false,
+              role: u.role === 'gr' ? 'student' : u.role,
+              roles: (u.roles || []).filter((r) => r !== 'gr'),
+            };
+          }
+        }
+        return u;
+      })
+    );
+
     await handleRefreshFirebaseUsers();
   };
 
@@ -285,9 +377,11 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
     { id: 'users' as AdminViewType, label: 'User Management', icon: Users },
     { id: 'panel-access' as AdminViewType, label: 'Panel Access Mgmt', icon: Shield, highlight: true },
     { id: 'classes' as AdminViewType, label: 'Classes & Sections', icon: Layers },
+    { id: 'calendar' as AdminViewType, label: 'Academic Calendar', icon: CalendarDays },
     { id: 'subjects' as AdminViewType, label: 'Subjects Management', icon: BookOpen },
     { id: 'teachers' as AdminViewType, label: 'Teacher Assignments', icon: Briefcase },
     { id: 'crs' as AdminViewType, label: 'Class Representatives', icon: UserCheck },
+    { id: 'grs' as AdminViewType, label: 'Girl Representatives', icon: UserCheck },
     { id: 'attendance' as AdminViewType, label: 'Attendance Overview', icon: CalendarCheck },
     { id: 'assignments' as AdminViewType, label: 'Assignments Overview', icon: CheckSquare },
     { id: 'announcements' as AdminViewType, label: 'Announcements', icon: Megaphone },
@@ -336,13 +430,41 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
           })}
         </nav>
 
+        {canAccessDangerZone && (
+          <div className="px-3 pt-2.5 pb-2.5 border-t border-red-900/50 bg-[#1A0E0C]">
+            <button
+              type="button"
+              onClick={() => setActiveView('danger-zone')}
+              className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
+                activeView === 'danger-zone'
+                  ? 'bg-[#C84B31] text-white border-[#E06D56] shadow-xs'
+                  : 'bg-red-950/60 text-red-200 border-red-900/60 hover:bg-red-900/70 hover:text-white'
+              }`}
+            >
+              <ShieldAlert className="w-4 h-4 shrink-0 text-red-300" />
+              <span className="truncate">Danger Zone — Data Reset</span>
+            </button>
+          </div>
+        )}
+
         {/* Bottom User Profile & Logout */}
         <div className="p-4 border-t border-[#38251A] bg-[#1C120B]/70 flex items-center justify-between">
           <div className="flex items-center gap-2.5 min-w-0">
-            <img
-              src={currentUser.avatarUrl || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&q=80&w=200'}
-              alt={currentUser.name}
-              className="w-8 h-8 rounded-full object-cover border border-amber-400/40 shrink-0"
+            <UserAvatar
+              name={currentUser.name}
+              target={{
+                uid: currentUser.uid,
+                id: currentUser.id,
+                email: currentUser.email,
+                profileImage: currentUser.profileImage ?? null,
+              }}
+              viewer={currentUser}
+              portalContext="admin_portal"
+              fallbackAvatarUrl={currentUser.avatarUrl}
+              size="xs"
+              shape="circle"
+              tone="dark"
+              className="w-8 h-8 border-amber-400/40"
             />
             <div className="flex flex-col min-w-0">
               <span className="text-xs font-bold text-white truncate">{currentUser.name}</span>
@@ -433,9 +555,23 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
                         }}
                         className="p-3 hover:bg-[#F3E9DD] transition-colors cursor-pointer flex items-center gap-2.5 text-left"
                       >
-                        <div className="w-8 h-8 rounded-full bg-[#EFE3D3] text-[#493222] font-bold text-xs flex items-center justify-center shrink-0">
-                          {matchedUser.name.charAt(0)}
-                        </div>
+                        <UserAvatar
+                          name={matchedUser.name}
+                          target={{
+                            uid: matchedUser.uid,
+                            id: matchedUser.id,
+                            email: matchedUser.email,
+                            assignedClass: matchedUser.assignedClass,
+                            profileImage: matchedUser.profileImage ?? null,
+                          }}
+                          viewer={currentUser}
+                          portalContext="admin_portal"
+                          fallbackAvatarUrl={matchedUser.avatarUrl}
+                          size="xs"
+                          shape="circle"
+                          tone="warm"
+                          className="w-8 h-8"
+                        />
                         <div className="flex-1 min-w-0">
                           <span className="font-bold text-xs text-[#38271C]">{matchedUser.name}</span>
                           <span className="text-[10px] text-[#806A56] font-mono block truncate">{matchedUser.email}</span>
@@ -450,18 +586,8 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
             </div>
           </div>
 
-          {/* Right: Notifications & Profile Pill */}
+          {/* Right: Profile Pill */}
           <div className="flex items-center gap-3">
-            <button
-              onClick={() => setActiveView('announcements')}
-              className="relative p-2 text-[#493222] hover:bg-[#F3E9DD] rounded-xl cursor-pointer"
-              title="Notifications"
-            >
-              <Bell className="w-4 h-4" />
-              <span className="absolute top-1.5 right-1.5 w-4 h-4 bg-[#C84B31] text-white text-[9px] font-bold rounded-full flex items-center justify-center">
-                1
-              </span>
-            </button>
 
             {/* Profile Dropdown */}
             <div className="relative">
@@ -469,10 +595,21 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
                 onClick={() => setProfileDropdownOpen(!profileDropdownOpen)}
                 className="flex items-center gap-2.5 p-1 sm:px-2.5 sm:py-1 hover:bg-[#F3E9DD] rounded-full sm:rounded-xl border border-transparent hover:border-[#E6D8C7] transition-all cursor-pointer"
               >
-                <img
-                  src={currentUser.avatarUrl || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&q=80&w=200'}
-                  alt={currentUser.name}
-                  className="w-7 h-7 rounded-full object-cover border border-[#493222]"
+                <UserAvatar
+                  name={currentUser.name}
+                  target={{
+                    uid: currentUser.uid,
+                    id: currentUser.id,
+                    email: currentUser.email,
+                    profileImage: currentUser.profileImage ?? null,
+                  }}
+                  viewer={currentUser}
+                  portalContext="admin_portal"
+                  fallbackAvatarUrl={currentUser.avatarUrl}
+                  size="xs"
+                  shape="circle"
+                  tone="dark"
+                  className="border-[#493222]"
                 />
                 <div className="hidden sm:flex flex-col text-left">
                   <span className="text-xs font-bold text-[#38271C] leading-tight">
@@ -521,6 +658,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
             <AdminDashboardOverview
               users={users}
               auditLogs={auditLogs}
+              viewer={currentUser}
               onNavigate={(v) => setActiveView(v as AdminViewType)}
             />
           )}
@@ -528,12 +666,14 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
           {activeView === 'users' && (
             <UserManagementView
               users={users}
+              viewer={currentUser}
               onUpdateUser={handleUpdateUser}
               onDeleteUserCompletely={handleDeleteUserCompletely}
               onRevokeRole={handleRevokeRole}
               onReconcileAll={handleReconcileAll}
               onNavigateToTeacherAssignments={() => setActiveView('teachers')}
               onNavigateToCRAssignments={() => setActiveView('crs')}
+              onNavigateToGRAssignments={() => setActiveView('grs')}
               onRefreshFirebase={handleRefreshFirebaseUsers}
               isFirebaseSyncing={isFirebaseSyncing}
             />
@@ -542,26 +682,28 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
           {activeView === 'panel-access' && (
             <PanelAccessManagementView
               users={users}
+              viewer={currentUser}
               adminEmail={currentUser.email}
               onRefreshUsers={handleRefreshFirebaseUsers}
             />
           )}
 
           {activeView === 'classes' && (
-            <ClassesSectionsView
+            <AcademicStructureView
               users={users}
-              onNavigateToCRAssignments={(className) => {
-                setSelectedClassForCR(className || null);
-                setActiveView('crs');
-              }}
               adminEmail={currentUser.email}
             />
+          )}
+
+          {activeView === 'calendar' && (
+            <AcademicCalendarView currentUser={currentUser} />
           )}
 
           {activeView === 'subjects' && (
             <SubjectsManagementView
               users={users}
               adminEmail={currentUser.email}
+              onNavigateToClasses={() => setActiveView('classes')}
               onNavigateToTeacherAssignments={(subjId) => {
                 setSelectedSubjectForTeacher(subjId || null);
                 setActiveView('teachers');
@@ -580,7 +722,22 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
 
           {activeView === 'crs' && (
             <CRAssignmentsView
+              key="admin-cr-view"
+              representativeMode="cr"
               users={users}
+              viewer={currentUser}
+              adminEmail={currentUser.email}
+              initialSelectedClass={selectedClassForCR}
+              onNavigateToClasses={() => setActiveView('classes')}
+            />
+          )}
+
+          {activeView === 'grs' && (
+            <CRAssignmentsView
+              key="admin-gr-view"
+              representativeMode="gr"
+              users={users}
+              viewer={currentUser}
               adminEmail={currentUser.email}
               initialSelectedClass={selectedClassForCR}
               onNavigateToClasses={() => setActiveView('classes')}
@@ -591,7 +748,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
 
           {activeView === 'assignments' && <AssignmentsOverviewView />}
 
-          {activeView === 'announcements' && <AnnouncementsView />}
+          {activeView === 'announcements' && <AnnouncementsView currentUser={currentUser} />}
 
           {activeView === 'branding' && (
             <BrandingAppearanceView adminEmail={currentUser.email} />
@@ -600,6 +757,13 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
           {activeView === 'logs' && <SystemActivityLogsView logs={auditLogs} />}
 
           {activeView === 'settings' && <SettingsSecurityView />}
+
+          {activeView === 'danger-zone' && canAccessDangerZone && (
+            <DangerZoneResetView
+              viewer={currentUser}
+              onReturnToDashboard={() => setActiveView('dashboard')}
+            />
+          )}
         </main>
       </div>
 
@@ -645,6 +809,26 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
                 );
               })}
             </nav>
+
+            {canAccessDangerZone && (
+              <div className="px-3 pt-2.5 pb-2.5 border-t border-red-900/50 bg-[#1A0E0C]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveView('danger-zone');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
+                    activeView === 'danger-zone'
+                      ? 'bg-[#C84B31] text-white border-[#E06D56]'
+                      : 'bg-red-950/60 text-red-200 border-red-900/60 hover:bg-red-900/70 hover:text-white'
+                  }`}
+                >
+                  <ShieldAlert className="w-4 h-4 shrink-0 text-red-300" />
+                  <span className="truncate">Danger Zone — Data Reset</span>
+                </button>
+              </div>
+            )}
 
             <div className="p-3 border-t border-[#38251A] bg-[#1C120B]">
               <button

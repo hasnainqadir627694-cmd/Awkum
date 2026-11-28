@@ -1,0 +1,850 @@
+AWKUM ClassHub — Complete Project DeepScan & Technical Health Audit
+
+ROLE
+
+Act as an independent Principal Software Architect, Senior Full-Stack Engineer, Firebase Security Auditor, Performance Engineer, QA Automation Lead, Accessibility Specialist, and Professional UI/UX Reviewer.
+
+Your task is to perform a comprehensive, evidence-based technical audit of the ENTIRE EXISTING AWKUM ClassHub project.
+
+This is a full project health assessment, not a superficial code review.
+
+I want to know the actual engineering condition of my website:
+
+- How stable is the application?
+- How reliable is the architecture?
+- How secure is Firebase and the application?
+- How optimized is the code?
+- How responsive is the UI on mobile, tablet, and desktop?
+- How professional and consistent is the UI/UX?
+- How maintainable is the codebase?
+- How many bugs, architectural weaknesses, performance bottlenecks, security risks, and technical debts exist?
+- What is the actual overall health score out of 100?
+
+Be critical, precise, and technically honest.
+
+Do not give artificially high scores to make the project look good.
+
+---
+
+PHASE 1 — STRICT AUDIT-ONLY MODE
+
+IMPORTANT: DO NOT MODIFY THE PROJECT.
+
+This is an inspection and assessment task only.
+
+You must NOT:
+
+- Edit source code.
+- Refactor components.
+- Change Firebase configuration.
+- Modify Firestore Security Rules.
+- Change Firebase Authentication logic.
+- Modify Cloud Functions.
+- Upgrade or downgrade packages.
+- Delete or rename files.
+- Modify database schemas.
+- Perform database migrations.
+- Change environment variables.
+- Deploy anything.
+- Make production configuration changes.
+- Generate fake test data inside production.
+- Apply automatic fixes.
+
+You may execute safe, read-only inspection commands and non-destructive tests in an isolated environment.
+
+If a test could modify production data, send notifications, consume paid services, or change application state, do not execute it without explicit authorization.
+
+Your job is to discover and report problems, not fix them.
+
+---
+
+PHASE 2 — COMPLETE PROJECT FILE INVENTORY
+
+Scan the entire existing project directory.
+
+Do not start by inspecting only the homepage or a few important components.
+
+First, discover the complete file structure.
+
+Include:
+
+- All source files.
+- All React components.
+- All pages and routes.
+- All hooks.
+- All context providers.
+- All utility functions.
+- All services.
+- All Firebase-related files.
+- All Firestore data-access code.
+- All Cloud Functions source files.
+- Firestore Security Rules.
+- Firebase Storage Rules, if present.
+- Hosting configuration.
+- PWA manifest.
+- Service Workers.
+- Notification infrastructure.
+- Authentication and authorization code.
+- API integrations.
+- Environment configuration.
+- Package configuration.
+- Dependency lockfiles.
+- Test files.
+- Build configuration.
+- TypeScript configuration.
+- CSS and styling files.
+- Documentation.
+- Hidden configuration files.
+- Deployment scripts.
+
+Include project assets such as images, icons, fonts, and other static resources in the inventory. Assess their formats, sizes, usage, and potential performance impact.
+
+File coverage requirement
+
+Create an internal audit inventory containing:
+
+Field| Description
+File path| Exact relative path
+File type| TS, TSX, JS, CSS, JSON, rules, etc.
+Purpose| What the file does
+Inspection status| Fully inspected / Partially inspected / Not inspected
+Findings| Bugs, vulnerabilities, or concerns
+Related module| Which application feature uses it
+
+Every first-party project file must have an explicit inspection status.
+
+Do not silently skip files because they appear unimportant.
+
+For binary assets, inspect file metadata and visual contents where appropriate. For generated build outputs, caches, Git internals, and installed third-party dependency directories, inventory and classify them separately rather than wasting time reading every generated or vendor file. Inspect dependency manifests and lockfiles, and assess relevant dependency security.
+
+Do not claim that every file has been reviewed unless the inventory confirms it.
+
+Scan execution strategy
+
+The project may be large.
+
+Use controlled batches:
+
+1. Inventory the project once.
+2. Group files into logical modules.
+3. Inspect each batch systematically.
+4. Track completed and pending files.
+5. Avoid repeatedly scanning files that have already been inspected.
+6. Do not repeatedly read the entire project when investigating one issue.
+
+If context or tool limitations prevent complete inspection, report the exact coverage gap.
+
+Never fabricate file inspection results.
+
+---
+
+PHASE 3 — ARCHITECTURE & CODE QUALITY AUDIT
+
+Analyze the complete application architecture.
+
+Inspect:
+
+- Application entry points.
+- Component hierarchy.
+- Routing architecture.
+- State management.
+- Context providers.
+- Authentication initialization.
+- Data fetching strategy.
+- Firestore query patterns.
+- Realtime listeners.
+- Component lifecycle and cleanup.
+- Error boundaries.
+- Async operations.
+- Loading and error states.
+- Duplicate business logic.
+- Circular dependencies.
+- Dead code.
+- Unused components.
+- Unnecessary dependencies.
+- Excessive component complexity.
+- Inconsistent naming conventions.
+- Code duplication.
+- Tight coupling.
+- Improper separation of concerns.
+
+Identify:
+
+- Architecture weaknesses.
+- Fragile implementations.
+- Potential regression points.
+- Poor scalability decisions.
+- Race conditions.
+- Memory leaks.
+- Infinite rendering loops.
+- Unnecessary re-renders.
+- Missing cleanup functions.
+- Improper promise handling.
+- Unhandled exceptions.
+- Type safety weaknesses.
+
+Evaluate whether the existing architecture is appropriate for a multi-role academic management platform.
+
+Do not recommend rewriting the entire application unless there is compelling, file-specific evidence.
+
+---
+
+PHASE 4 — APPLICATION STABILITY & RELIABILITY
+
+Audit stability at component, module, and application levels.
+
+Inspect:
+
+- Runtime error risks.
+- React rendering errors.
+- Broken imports.
+- Undefined variables.
+- Null and undefined handling.
+- Invalid data assumptions.
+- Firebase initialization failures.
+- Authentication/session race conditions.
+- API failures.
+- Firestore permission errors.
+- Missing loading states.
+- Missing error handling.
+- Realtime synchronization problems.
+- Data consistency issues.
+- Duplicate record creation.
+- Transaction handling.
+- Concurrent operations.
+- Offline/online transitions.
+- Stale UI state.
+- Navigation failures.
+- Unexpected logout.
+- Role switching and access failures.
+
+Assess the reliability of critical user workflows.
+
+Specifically inspect all four existing portals:
+
+1. Master Admin Portal.
+2. Teacher Portal.
+3. CR Portal.
+4. Student Portal.
+
+Check whether one portal's implementation can unintentionally affect another portal.
+
+Identify critical workflows that could fail even if the application compiles successfully.
+
+---
+
+PHASE 5 — FIREBASE SECURITY DEEP AUDIT
+
+This is one of the highest-priority sections.
+
+Inspect the actual implementation of:
+
+- Firebase Authentication.
+- Firestore Security Rules.
+- Storage Rules, if applicable.
+- Cloud Functions.
+- User role assignment.
+- Permission checks.
+- Document ownership.
+- Section-level authorization.
+- Subject-level authorization.
+- Administrative permissions.
+- Invitation and registration flows.
+- Sensitive profile information.
+- Device registrations.
+- Notification permissions.
+- API credential handling.
+- Client-side versus server-side trust boundaries.
+
+Authentication and authorization
+
+Check for:
+
+- Unauthorized portal access.
+- Role escalation vulnerabilities.
+- Student access to teacher/admin functions.
+- CR access outside their appointed section.
+- Teacher access outside assigned subject offerings.
+- Missing server-side authorization.
+- Trusting client-supplied UIDs or roles.
+- Insecure account switching.
+- Improper session handling.
+- Sensitive user data exposure.
+- Missing verification checks.
+
+Firestore Security Rules
+
+Inspect every relevant rule and compare it with actual application queries and writes.
+
+Check for:
+
+- Overly broad read access.
+- Overly broad write access.
+- Publicly readable collections.
+- Insecure wildcard permissions.
+- Missing ownership validation.
+- Missing role validation.
+- Missing section and subject scope validation.
+- Missing field-level validation.
+- Privilege escalation through document manipulation.
+- Unsafe update permissions.
+- Historical record modification.
+- Unauthorized record deletion.
+- Rules that do not match actual application behavior.
+
+Check whether sensitive operations can be performed directly by an untrusted client.
+
+Remember that Firebase Admin SDK bypasses Firestore Security Rules. Any privileged Cloud Function must independently validate authentication, authorization, scope, and data.
+
+Credential and secret inspection
+
+Search for:
+
+- Service account private keys.
+- Private API credentials.
+- Secret keys.
+- Hardcoded passwords.
+- Exposed tokens.
+- Unsafe environment configuration.
+- Secrets accidentally included in frontend bundles.
+- Improper Cloudinary credential handling.
+- Misuse of Firebase Admin credentials.
+
+Distinguish public Firebase client configuration from genuinely privileged secrets. Do not incorrectly classify every Firebase API key as a leaked private key.
+
+Security score
+
+Security findings must include:
+
+- Exact file path.
+- Relevant function or rule.
+- Vulnerability description.
+- Severity.
+- Exploitation scenario.
+- Potential impact.
+- Recommended remediation.
+
+Prioritize Critical and High vulnerabilities.
+
+Do not make a security certification claim based only on static code inspection.
+
+---
+
+PHASE 6 — PERFORMANCE & OPTIMIZATION AUDIT
+
+Analyze frontend and backend performance.
+
+Frontend
+
+Inspect:
+
+- Initial JavaScript bundle size.
+- Large component imports.
+- Unnecessary dependencies.
+- Missing lazy loading.
+- Inefficient React rendering.
+- Expensive calculations.
+- Unnecessary state updates.
+- Excessive event listeners.
+- Large images.
+- Incorrect image formats.
+- Missing image optimization.
+- Font loading.
+- CSS complexity.
+- Blocking resources.
+- Third-party script overhead.
+- Inefficient caching.
+- Unnecessary network requests.
+
+Firebase and database
+
+Inspect:
+
+- Inefficient Firestore queries.
+- Unbounded collection reads.
+- Missing pagination.
+- Excessive realtime listeners.
+- Duplicate listeners.
+- Missing unsubscribe functions.
+- N+1 read patterns.
+- Unnecessary document reads.
+- Expensive query patterns.
+- Missing composite indexes where required.
+- Unnecessary writes.
+- Excessive document updates.
+- Potential Firestore read/write cost increases.
+
+Never recommend removing required security checks merely to improve performance.
+
+PWA performance
+
+Inspect:
+
+- Service Worker lifecycle.
+- Cache strategy.
+- Offline behavior.
+- Cache invalidation.
+- PWA manifest correctness.
+- App installability.
+- Background notification architecture.
+- Static asset caching.
+- Update handling.
+- Potential stale application versions.
+
+Real-world metrics
+
+Where the available environment supports actual browser measurement, collect:
+
+- Largest Contentful Paint (LCP).
+- Interaction to Next Paint (INP).
+- Cumulative Layout Shift (CLS).
+- First Contentful Paint (FCP).
+- Total Blocking Time (TBT).
+- Initial bundle size.
+- Network request count.
+- Largest assets.
+
+Do not invent Lighthouse scores or Core Web Vitals.
+
+If runtime measurement is unavailable, mark these metrics as Not Measured and provide code-level estimates separately.
+
+---
+
+PHASE 7 — RESPONSIVENESS & CROSS-DEVICE AUDIT
+
+Inspect the entire website for responsive design quality.
+
+Review every major page and important interactive state across these viewport sizes:
+
+Device type| Viewport
+Small mobile| 320 × 640
+Standard mobile| 360 × 800
+Large mobile| 390 × 844
+Modern mobile| 430 × 932
+Tablet| 768 × 1024
+Laptop| 1366 × 768
+Desktop| 1440 × 900
+Large desktop| 1920 × 1080
+
+Inspect:
+
+- Horizontal overflow.
+- Broken layouts.
+- Incorrect container widths.
+- Overlapping content.
+- Text overflow.
+- Tiny touch targets.
+- Unusable menus.
+- Navigation issues.
+- Modal responsiveness.
+- Table responsiveness.
+- Chart responsiveness.
+- Form layout issues.
+- Image scaling.
+- Mobile keyboard interaction.
+- Sticky elements.
+- Safe-area spacing.
+- Portrait and landscape behavior.
+
+Do not conclude that the website is responsive simply because CSS contains media queries.
+
+If browser preview or screenshot tools are available, inspect the actual rendered pages.
+
+If visual testing is unavailable, clearly label findings as static-code estimates.
+
+Report the problematic page, viewport, and exact layout issue.
+
+---
+
+PHASE 8 — PROFESSIONAL UI/UX AUDIT
+
+Evaluate the website as a professional product designer.
+
+Review the actual rendered interface and source styling.
+
+Assess:
+
+Visual design
+
+- Visual hierarchy.
+- Typography.
+- Font consistency.
+- Spacing system.
+- Alignment.
+- Color palette.
+- Contrast.
+- Component consistency.
+- Border and shadow usage.
+- Button design.
+- Input design.
+- Navigation hierarchy.
+- Icon consistency.
+- Image quality.
+- Information density.
+- Visual balance.
+
+User experience
+
+- Navigation clarity.
+- User journey complexity.
+- Discoverability.
+- Form usability.
+- Feedback after actions.
+- Loading states.
+- Empty states.
+- Error states.
+- Confirmation dialogs.
+- Accessibility of controls.
+- Cognitive load.
+- Redundant interactions.
+- Confusing labels.
+- Unnecessary steps.
+
+Portal-specific review
+
+Review the experience independently for:
+
+- Master Admin.
+- Teacher.
+- CR.
+- Student.
+
+Evaluate whether each portal displays the correct actions and information for its role.
+
+Look for:
+
+- Decorative but nonfunctional buttons.
+- Fake charts.
+- Fake statistics.
+- Misleading success messages.
+- Placeholder content.
+- Inconsistent terminology.
+- Visually repetitive pages.
+- Unnecessary cards and panels.
+- Generic dashboard patterns.
+- Unprofessional layouts.
+
+Do not judge UI quality by the quantity of colors, animations, gradients, or visual effects.
+
+Prioritize clarity, consistency, accessibility, and usability.
+
+---
+
+PHASE 9 — ACCESSIBILITY AUDIT
+
+Inspect:
+
+- Semantic HTML.
+- Keyboard navigation.
+- Visible focus indicators.
+- Screen reader labels.
+- Form labels.
+- Color contrast.
+- Heading hierarchy.
+- Button accessibility.
+- Dialog accessibility.
+- Image alternative text.
+- Keyboard-operable menus.
+- Touch target size.
+- Motion sensitivity.
+- Error identification and announcements.
+
+Use WCAG 2.2 AA as the target reference standard.
+
+Identify actual violations and distinguish automated checks from manual review.
+
+Do not claim WCAG compliance without sufficient testing.
+
+---
+
+PHASE 10 — DEPENDENCIES & MAINTENANCE AUDIT
+
+Inspect package.json and the actual lockfile.
+
+Identify:
+
+- Outdated packages.
+- Unsupported or deprecated APIs.
+- Known vulnerable package versions.
+- Duplicate dependencies.
+- Unused dependencies.
+- Unnecessary package weight.
+- Version conflicts.
+- Incompatible Firebase SDK usage.
+- Missing dependency declarations.
+- Improper package version ranges.
+
+Use locally available audit tooling where possible.
+
+Do not install new auditing tools or upgrade packages as part of this audit.
+
+Clearly distinguish an actual vulnerability from merely having an outdated dependency.
+
+---
+
+PHASE 11 — TEST & BUILD AUDIT
+
+Determine what verification infrastructure actually exists.
+
+Inspect:
+
+- Unit tests.
+- Integration tests.
+- Component tests.
+- Firebase Emulator tests.
+- Security Rules tests.
+- End-to-end tests.
+- Build scripts.
+- TypeScript checks.
+- Lint configuration.
+
+Where safe and supported, run:
+
+- Production build.
+- Type checking.
+- Lint checks.
+- Existing unit tests.
+- Existing integration tests.
+- Existing Security Rules tests.
+
+Do not modify the production database.
+
+Do not create fake production records.
+
+Record the actual command and result for each executed test.
+
+Distinguish:
+
+1. Passed.
+2. Failed.
+3. Blocked.
+4. Not configured.
+5. Not executed.
+
+A successful production build does not prove that the application is bug-free.
+
+---
+
+PHASE 12 — SCORING SYSTEM
+
+Give the project an overall technical health score from 0 to 100.
+
+Use the following weighted categories:
+
+Category| Weight
+Stability & Reliability| 20
+Security| 20
+Performance & Optimization| 15
+UI/UX Quality| 15
+Responsive Design| 10
+Architecture & Code Quality| 10
+Accessibility| 5
+PWA & Installation Quality| 5
+TOTAL| 100
+
+For every category provide:
+
+- Score out of 100.
+- Weighted contribution.
+- Evidence-based justification.
+- Major weaknesses.
+- Strong areas.
+- Confidence level.
+- Actual testing status.
+
+Rating interpretation
+
+Score| Assessment
+90–100| Excellent
+80–89| Very Good
+70–79| Good
+60–69| Needs Improvement
+40–59| Poor
+0–39| Critical
+
+Scoring integrity rules
+
+- Do not give points merely because a feature exists.
+- Award points based on implementation quality and evidence.
+- Penalize serious security and stability weaknesses.
+- Do not give maximum scores when testing was unavailable.
+- Missing evidence must not be presented as a verified pass.
+- Mark genuinely unassessed items as Not Assessed.
+- Calculate the overall score transparently.
+- Show both the score and confidence/coverage.
+
+Critical vulnerabilities must be explicitly highlighted even when the numerical overall score looks acceptable.
+
+Provide separate code-review estimates and verified runtime scores wherever appropriate.
+
+---
+
+PHASE 13 — ISSUE SEVERITY CLASSIFICATION
+
+Classify every important finding:
+
+CRITICAL
+A vulnerability or failure that can compromise accounts, expose sensitive information, permit unauthorized administration, or cause severe data loss.
+
+HIGH
+Serious security, stability, or data integrity issue.
+
+MEDIUM
+Noticeable functional, performance, usability, or maintainability weakness.
+
+LOW
+Minor defect, inconsistency, or optimization opportunity.
+
+INFO
+Non-critical observation or recommended improvement.
+
+For each issue include:
+
+- Unique finding ID.
+- Title.
+- Severity.
+- Affected file.
+- Affected module.
+- Evidence.
+- Technical explanation.
+- User impact.
+- Reproduction steps, if verified.
+- Recommended fix.
+- Estimated implementation priority.
+
+Avoid reporting speculative problems as confirmed vulnerabilities.
+
+---
+
+PHASE 14 — FINAL AUDIT REPORT
+
+Produce a professional report with this exact structure:
+
+1. Executive Summary
+
+Give a direct explanation of the actual project condition.
+
+Include:
+
+- Overall health score.
+- General engineering maturity.
+- Most important strengths.
+- Most dangerous weaknesses.
+- Whether the application appears production-ready.
+- Major reasons behind the assessment.
+
+2. Project Scan Coverage
+
+Report:
+
+- Total discovered files.
+- First-party source files.
+- Configuration files.
+- Firebase-related files.
+- Test files.
+- Assets.
+- Fully inspected files.
+- Partially inspected files.
+- Uninspected files.
+- Excluded generated/vendor files and reasons.
+
+Give a real coverage percentage.
+
+3. Overall Health Dashboard
+
+Show all eight category scores, weighted contributions, and an overall score.
+
+4. Critical Findings
+
+List the most serious risks first.
+
+5. Stability Report
+
+Show real bugs, probable failures, and reliability concerns.
+
+6. Security Report
+
+Show authentication, authorization, Firestore Rules, backend, credentials, and data privacy findings.
+
+7. Performance Report
+
+Show actual measurements where available and code-level optimization opportunities.
+
+8. Responsiveness Report
+
+Evaluate mobile, tablet, laptop, and desktop layouts.
+
+9. UI/UX Review
+
+Evaluate the actual user experience of all four portals.
+
+10. Accessibility Report
+
+Show WCAG-related findings and unverified areas.
+
+11. Architecture & Maintainability
+
+Explain whether the project is structurally healthy and sustainable.
+
+12. Testing Results
+
+Provide actual commands, outcomes, failures, and unavailable tests.
+
+13. Prioritized Remediation Roadmap
+
+Divide improvements into:
+
+- P0 — Immediate critical fixes.
+- P1 — High-priority issues.
+- P2 — Important improvements.
+- P3 — Optimization and polish.
+
+For each item provide:
+
+- Problem.
+- Affected files.
+- Why it matters.
+- Recommended solution.
+- Dependencies.
+- Verification method.
+
+Do not implement any of these changes yet.
+
+14. Final Professional Verdict
+
+Answer these questions directly:
+
+1. Is AWKUM ClassHub technically stable?
+2. Is its security architecture reliable?
+3. Is its codebase maintainable?
+4. Is the UI/UX professional enough for a real university platform?
+5. Does its responsive design meet modern mobile standards?
+6. Is its performance sufficiently optimized?
+7. Is it safe to proceed toward production?
+8. What are the five most important improvements required next?
+
+---
+
+FINAL RULES
+
+This audit must be based on the actual source code, configuration, and available runtime evidence.
+
+Never:
+
+- Invent a score.
+- Invent test results.
+- Claim a file was inspected when it was not.
+- Assume that a feature works because its UI exists.
+- Assume Firebase Rules are secure without reviewing them.
+- Assume that a successful build means production readiness.
+- Hide major weaknesses behind positive wording.
+- Recommend a full rewrite without strong evidence.
+- Change the project during the audit.
+
+If the project is too large to inspect in one execution, continue systematically in controlled batches and preserve an explicit coverage ledger.
+
+If a tool fails twice on the same operation, stop repeating it and report the blocker.
+
+If the available context, file-access tools, or execution limits prevent a complete audit, report what was actually inspected and what remains incomplete.
+
+The final objective is an honest, technically defensible, complete picture of the current AWKUM ClassHub project — not an artificially impressive score.

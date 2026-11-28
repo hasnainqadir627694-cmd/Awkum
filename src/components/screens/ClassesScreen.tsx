@@ -13,6 +13,9 @@ import {
 } from 'lucide-react';
 import { SubjectInfo, DocumentItem, AssignmentItem, NoticeItem } from '../../data/portalData';
 import { SubjectDetailView } from './SubjectDetailView';
+import { UserAvatar } from '../common/UserAvatar';
+import { useOptionalTeacherIdentity } from '../../contexts/TeacherIdentityContext';
+import { doesStudentContentMatchSubject } from '../../lib/multiSubjectTeachingPolicy';
 
 interface ClassesScreenProps {
   subjects: SubjectInfo[];
@@ -36,6 +39,7 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
   onOpenAssignment,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const teacherIdentity = useOptionalTeacherIdentity();
 
   // If a subject is selected, render the dedicated Subject Details view
   const activeSubject = subjects.find((s) => s.id === selectedSubjectId);
@@ -80,18 +84,18 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
   };
 
   return (
-    <div className="space-y-4 pb-20">
+    <div className="space-y-4 pb-20 lg:pb-8">
       {/* Title */}
       <div className="flex items-center justify-between pt-1">
         <div>
-          <h2 className="text-xl font-bold tracking-tight text-[#38271C]">
+          <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-[#38271C]">
             My Classes
           </h2>
           <p className="text-xs font-medium text-[#806A56] mt-0.5">
-            Semester 3 · Department of Computer Science
+            Curriculum Courses · Department of Computer Science &amp; Software Engineering
           </p>
         </div>
-        <span className="text-xs font-bold text-[#493222] bg-[#EFE3D3] px-2.5 py-1 rounded-full">
+        <span className="text-xs font-bold text-[#493222] bg-[#EFE3D3] px-3 py-1 rounded-full border border-[#E6D8C7]">
           {subjects.length} {subjects.length === 1 ? 'Subject' : 'Subjects'}
         </span>
       </div>
@@ -105,7 +109,7 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search classes or professors..."
-            className="w-full pl-10 pr-4 py-2.5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] placeholder:text-[#B39E8A] outline-none focus:border-[#493222] focus:ring-1 focus:ring-[#493222] transition-all"
+            className="w-full pl-10 pr-4 py-2.5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] placeholder:text-[#B39E8A] outline-none focus:border-[#493222] focus:ring-1 focus:ring-[#493222] transition-all shadow-2xs"
           />
         </div>
       )}
@@ -126,44 +130,15 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
           </p>
         </div>
       ) : (
-        <div className="space-y-2.5">
+        <div className="space-y-2.5 md:space-y-0 md:grid md:grid-cols-2 lg:grid-cols-3 md:gap-4">
           {filteredSubjects.map((subject) => {
-            const subjId = subject.id?.toLowerCase() || '';
-            const subjName = subject.name?.toLowerCase() || '';
-            const subjCode = subject.code?.toLowerCase() || '';
-            const subjFullName = subject.fullName?.toLowerCase() || '';
+            const docCount = documents.filter((d) =>
+              doesStudentContentMatchSubject(d, subject)
+            ).length;
 
-            const docCount = documents.filter((d) => {
-              const dSubId = (d.subjectId || '').toLowerCase();
-              const dSubName = (d.subjectName || '').toLowerCase();
-              const dSubj = ((d as any).subject || '').toLowerCase();
-
-              return (
-                dSubId === subjId ||
-                dSubId === subjCode ||
-                dSubName === subjName ||
-                subjName.includes(dSubName) ||
-                dSubName.includes(subjName) ||
-                (subjCode && (dSubId.includes(subjCode) || dSubName.includes(subjCode))) ||
-                (dSubj && (dSubj === subjName || dSubj.includes(subjName) || subjName.includes(dSubj)))
-              );
-            }).length;
-
-            const asgCount = assignments.filter((a) => {
-              const aSubId = (a.subjectId || '').toLowerCase();
-              const aSubName = (a.subjectName || '').toLowerCase();
-              const aSubj = ((a as any).subject || '').toLowerCase();
-
-              return (
-                aSubId === subjId ||
-                aSubId === subjCode ||
-                aSubName === subjName ||
-                subjName.includes(aSubName) ||
-                aSubName.includes(subjName) ||
-                (subjCode && (aSubId.includes(subjCode) || aSubName.includes(subjCode))) ||
-                (aSubj && (aSubj === subjName || aSubj.includes(subjName) || subjName.includes(aSubj)))
-              );
-            }).length;
+            const asgCount = assignments.filter((a) =>
+              doesStudentContentMatchSubject(a, subject)
+            ).length;
 
             return (
               <div
@@ -179,9 +154,35 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
                     <h3 className="text-sm font-bold text-[#38271C] group-hover:text-[#493222] transition-colors">
                       {subject.name}
                     </h3>
-                    <p className="text-xs text-[#806A56] mt-0.5">
-                      {subject.teacher}
-                    </p>
+                    {(() => {
+                      const teacherInput = {
+                        teacherUid: subject.teacherUid,
+                        subjectId: subject.id,
+                        teacherEmail: subject.teacherEmail,
+                        teacherName: subject.teacher,
+                      };
+                      const resolvedName = teacherIdentity
+                        ? teacherIdentity.resolveTeacherName(teacherInput)
+                        : subject.teacher;
+                      const resolvedTarget = teacherIdentity
+                        ? teacherIdentity.resolveTeacherTarget(teacherInput)
+                        : null;
+                      return (
+                        <div className="flex items-center gap-1.5 mt-1">
+                          <UserAvatar
+                            name={resolvedName}
+                            target={resolvedTarget}
+                            viewer={teacherIdentity?.viewer}
+                            portalContext="student_portal"
+                            studentScopedSubjects={teacherIdentity?.studentScopedSubjects}
+                            size="xs"
+                            tone="warm"
+                            className="w-5 h-5 text-[9px]"
+                          />
+                          <p className="text-xs text-[#806A56] truncate">{resolvedName}</p>
+                        </div>
+                      );
+                    })()}
                     <div className="flex items-center gap-3 text-[10px] text-[#806A56] mt-1.5 font-medium">
                       <span className="flex items-center gap-1">
                         <FileText className="w-3 h-3 text-[#493222]" />

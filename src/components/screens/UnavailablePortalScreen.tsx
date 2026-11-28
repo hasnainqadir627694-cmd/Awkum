@@ -15,6 +15,8 @@ export const UnavailablePortalScreen: React.FC<UnavailablePortalScreenProps> = (
   const roleDisplay =
     user.role === 'teacher'
       ? 'Subject Teacher'
+      : user.role === 'gr'
+      ? 'Girl Representative'
       : user.role === 'cr'
       ? 'Class Representative'
       : user.role;
@@ -49,7 +51,7 @@ export const UnavailablePortalScreen: React.FC<UnavailablePortalScreenProps> = (
             </h2>
             <p className="text-xs text-[#806A56] mt-2 leading-relaxed">
               Hello <strong className="text-[#38271C]">{user.name}</strong> ({user.email}). Your account is verified as an official{' '}
-              <strong className="text-[#38271C]">{roleDisplay}</strong>, but the dedicated faculty/CR management portal is currently undergoing final academic deployment.
+              <strong className="text-[#38271C]">{roleDisplay}</strong>, but the dedicated faculty/representative management portal is currently undergoing final academic deployment.
             </p>
           </div>
 

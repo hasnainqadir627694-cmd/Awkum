@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { Calendar, FileDown, ArrowLeft } from 'lucide-react';
 import { ClassStudentItem } from '../../data/classRosterData';
+import { RepresentativeRoleType, StudentGender } from '../../data/adminData';
 import { AttendanceSession } from '../../lib/attendanceService';
 import { generateMonthlyAttendancePDF } from '../../lib/pdfReportService';
 
@@ -8,6 +9,8 @@ interface CRMonthlyReportViewProps {
   assignedClass: string;
   roster: ClassStudentItem[];
   sessions: AttendanceSession[];
+  representativeMode?: RepresentativeRoleType;
+  genderScope?: StudentGender;
   onBackToDashboard: () => void;
 }
 
@@ -15,8 +18,17 @@ export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
   assignedClass,
   roster,
   sessions,
+  representativeMode = 'cr',
+  genderScope,
   onBackToDashboard,
 }) => {
+  const isGR = representativeMode === 'gr';
+  const resolvedGenderScope: StudentGender = genderScope || (isGR ? 'female' : 'male');
+  const groupLabel = isGR ? 'Girls' : 'Boys';
+  const isTrackFinalized = (s: AttendanceSession) =>
+    resolvedGenderScope === 'female'
+      ? Boolean(s.femaleTrack?.finalized)
+      : Boolean(s.maleTrack?.finalized || (!s.femaleTrack && s.finalized));
   const [selectedYear, setSelectedYear] = useState<number>(new Date().getFullYear());
   const [selectedMonth, setSelectedMonth] = useState<number>(new Date().getMonth()); // 0-indexed
 
@@ -42,11 +54,11 @@ export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
     return days;
   }, [selectedYear, selectedMonth]);
 
-  // Filter sessions occurring within this month
+  // Filter sessions occurring within this month for the active gender track
   const monthSessions = useMemo(() => {
     const dateSet = new Set(monthDays.map((d) => d.dateStr));
-    return sessions.filter((s) => dateSet.has(s.date) && s.finalized);
-  }, [sessions, monthDays]);
+    return sessions.filter((s) => dateSet.has(s.date) && isTrackFinalized(s));
+  }, [sessions, monthDays, resolvedGenderScope]);
 
   const handlePrevMonth = () => {
     if (selectedMonth === 0) {
@@ -90,10 +102,10 @@ export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-[#38271C] tracking-tight">
-            Monthly Attendance Report
+            Monthly {groupLabel} Attendance Report
           </h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Comprehensive aggregation of finalized daily whole-class sessions for {monthNames[selectedMonth]} {selectedYear}
+            Comprehensive aggregation of finalized daily {groupLabel.toLowerCase()} tracks for {monthNames[selectedMonth]} {selectedYear}
           </p>
         </div>
 
@@ -202,7 +214,7 @@ export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
               {roster.length === 0 && (
                 <tr>
                   <td colSpan={40} className="p-8 text-center text-xs text-[#806A56]">
-                    No students enrolled in {assignedClass}.
+                    No {isGR ? 'female' : 'male'} students enrolled in {assignedClass}.
                   </td>
                 </tr>
               )}

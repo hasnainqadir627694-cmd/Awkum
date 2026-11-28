@@ -4,11 +4,10 @@ import {
   Server,
   Database,
   Cloud,
+  Key,
   Lock,
   RefreshCw,
   CheckCircle2,
-  AlertTriangle,
-  Key,
 } from 'lucide-react';
 import { runFirebaseHealthCheck, HealthCheckResult } from '../../lib/firebaseHealth';
 import { MASTER_ADMIN_EMAIL } from '../../lib/authService';
@@ -33,7 +32,7 @@ export const SettingsSecurityView: React.FC = () => {
       <div>
         <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Settings & System Security</h1>
         <p className="text-xs text-[#806A56] mt-0.5">
-          System health verification, encryption status, and role-based access control governance
+          System health verification, encryption status, and role-based governance policies
         </p>
       </div>
 

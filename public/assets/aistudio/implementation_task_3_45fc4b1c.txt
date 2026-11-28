@@ -1,0 +1,1475 @@
+MASTER PLANNING TASK: AWKUM ClassHub — Complete Academic Structure & Multi-Class Management System
+
+ROLE & RESPONSIBILITY
+
+Act as a senior software architecture and engineering team consisting of:
+
+- Principal Software Architect
+- Senior Firebase / Firestore Architect
+- Backend Engineer
+- Frontend Engineer
+- Authentication & Authorization Security Engineer
+- Database and Data Migration Engineer
+- UI/UX Designer
+- QA and Test Automation Engineer
+
+Your assignment is to perform a comprehensive technical assessment of the EXISTING AWKUM ClassHub application and prepare a detailed, implementation-ready engineering plan for a complete Academic Structure Management System.
+
+This system will introduce centralized academic class management, multiple sections under each class, section-specific subjects, dynamic student registration, independent CR appointments, and secure teacher assignment invitations.
+
+This is a PLANNING-ONLY TASK.
+
+Do not start implementing the feature yet.
+
+Do not modify existing application code, Firestore data, Firebase Security Rules, Cloud Functions, configuration, or production resources during this planning stage.
+
+Your job is to understand the actual project, identify its dependencies, design a compatible architecture, and produce a precise phased implementation plan that can be executed in a subsequent task.
+
+---
+
+PART 1 — PROJECT DISCOVERY AND EXISTING ARCHITECTURE AUDIT
+
+Before preparing the proposed architecture, thoroughly inspect the existing project.
+
+Do not assume that the application has a particular collection, component, function, route, or data structure merely because it is mentioned in this task.
+
+Discover the actual implementation.
+
+1.1 Read project instructions and documentation
+
+Inspect all relevant project-level instructions and documentation, including:
+
+- AGENTS.md
+- GEMINI.md
+- README
+- PRD / SRS / TRD
+- Architecture documentation
+- Database schema documentation
+- Firebase configuration documentation
+- Firestore Security Rules
+- Cloud Functions documentation
+- Existing feature implementation notes
+- Existing design system and component documentation
+- Existing migration or change logs
+
+Follow the existing project conventions.
+
+If important documentation is missing, identify the gap in the final report.
+
+1.2 Inspect installed Agent Skills
+
+Discover the actual Agent Skills available in the existing project.
+
+Read the relevant SKILL.md files and supporting references before preparing the implementation plan.
+
+Prioritize:
+
+- Firebase and Firestore architecture.
+- Secure backend development.
+- Authentication and authorization.
+- Database schema design.
+- Frontend architecture.
+- UI/UX design.
+- Accessibility.
+- Testing and debugging.
+
+Do not invent installed skills or claim compatibility without verifying actual files and tool support.
+
+1.3 Inspect the existing application
+
+Audit the complete existing implementation of:
+
+Master Admin Portal
+
+- Existing class or academic management features.
+- Existing subject management.
+- Existing teacher management.
+- Existing CR management.
+- Teacher invitation generation and revocation.
+- Student management.
+- User roles and permissions.
+
+Student Portal
+
+- Registration and account creation.
+- Student profile.
+- Existing class or section fields.
+- Dashboard.
+- Timetable and schedule.
+- Subjects.
+- Attendance.
+- Assignments and submissions.
+- Teacher information and profile images.
+
+Teacher Portal
+
+- Teacher registration and role assignment.
+- Existing subject invitation system.
+- Add Another Subject functionality.
+- Teacher Assignment records.
+- Global Subject Switcher.
+- Subject-specific dashboards.
+- Assignment management.
+- Documents.
+- Student lists.
+- Timetable and schedules.
+- Teacher profile image upload.
+
+CR Portal
+
+- Existing CR appointment system.
+- CR role granting and revocation.
+- Attendance management.
+- Class and section permissions.
+- Existing relationship with the Student Portal.
+
+Firebase architecture
+
+- Firebase Authentication.
+- Firestore collections and document relationships.
+- Firestore Security Rules.
+- Firebase Cloud Functions or other trusted backend.
+- Existing indexes.
+- Firebase Hosting and deployment architecture.
+
+Cloudinary
+
+- Existing student profile image infrastructure.
+- Teacher profile image infrastructure, if already implemented.
+- Image metadata schema.
+- Secure upload and delivery mechanisms.
+- Shared UserAvatar component.
+- Image caching and version management.
+
+1.4 Produce an existing architecture inventory
+
+Before proposing changes, document:
+
+1. Existing relevant collections and document structures.
+2. Existing role and permission model.
+3. Existing registration workflow.
+4. Existing class/subject relationships.
+5. Existing teacher invitation and assignment workflow.
+6. Existing CR workflow.
+7. Existing timetable and attendance relationships.
+8. Existing components and reusable services.
+9. Existing backend operations.
+10. Existing Security Rules and indexes.
+
+Classify each existing feature as:
+
+- Fully implemented.
+- Partially implemented.
+- Not implemented.
+- Implemented but needs extension.
+- Potentially incompatible with the proposed architecture.
+
+Never describe an existing feature as missing without inspecting it.
+
+---
+
+PART 2 — TARGET SYSTEM AND ACADEMIC HIERARCHY
+
+Design a centralized academic structure with clear entity relationships.
+
+The intended logical hierarchy is:
+
+Institution
+→ Academic Session / Term, where applicable
+→ Academic Class / Program
+→ Sections
+→ Section-Specific Subjects
+→ Teacher Assignments
+
+Student enrollment and CR appointments must be separate relationships associated with the correct academic scope.
+
+2.1 Academic Classes
+
+Master Admin must be able to create and manage multiple classes/programs.
+
+Example:
+
+- BSSE — Bachelor of Science in Software Engineering
+- BSCS — Bachelor of Science in Computer Science
+- BBA — Bachelor of Business Administration
+- Other institution-defined programs.
+
+Each class should have a stable unique internal ID.
+
+Plan appropriate attributes such as:
+
+- Class ID.
+- Class name.
+- Full name.
+- Institution ID, where applicable.
+- Academic session relationship, where applicable.
+- Status.
+- Created and updated timestamps.
+- Created by.
+
+Do not use the visible class name as the permanent database identity.
+
+Admin should be able to:
+
+- Create.
+- View.
+- Edit.
+- Activate.
+- Deactivate.
+- Archive classes.
+
+Plan safe behaviour for classes that already contain sections, enrollments, attendance, subjects, or historical records.
+
+Do not allow accidental destructive deletion.
+
+2.2 Academic Session and Semester Decision
+
+Inspect whether the existing application already supports academic sessions, batches, semesters, or terms.
+
+Prepare a clear recommendation.
+
+Consider:
+
+- Whether BSSE should represent a permanent program with multiple semesters.
+- Whether each class record represents one specific cohort or semester.
+- Whether the same program can exist across multiple academic sessions.
+- How to prevent students and teachers from being mixed across academic years.
+
+Do not add unnecessary complexity.
+
+If academic sessions are necessary for the institution's real workflow, recommend the smallest appropriate model and explain why.
+
+If the existing system already handles this, preserve its current approach.
+
+Explicitly document the recommended entity hierarchy and any assumptions requiring institutional confirmation.
+
+---
+
+PART 3 — SECTION MANAGEMENT
+
+Every academic class must support multiple independent sections.
+
+Example:
+
+BSSE:
+
+- Section A
+- Section B
+- Section C
+
+BSCS:
+
+- Section A
+- Section B
+
+Each section must have:
+
+- A unique section ID.
+- Its parent class ID.
+- Section name.
+- Status.
+- Created and updated timestamps.
+- Appropriate academic-session relationship, where applicable.
+
+Master Admin must be able to:
+
+- Create sections.
+- Rename sections.
+- Activate and deactivate sections.
+- Archive sections.
+- View section-specific information.
+- See the number of enrolled students.
+- View the assigned CR.
+- View available subjects.
+- View assigned teachers.
+
+Important design considerations:
+
+1. Section A under BSSE and Section A under BSCS are different entities.
+2. Section names are not globally unique identities.
+3. Sections must always reference their actual parent class.
+4. Section deactivation must not silently erase existing registrations.
+5. Class changes must not automatically move students into unrelated sections.
+6. Historical attendance, submissions, schedules, and records must remain associated with their original academic scope.
+
+Prepare the complete Admin section-management workflow.
+
+---
+
+PART 4 — DYNAMIC STUDENT REGISTRATION
+
+Design a fully dynamic registration workflow driven by actual active Firestore academic records.
+
+The registration page must never use hardcoded classes or sections.
+
+4.1 Class Selection
+
+The student first selects an available active class.
+
+Example:
+
+- BSSE
+- BSCS
+- BBA
+
+Options must come from authoritative Firestore records and be filtered according to registration availability.
+
+4.2 Conditional Section Selection
+
+After selecting a class:
+
+1. Retrieve its associated sections.
+2. Filter to active sections accepting registrations.
+3. Display only those sections.
+4. Make the Section field appear automatically when applicable.
+5. Clear the previous section selection whenever the student changes class.
+6. Prevent a section belonging to another class from being selected.
+
+The section selector must have proper:
+
+- Loading state.
+- Empty state.
+- Error state.
+- Validation state.
+
+If the selected class has no active registration-eligible section, do not allow an invalid registration to be submitted.
+
+4.3 Registration Submission
+
+On registration submission, the trusted backend must validate:
+
+- Authenticated student UID.
+- Selected class existence.
+- Selected class status.
+- Selected section existence.
+- Section-to-class relationship.
+- Section registration status.
+- Academic session validity, if applicable.
+- Existing enrollment and duplicate registration constraints.
+- Registration approval requirements.
+
+The actual class and section IDs must be stored in the authoritative enrollment relationship.
+
+Do not trust a frontend-submitted class name or section name.
+
+Do not allow students to modify their own enrollment scope by writing directly to Firestore.
+
+4.4 Registration Approval
+
+Inspect the existing registration/approval workflow.
+
+Recommend whether the system needs:
+
+- Automatic enrollment after successful registration.
+- Admin approval before activation.
+- Configurable open/closed registration.
+
+Preserve the current workflow if already appropriate.
+
+Make the final proposed behaviour explicit.
+
+4.5 Student Class/Section Transfers
+
+Plan a controlled Admin workflow for transferring a student to another class or section.
+
+Requirements:
+
+- Verify target class and section.
+- Record the transfer in an audit history.
+- Preserve old enrollment history.
+- Avoid changing historical attendance and submissions.
+- Define how future schedules and active subject access are updated.
+- Prevent unauthorized student self-transfer.
+
+Do not silently overwrite enrollment history.
+
+---
+
+PART 5 — SECTION-WISE CR APPOINTMENT MANAGEMENT
+
+Design CR appointments around individual sections.
+
+A section must have its own CR appointment.
+
+Example:
+
+BSSE — Section A → Ali Khan
+BSSE — Section B → Ahmed Khan
+BSSE — Section C → No CR assigned
+
+Default recommendation:
+
+One active Primary CR per section.
+
+If the existing application requires co-CRs or backup CRs, identify that as a configurable policy decision rather than introducing multiple CRs without authorization.
+
+5.1 Admin Workflow
+
+Admin should:
+
+1. Open Academic Classes.
+2. Select a class.
+3. Select a section.
+4. Open CR Management.
+5. View eligible enrolled students.
+6. Search and select the exact student.
+7. Verify the selected student's identity.
+8. Assign the CR appointment.
+9. Review the current CR and replacement history.
+
+Do not allow an unregistered or unrelated student to become a section CR unless an explicit existing policy allows it.
+
+5.2 CR Permissions
+
+CR permissions must be scoped to the exact assigned section.
+
+A CR must not automatically receive access to:
+
+- Other sections in the same class.
+- Other classes.
+- Other CR panels.
+- Other section attendance records.
+
+Preserve the existing CR experience:
+
+- Student Portal remains available to the CR account.
+- CR Panel entry appears through the existing role-aware navigation.
+- CR can perform existing authorized attendance operations only within the appointed section.
+
+5.3 CR Revocation and Replacement
+
+Plan independent CR appointment revocation.
+
+When an appointment is revoked:
+
+- Only the targeted section appointment is affected.
+- A replacement CR can be assigned.
+- Historical appointment records are preserved.
+- Existing attendance and academic records are not deleted.
+- Another section's CR appointment remains unaffected.
+
+Investigate how existing CR permissions are stored and how the new section-based model can be integrated without duplicating CR roles or creating role-restoration bugs.
+
+---
+
+PART 6 — SUBJECT CATALOGUE AND SECTION-SPECIFIC SUBJECTS
+
+Design a centralized Subject Catalogue with independent section-specific subject offerings.
+
+This distinction is important.
+
+A subject such as PF Theory may exist in the central catalogue once but be offered independently in multiple sections.
+
+Example:
+
+Central Subject Catalogue:
+
+- Programming Fundamentals Theory.
+- Programming Fundamentals Lab.
+- Mathematics.
+- English.
+- Physics.
+- Management.
+
+Section Offerings:
+
+BSSE — Section A:
+
+- PF Theory.
+- PF Lab.
+- Mathematics.
+- English.
+
+BSSE — Section B:
+
+- PF Theory.
+- Mathematics.
+- Physics.
+
+BSCS — Section A:
+
+- PF Theory.
+- Mathematics.
+- English.
+
+6.1 Admin Workflow
+
+Admin should be able to:
+
+1. Open an academic class.
+2. Select a section.
+3. Open Manage Subjects.
+4. Browse existing central subjects.
+5. Add an existing subject to that section.
+6. Create a new subject in the catalogue if authorized.
+7. Edit offering metadata where allowed.
+8. Activate/deactivate individual section-subject offerings.
+9. View the teacher assigned to each offering.
+
+Prevent accidental duplicate section-subject offerings.
+
+Avoid creating separate unrelated subject identities when a reusable catalogue entry is appropriate.
+
+6.2 Independent Section Offerings
+
+Every section-subject offering must have its own unique ID.
+
+The same subject name in another section must not automatically imply shared assignment permissions.
+
+For example:
+
+BSSE — Section A — PF Theory
+
+and
+
+BSSE — Section B — PF Theory
+
+must be independently assignable and revocable.
+
+Inspect existing subject-related functionality and determine which data relationships need to be extended.
+
+---
+
+PART 7 — UNIQUE TEACHER INVITATIONS PER SECTION-SUBJECT
+
+Integrate the proposed section-specific subject structure with the existing Multi-Subject Teaching System.
+
+The core model must remain:
+
+One Firebase UID
+→ One Teacher Account
+→ One Teacher Role
+→ Multiple Independent Teacher Assignments
+
+An individual teacher assignment belongs to one exact section-subject offering.
+
+7.1 Admin Invitation Workflow
+
+For every section-subject offering, Admin must be able to generate its own unique invitation credentials.
+
+Example:
+
+- BSSE — Section A — PF Theory.
+- BSSE — Section B — PF Theory.
+- BSSE — Section A — Mathematics.
+- BSCS — Section A — English.
+
+Each must have independent invitation identity and authorization scope.
+
+Admin invitation management should include:
+
+- Generate.
+- Expiry.
+- Maximum redemption count.
+- Optional teacher email restriction.
+- Active/revoked/expired/consumed status.
+- Redemption history.
+- Safe revocation.
+
+Default recommendation: one successful redemption per invitation.
+
+7.2 Teacher Joining Workflow
+
+Reuse the existing Teacher Portal hamburger menu option:
+
+Add Another Subject
+
+Teacher enters:
+
+- Invitation Code.
+- Invitation Password.
+
+After successful backend verification, display the actual assignment details:
+
+- Academic class.
+- Section.
+- Subject.
+- Applicable academic session.
+- Institution.
+
+The teacher explicitly confirms joining.
+
+On successful redemption:
+
+- Reuse the existing Firebase UID.
+- Create an independent teacher assignment.
+- Refresh the available assignment list.
+- Add the assignment to the existing Global Subject Switcher.
+- Do not require another account or login.
+
+7.3 Invitation Security
+
+The planning document must specify:
+
+- Cryptographically secure credential generation.
+- Secure password hashing.
+- Backend-only verification.
+- Atomic invitation redemption.
+- Expiry checking.
+- Usage-limit checking.
+- Optional email binding.
+- Rate limiting.
+- Audit history.
+- Duplicate assignment prevention.
+- Cross-class and cross-section protection.
+
+Invitation credentials must never grant broader permissions than the exact section-subject offering.
+
+---
+
+PART 8 — MULTI-SUBJECT TEACHER MANAGEMENT AND REVOCATION
+
+The proposed architecture must preserve the existing Multi-Subject Teaching functionality.
+
+A teacher may be assigned multiple offerings across different classes and sections.
+
+Example:
+
+Teacher Muhammad Ali:
+
+- BSSE — Section A — PF Theory.
+- BSSE — Section B — Mathematics.
+- BSCS — Section A — English.
+
+Each assignment must remain independent.
+
+8.1 Global Subject Switcher
+
+Plan integration with the existing global Subject Switcher.
+
+The switcher should distinguish assignments using:
+
+- Class.
+- Section.
+- Subject.
+- Academic session, if applicable.
+
+Two offerings with the same subject name but different sections must remain distinguishable.
+
+8.2 Assignment Revocation
+
+Preserve the previously specified Smart Subject Revocation behaviour.
+
+When one assignment is revoked:
+
+- Only the targeted section-subject assignment is revoked.
+- Other active assignments remain available.
+- The revoked offering disappears from the switcher.
+- If the currently selected assignment was revoked, automatically switch to another valid active assignment.
+- Do not display a full revocation notice while other active assignments remain.
+- Display the no-active-subject notice only when the teacher has zero active subject assignments.
+
+Global Teacher role revocation must remain a separate operation.
+
+Historical assignments, attendance, submissions, documents, and schedules must not be deleted.
+
+---
+
+PART 9 — STUDENT, TEACHER, AND CR DATA RELATIONSHIPS
+
+Design the precise data relationships between all academic entities.
+
+At minimum, explain how the application will resolve:
+
+Student
+
+- Firebase UID.
+- Active enrollment.
+- Class.
+- Section.
+- Academic session.
+- Available section subjects.
+- Authorized timetable.
+- Relevant CR.
+
+Teacher
+
+- Firebase UID.
+- Teacher role.
+- Teacher profile.
+- Active section-subject assignments.
+- Global Subject Switcher.
+- Authorized class and section data.
+
+CR
+
+- Firebase UID through the associated student account.
+- Active CR appointment.
+- Assigned class and section.
+- Existing Student Portal.
+- Authorized CR operations.
+
+Subject
+
+- Central catalogue identity.
+- Independent section offering.
+- Assigned teachers.
+- Relevant class and section.
+- Historical records.
+
+Identify any conflicting or duplicated identity fields in the existing application.
+
+Recommend a canonical data source for every important relationship.
+
+---
+
+PART 10 — TIMETABLE, ATTENDANCE, ASSIGNMENTS AND DOCUMENTS INTEGRATION
+
+The new academic structure must integrate with existing academic operations.
+
+Do not treat Classes and Sections as isolated Admin-only records.
+
+Inspect the current data relationships and prepare an integration plan for:
+
+10.1 Timetable
+
+Every applicable timetable entry must resolve the correct:
+
+- Academic class.
+- Section.
+- Section-subject offering.
+- Teacher UID.
+- Schedule details.
+
+Students must only see their own enrolled section's timetable.
+
+Teachers must only manage schedules they are authorized to manage.
+
+Prevent a teacher assigned to BSSE Section A from automatically accessing BSSE Section B's timetable.
+
+10.2 Teacher Profile Images
+
+Preserve the existing Cloudinary-based teacher profile image system.
+
+The timetable should resolve the current teacher profile image through canonical teacher UID.
+
+Do not store duplicated teacher image URLs in every timetable record.
+
+Ensure students see teacher profile images only in the academic contexts they are authorized to access, as specified by the existing privacy model.
+
+10.3 Attendance
+
+Inspect the existing CR and attendance architecture.
+
+Plan how attendance records are associated with:
+
+- Student UID.
+- Class.
+- Section.
+- Subject or attendance session, according to the existing design.
+- Date.
+- CR or authorized marker.
+- Submission status.
+
+CR attendance access must be strictly section-scoped.
+
+Do not redesign the existing attendance workflow unnecessarily.
+
+Preserve historical attendance records.
+
+10.4 Assignments and Submissions
+
+Ensure that assignment ownership and student submissions can be reliably associated with:
+
+- Section-subject offering.
+- Assigned teacher.
+- Student enrollment.
+- Existing academic history.
+
+A submission must not become accessible across unrelated sections merely because the subject name is identical.
+
+10.5 Documents
+
+Plan secure document association and retrieval.
+
+Students should see only relevant section-subject documents.
+
+Teachers should manage only their authorized offerings.
+
+Preserve historical uploaded documents and their ownership information.
+
+---
+
+PART 11 — TARGET FIRESTORE DATA MODEL
+
+Prepare a detailed proposed data model based on the actual existing schema.
+
+Possible conceptual entities include:
+
+- academicClasses
+- academicSessions, if required.
+- sections
+- subjectCatalog
+- sectionSubjects
+- studentEnrollments
+- sectionCRAppointments
+- teacherAssignments
+- subjectInvitations
+- enrollmentTransferHistory
+- academicAuditLogs
+
+These are suggestions only.
+
+Do not create redundant collections when valid equivalents already exist.
+
+For every proposed entity, document:
+
+1. Purpose.
+2. Document identity.
+3. Required fields.
+4. Optional fields.
+5. Relationship fields.
+6. Status lifecycle.
+7. Which roles can read it.
+8. Which roles can create/update it.
+9. Which operations must be backend-only.
+10. Required indexes.
+11. Historical data retention rules.
+
+Include an entity relationship diagram using Mermaid if the environment supports it.
+
+The diagram must show:
+
+- Academic Class → Sections.
+- Subject Catalogue → Section Subjects.
+- Class/Section → Student Enrollment.
+- Section → CR Appointment.
+- Section Subject → Teacher Assignments.
+- Invitation → Section Subject.
+- Students → Attendance and Submissions.
+- Teacher UID → Multiple Teacher Assignments.
+
+Do not treat the illustrative structure as permission to replace working collections blindly.
+
+---
+
+PART 12 — FIREBASE SECURITY AND AUTHORIZATION ARCHITECTURE
+
+Prepare a complete authorization plan covering Firestore Security Rules and trusted backend operations.
+
+This section is mandatory.
+
+Define scope-based authorization for:
+
+Master Admin
+
+- Manage classes.
+- Manage sections.
+- Manage subject catalogue and offerings.
+- Manage enrollment and transfers.
+- Manage CR appointments.
+- Generate/revoke invitations.
+- Manage teacher assignments.
+
+Student
+
+- Read own enrollment.
+- Read own class and section details.
+- Read only authorized section-subject information.
+- Read the authorized timetable and teacher identity information.
+- Access their own academic records according to existing policy.
+
+Teacher
+
+- Read own profile and assignments.
+- Access only currently active section-subject assignments.
+- Manage only authorized academic content.
+- Cannot self-create or modify assignment permissions.
+
+CR
+
+- Access only their active assigned section's permitted CR operations.
+- Cannot manage another section's attendance.
+
+Plan protections against:
+
+- Client-supplied UID substitution.
+- Manipulated class or section IDs.
+- Cross-section data access.
+- Cross-class data access.
+- Unauthorized invitation redemption.
+- Duplicate assignments.
+- Stale role claims.
+- Revoked assignment access.
+- Direct unauthorized Firestore writes.
+- Privilege escalation.
+- Concurrent assignment changes.
+
+Specify which operations require trusted backend transactions.
+
+Do not propose broad authenticated-user read/write rules.
+
+Preserve unrelated Student, Teacher, CR, and Master Admin permissions.
+
+---
+
+PART 13 — LIFECYCLE, REVOCATION AND HISTORICAL DATA
+
+Define the lifecycle of each main entity.
+
+At minimum cover:
+
+- Class creation and archiving.
+- Section creation and archiving.
+- Subject creation and deactivation.
+- Section-subject activation and revocation.
+- Student enrollment and transfer.
+- CR assignment and replacement.
+- Teacher invitation generation and redemption.
+- Teacher assignment revocation.
+- Global Teacher role revocation.
+
+Explicitly distinguish:
+
+- Deactivation.
+- Archiving.
+- Assignment revocation.
+- User role revocation.
+- Permanent deletion.
+
+The default strategy should preserve academic history.
+
+Do not cascade-delete attendance, submissions, documents, grades, historical schedules, profiles, or audit events merely because a related class, section, subject, or user assignment is deactivated.
+
+Identify any exceptional circumstances where permanent deletion could be allowed and require explicit Admin confirmation and dependency checks.
+
+---
+
+PART 14 — EXISTING DATA COMPATIBILITY AND MIGRATION STRATEGY
+
+This section is critical.
+
+The existing application may already contain students, teachers, subjects, schedules, attendance records, assignments, CR records, and historical academic data.
+
+Do not assume that all current data follows the proposed target architecture.
+
+Inspect the actual current data structure.
+
+Prepare a migration and backward-compatibility plan.
+
+The plan must answer:
+
+1. Which existing fields already represent class and section?
+2. Which historical records lack a reliable section ID?
+3. Which existing subjects are globally stored versus section-specific?
+4. Which teacher assignments need a new section-subject relationship?
+5. Which existing students need enrollment mapping?
+6. Which existing CR assignments need section migration?
+7. Which timetable and attendance records need academic scope mapping?
+8. Which existing invitation records can be reused?
+9. Which records require manual Admin verification?
+10. How can historical records remain accessible during migration?
+
+Include:
+
+- Pre-migration backup requirements.
+- Dry-run strategy.
+- Data validation.
+- Duplicate detection.
+- Conflict reporting.
+- Migration checkpoints.
+- Rollback strategy.
+- Post-migration verification.
+- Protection against partial migrations.
+
+Do not invent class or section mappings when records are ambiguous.
+
+Create an explicit exception report for data requiring administrative decisions.
+
+The plan must avoid breaking the existing application while new academic relationships are introduced.
+
+---
+
+PART 15 — FRONTEND AND UI/UX IMPLEMENTATION PLAN
+
+Prepare a complete UI implementation inventory.
+
+Identify existing pages and components that will need modifications.
+
+Plan the following Admin experiences:
+
+1. Academic Management navigation.
+2. Class listing and creation.
+3. Class detail page.
+4. Section management.
+5. Section detail page.
+6. Subject catalogue.
+7. Section-specific subject management.
+8. CR management.
+9. Student enrollment and transfers.
+10. Teacher invitation generation.
+11. Teacher assignment overview.
+12. Assignment revocation.
+13. Academic audit history.
+
+Plan the following Student experiences:
+
+1. Dynamic class selector.
+2. Conditional section selector.
+3. Registration validation.
+4. Student's assigned class/section display.
+5. Class and section-aware subject list.
+6. Section-specific timetable and teacher information.
+
+Plan the following Teacher experiences:
+
+1. Add Another Subject.
+2. Invitation verification and confirmation.
+3. Updated assignment overview.
+4. Global Subject Switcher with class, section, and subject.
+5. Automatic fallback after assignment revocation.
+6. Correctly filtered subject-specific features.
+
+Plan CR experiences:
+
+1. Current CR appointment.
+2. Assigned section identity.
+3. Section-scoped attendance.
+4. Existing CR Panel access.
+
+For every page, document:
+
+- Purpose.
+- Main components.
+- Data sources.
+- Actions.
+- Permission requirements.
+- Loading state.
+- Empty state.
+- Error state.
+- Responsive behaviour.
+
+Design direction
+
+Preserve the existing AWKUM ClassHub visual identity.
+
+Use:
+
+- Professional institutional UI.
+- Clear hierarchy.
+- Restrained colours.
+- Consistent existing typography.
+- Existing design tokens.
+- Reusable components.
+- Compact and purposeful layouts.
+- Accessible interactions.
+- Responsive mobile and desktop behaviour.
+
+Avoid generic AI-generated dashboards, redundant navigation, fake statistics, unnecessary animations, oversized cards, and decorative controls.
+
+Do not recommend redesigning unrelated portal areas.
+
+---
+
+PART 16 — IMPLEMENTATION PHASES AND DEPENDENCY ORDER
+
+Produce a phased roadmap with strict dependency ordering.
+
+The implementation plan must account for all of these phases:
+
+Phase 0 — Existing Architecture Audit
+
+- Complete discovery.
+- Existing data assessment.
+- Feature dependency mapping.
+- Compatibility risks.
+
+Phase 1 — Academic Domain Architecture
+
+- Finalize class identity.
+- Finalize section identity.
+- Decide academic session strategy.
+- Define central subject catalogue.
+- Define section-subject offering model.
+
+Phase 2 — Backend and Database Foundation
+
+- Schema extensions.
+- Data relationships.
+- Trusted backend operations.
+- Index planning.
+- Authorization foundations.
+
+Phase 3 — Admin Academic Class Management
+
+- Class creation.
+- Class editing.
+- Archiving.
+- Class detail management.
+
+Phase 4 — Section Management
+
+- Create multiple sections.
+- Manage section status.
+- Section-level overview.
+
+Phase 5 — Dynamic Student Registration
+
+- Live class loading.
+- Conditional section loading.
+- Validation.
+- Enrollment submission.
+- Approval flow.
+- Transfers.
+
+Phase 6 — Section-Wise CR Management
+
+- Assign.
+- Replace.
+- Revoke.
+- Section-scoped permissions.
+
+Phase 7 — Subject Catalogue and Section Offerings
+
+- Central catalogue.
+- Add existing subjects to sections.
+- Independent section-subject records.
+- Activation and archival.
+
+Phase 8 — Secure Teacher Invitation System
+
+- Generate credentials.
+- Verify.
+- Confirm.
+- Redeem atomically.
+- Create exact section-subject assignments.
+
+Phase 9 — Multi-Subject Teacher Integration
+
+- Global Subject Switcher.
+- Assignment list.
+- Section/class-aware context.
+- Automatic fallback on revocation.
+
+Phase 10 — Academic Feature Integration
+
+- Timetable.
+- Teacher profile images.
+- Attendance.
+- Assignments.
+- Submissions.
+- Documents.
+- Notifications.
+
+Phase 11 — Migration and Compatibility
+
+- Existing students.
+- Existing teachers.
+- Existing CR assignments.
+- Existing subjects.
+- Existing academic records.
+
+This phase may need to start earlier if the audit identifies migration prerequisites. Explain its actual dependency position.
+
+Phase 12 — Security and Regression Testing
+
+- All roles.
+- All academic scopes.
+- Permission denial tests.
+- Historical data preservation.
+- Concurrency and synchronization tests.
+
+Phase 13 — Controlled Rollout
+
+- Test environment.
+- Dry-run migration.
+- Admin verification.
+- Deployment prerequisites.
+- Production rollout and rollback plan.
+
+For every phase specify:
+
+- Objective.
+- Prerequisites.
+- Existing files/components likely affected.
+- New files/components if genuinely necessary.
+- Backend operations.
+- Firestore changes.
+- Security Rule changes.
+- UI changes.
+- Tests.
+- Completion criteria.
+- Dependencies on previous phases.
+
+Do not assume every phase must be implemented in the listed order if the actual architecture requires a different order. Explain any recommended changes.
+
+---
+
+PART 17 — TESTING STRATEGY AND ACCEPTANCE CRITERIA
+
+Prepare an exhaustive testing matrix.
+
+At minimum, include these real workflows:
+
+Academic Classes and Sections
+
+- Admin creates BSSE.
+- Admin creates Sections A, B, and C.
+- Admin creates another class.
+- Same section names across different classes do not conflict.
+- Archived class or section cannot accept new registrations.
+
+Student Registration
+
+- Student selects BSSE.
+- Only BSSE sections appear.
+- Student changes class.
+- Old section selection is cleared.
+- Invalid section/class combinations are rejected.
+- Student cannot directly modify enrollment scope.
+- Duplicate enrollment is handled correctly.
+
+CR Management
+
+- Admin assigns Section A CR.
+- Admin assigns Section B CR.
+- Each CR sees only their own section.
+- Revoking Section A CR does not affect Section B.
+- Replacing a CR preserves appointment history.
+
+Section Subjects
+
+- Admin adds PF Theory to Section A.
+- Admin adds PF Theory to Section B.
+- Both offerings receive distinct identities.
+- A teacher assigned to A cannot access B without a separate assignment.
+
+Teacher Invitations
+
+- Unique invitation per section-subject.
+- Correct teacher successfully redeems.
+- Invalid password is rejected.
+- Expired invitation is rejected.
+- Reused single-use invitation is rejected.
+- Concurrent redemption does not create duplicate assignments.
+- Teacher's existing UID is preserved.
+
+Multi-Subject Switching
+
+- Teacher joins offerings across multiple sections/classes.
+- Global switcher displays complete academic context.
+- Switching updates all relevant pages.
+- No cross-section data mixing occurs.
+
+Assignment Revocation
+
+- One assignment revoked, other assignments remain.
+- Only revoked assignment disappears.
+- Automatic fallback occurs.
+- No partial-revocation notice appears.
+- No active assignments remain, notice appears.
+- Global role revocation remains independent.
+
+Existing Academic Functions
+
+- Timetable remains correct.
+- Teacher photo resolution remains correct.
+- Attendance remains section-specific.
+- Assignment submissions remain properly scoped.
+- Documents remain properly scoped.
+- Student profile image privacy remains unchanged.
+
+Security
+
+Include Firebase Emulator tests for legitimate and malicious access attempts.
+
+Verify both successful access and denied access cases.
+
+Specify which tests require backend integration environments rather than frontend-only tests.
+
+---
+
+PART 18 — RISK REGISTER AND TECHNICAL DECISIONS
+
+Prepare a risk register.
+
+For each risk include:
+
+- Risk description.
+- Likelihood.
+- Impact.
+- Affected features.
+- Preventive design.
+- Detection method.
+- Recovery strategy.
+
+Investigate risks including:
+
+- Existing records without section identity.
+- Duplicate subject representations.
+- Incorrect teacher assignment mapping.
+- Students registered under inconsistent class/section values.
+- Existing role synchronization bugs.
+- Stale subject listeners.
+- Concurrent invitation redemption.
+- CR permission leakage.
+- Subject deactivation affecting historical submissions.
+- Academic session ambiguity.
+- Firestore read costs.
+- Excessive listeners.
+- Timetable scope mismatch.
+- Cloudinary image delivery authorization.
+- Partial migration failure.
+
+Also include an architecture decision register.
+
+For each major decision, document:
+
+- Decision.
+- Recommended choice.
+- Alternatives considered.
+- Reasoning.
+- Impact on existing architecture.
+- Any user or institution decision required.
+
+Do not silently assume an academic policy that has not been established.
+
+---
+
+PART 19 — REQUIRED FINAL PLANNING DOCUMENTS
+
+Your final output must be organized as a clear engineering planning package.
+
+Create or update project planning documents only if the existing project structure and documentation conventions permit it.
+
+If creating separate documents is appropriate, prepare:
+
+1. "academic-structure-assessment.md"
+   
+   - Existing architecture findings.
+   - Current system gaps.
+   - Compatibility analysis.
+
+2. "academic-structure-architecture.md"
+   
+   - Target entity relationships.
+   - Database structure.
+   - Permission model.
+   - Workflow architecture.
+
+3. "academic-structure-implementation-plan.md"
+   
+   - Phased technical implementation.
+   - File/component impact.
+   - Dependencies.
+   - Acceptance criteria.
+
+4. "academic-structure-migration-plan.md"
+   
+   - Existing data analysis.
+   - Migration strategy.
+   - Rollback.
+   - Historical record protection.
+
+5. "academic-structure-test-plan.md"
+   
+   - Test matrix.
+   - Security tests.
+   - Regression tests.
+   - Acceptance criteria.
+
+6. "academic-structure-risk-register.md"
+   
+   - Risks.
+   - Architecture decisions.
+   - Open institutional questions.
+
+If the project already has equivalent documents, update those documents rather than creating duplicates.
+
+Do not create documentation files containing invented implementation details.
+
+Every finding must be based on actual code, configuration, schema, or clearly labelled assumptions.
+
+---
+
+PART 20 — FINAL PLANNING REPORT
+
+After completing the audit and planning, provide a final summary containing:
+
+A. Existing System Assessment
+
+What already exists, what is incomplete, and what must be extended.
+
+B. Recommended Architecture
+
+Explain the final relationship between:
+
+- Classes.
+- Sections.
+- Academic Sessions, if applicable.
+- Subject Catalogue.
+- Section Subjects.
+- Student Enrollments.
+- CR Appointments.
+- Teacher Assignments.
+- Subject Invitations.
+
+C. Complete Workflow
+
+Show the complete Admin-to-Student-to-CR-to-Teacher journey.
+
+D. Database Design
+
+Provide the proposed Firestore schema and entity relationship diagram.
+
+E. Security Model
+
+Explain the authorization boundaries for every role.
+
+F. Implementation Roadmap
+
+Provide a phase-by-phase plan with dependencies and acceptance criteria.
+
+G. Migration Strategy
+
+Explain compatibility with existing students, teachers, assignments, CRs, schedules, attendance, and historical records.
+
+H. Risks and Decisions
+
+Highlight unresolved technical and academic policy decisions.
+
+I. Project Impact
+
+List the existing modules, services, routes, and files likely to be modified.
+
+J. Readiness Assessment
+
+State whether the plan is ready for implementation.
+
+Identify any blocking questions that genuinely require my decision. For other non-blocking details, state your recommended default instead of stopping the planning process.
+
+---
+
+NON-NEGOTIABLE ENGINEERING RULES
+
+1. Existing application architecture must be inspected before making recommendations.
+2. Existing functionality must be preserved unless a specific change is required.
+3. Firestore remains the authoritative business-data source.
+4. Firebase Authentication remains the identity provider.
+5. Firebase UID remains the canonical user identity.
+6. Invitation validation and permission-changing operations must be trusted-backend controlled.
+7. No fake, sample, or hardcoded academic data.
+8. No unrestricted Firestore Security Rules.
+9. No destructive migration or cascade deletion of academic history.
+10. No unnecessary new collections, duplicate roles, or duplicate systems.
+11. Existing Cloudinary-based profile image infrastructure must be preserved.
+12. Existing Student, Teacher, CR, and Master Admin portal boundaries must remain secure.
+13. All proposed changes must be compatible with the actual installed framework and Firebase architecture.
+14. Any unsupported assumption must be clearly identified.
+15. The final plan must be detailed enough that a developer can execute each phase without having to rediscover the entire architecture.
+
+FINAL EXECUTION INSTRUCTION
+
+Perform the complete existing-project audit and produce the implementation planning package.
+
+This task is strictly for analysis, architecture design, documentation, and implementation planning.
+
+DO NOT IMPLEMENT THE FEATURE IN THIS TASK.
+
+Do not edit application source code, change Firebase configuration, deploy functions, modify production Security Rules, create real invitations, or alter existing business records.
+
+First understand the existing AWKUM ClassHub application.
+
+Then prepare the most compatible, secure, maintainable, and scalable implementation plan for the proposed Academic Structure Management System.
+
+The expected outcome is a technically verified roadmap that can be approved and implemented phase by phase without unnecessarily disrupting the existing application.

@@ -55,7 +55,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/60 backdrop-blur-xs">
-      <div className="relative w-full max-w-3xl bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xl flex flex-col max-h-[92vh] overflow-hidden animate-in zoom-in-95">
+      <div className="relative w-full max-w-3xl lg:max-w-4xl bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xl flex flex-col max-h-[92vh] overflow-hidden animate-in zoom-in-95">
         {/* Top Header */}
         <div className="flex items-center justify-between p-4 border-b border-[#E6D8C7] bg-[#F8F0E5]">
           <div className="flex items-center gap-2.5">

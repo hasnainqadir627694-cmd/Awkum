@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   FileText,
   Upload,
@@ -9,10 +9,12 @@ import {
   File,
   AlertCircle,
   Plus,
+  Lock,
 } from 'lucide-react';
 import { SubjectConfig, AdminUser } from '../../data/adminData';
 import { DocumentItem } from '../../data/portalData';
 import { uploadTeacherDocument } from '../../lib/teacherService';
+import { formatTeacherClassSectionBadge } from '../../lib/multiSubjectTeachingPolicy';
 
 interface TeacherDocumentsViewProps {
   selectedSubject: SubjectConfig;
@@ -57,20 +59,41 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
     return true;
   });
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Clear stale feedback when opened and close cleanly on Escape when not uploading
+  useEffect(() => {
+    if (!isOpenUploadModal) return;
     setModalError('');
-    if (e.target.files && e.target.files[0]) {
-      const file = e.target.files[0];
-      // Max file size 100MB for Cloudinary asset upload
-      if (file.size > 100 * 1024 * 1024) {
-        setModalError('File size exceeds 100MB limit. Please select a smaller document.');
-        return;
+    setModalSuccess('');
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isUploading) {
+        onCloseUploadModal();
       }
-      setSelectedFile(file);
-      if (!docTitle.trim()) {
-        setDocTitle(file.name.replace(/\.[^/.]+$/, ''));
-      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isOpenUploadModal, isUploading, onCloseUploadModal]);
+
+  const applySelectedFile = (file: File | null | undefined) => {
+    setModalError('');
+    if (!file) return;
+    // Max file size 100MB for Cloudinary asset upload
+    if (file.size > 100 * 1024 * 1024) {
+      setModalError('File size exceeds 100MB limit. Please select a smaller document.');
+      return;
     }
+    setSelectedFile(file);
+    if (!docTitle.trim()) {
+      setDocTitle(file.name.replace(/\.[^/.]+$/, ''));
+    }
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    applySelectedFile(e.target.files?.[0]);
+  };
+
+  const handleFileDrop = (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    applySelectedFile(e.dataTransfer.files?.[0]);
   };
 
   const handleUploadSubmit = async (e: React.FormEvent) => {
@@ -94,12 +117,18 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
       const res = await uploadTeacherDocument({
         subjectId: selectedSubject.id,
         subjectName: selectedSubject.name,
+        subjectCode: selectedSubject.code || undefined,
+        assignmentId: selectedSubject.assignmentId || undefined,
+        classId: selectedSubject.classId || undefined,
+        className: selectedSubject.className || undefined,
+        sectionId: selectedSubject.sectionId || undefined,
+        sectionName: selectedSubject.sectionName || undefined,
         title: docTitle.trim(),
         category: docCategory,
         file: selectedFile,
         teacherEmail: teacher.email,
         teacherName: teacher.name,
-        targetClass: selectedSubject.assignedClass || teacher.assignedClass || 'BSSE 1A',
+        targetClass: selectedSubject.assignedClass || formatTeacherClassSectionBadge(selectedSubject),
       });
 
       setIsUploading(false);
@@ -115,7 +144,7 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
         setSelectedFile(null);
         setModalSuccess('');
         onCloseUploadModal();
-      }, 1500);
+      }, 700);
     } catch (err: any) {
       setIsUploading(false);
       setModalError(err?.message || 'Error occurred during file upload.');
@@ -128,17 +157,26 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
+            <div className="flex items-center gap-2 mb-1 flex-wrap">
+              <span className="px-2 py-0.5 bg-[#493222] text-[#FFF9F1] font-mono text-[10px] font-bold rounded-md">
+                {selectedSubject.code || 'COURSE'}
+              </span>
+              <span className="px-2 py-0.5 bg-[#EFE3D3] text-[#493222] text-[10px] font-extrabold rounded-md border border-[#D8C7B4]">
+                {formatTeacherClassSectionBadge(selectedSubject)}
+              </span>
+            </div>
             <h1 className="text-xl font-extrabold text-[#38271C]">
               Course Documents — <span className="text-[#493222] underline decoration-amber-600/40">{selectedSubject.name}</span>
             </h1>
             <p className="text-xs text-[#806A56] mt-0.5">
-              Upload lectures, lab manuals, and syllabus files for {selectedSubject.code}
+              Upload lectures, lab manuals, and syllabus files for {selectedSubject.code} · {formatTeacherClassSectionBadge(selectedSubject)}
             </p>
           </div>
 
           <button
+            type="button"
             onClick={onOpenUploadModal}
-            className="px-4 py-2.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-xs transition-colors flex items-center gap-2 cursor-pointer shrink-0 self-start sm:self-auto"
+            className="px-4 py-2.5 bg-[#493222] hover:bg-[#38271C] active:scale-95 text-[#FFF9F1] text-xs font-bold rounded-xl shadow-xs transition-colors flex items-center gap-2 cursor-pointer shrink-0 self-start sm:self-auto"
           >
             <Upload className="w-4 h-4 text-amber-300" />
             <span>+ Upload New Document</span>
@@ -153,6 +191,7 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
               return (
                 <button
                   key={cat}
+                  type="button"
                   onClick={() => setActiveCategory(cat)}
                   className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 ${
                     isSelected
@@ -190,8 +229,9 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
               : `No ${activeCategory !== 'All' ? activeCategory : ''} files published yet for ${selectedSubject.name}.`}
           </p>
           <button
+            type="button"
             onClick={onOpenUploadModal}
-            className="mt-2 px-4 py-2 bg-[#493222] text-[#FFF9F1] text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+            className="mt-2 px-4 py-2 bg-[#493222] text-[#FFF9F1] text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer active:scale-95"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Upload First Document</span>
@@ -248,15 +288,26 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
 
       {/* Upload Document Modal */}
       {isOpenUploadModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 sm:p-6 max-w-md w-full shadow-2xl space-y-4 animate-in zoom-in-95">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Upload Course Document"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isUploading) onCloseUploadModal();
+          }}
+        >
+          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 sm:p-6 max-w-md w-full shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-[#E6D8C7] pb-3">
               <h3 className="font-bold text-base text-[#38271C]">
                 Upload Course Document
               </h3>
               <button
+                type="button"
                 onClick={onCloseUploadModal}
-                className="p-1 text-[#806A56] hover:text-[#38271C] cursor-pointer"
+                disabled={isUploading}
+                aria-label="Close upload document modal"
+                className="p-1 text-[#806A56] hover:text-[#38271C] rounded-xl hover:bg-[#EFE3D3] transition-colors cursor-pointer disabled:opacity-50"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -277,16 +328,25 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
             )}
 
             <form onSubmit={handleUploadSubmit} className="space-y-3.5">
-              <div>
-                <label className="block text-xs font-bold text-[#38271C] mb-1">
-                  Subject Scope:
-                </label>
-                <input
-                  type="text"
-                  disabled
-                  value={`${selectedSubject.name} (${selectedSubject.code})`}
-                  className="w-full px-3 py-2 bg-[#EFE3D3]/50 border border-[#D8C7B4] rounded-xl text-xs font-bold text-[#493222]"
-                />
+              {/* Active Class & Section Publishing Target Confirmation Badge */}
+              <div className="p-3 bg-[#EAF2E9] border border-[#C5DEC3] rounded-2xl flex items-start justify-between gap-2.5">
+                <div className="flex items-start gap-2 min-w-0">
+                  <Lock className="w-3.5 h-3.5 text-[#2F4F2E] shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#2F4F2E] block">
+                      Publishing Exclusively To
+                    </span>
+                    <span className="text-xs font-extrabold text-[#38271C] block truncate">
+                      {selectedSubject.name} ({selectedSubject.code})
+                    </span>
+                    <span className="text-[10px] text-[#4A5B49] block mt-0.5">
+                      Only students enrolled in this exact class &amp; section will receive this file.
+                    </span>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 bg-white border border-[#C5DEC3] rounded-lg font-extrabold text-[#2F4F2E] text-[11px] whitespace-nowrap shrink-0">
+                  {formatTeacherClassSectionBadge(selectedSubject)}
+                </span>
               </div>
 
               <div>
@@ -322,7 +382,12 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
                 <label className="block text-xs font-bold text-[#38271C] mb-1">
                   Select File (PDF, PPT, Word, Images - Up to 100MB)
                 </label>
-                <div className="border-2 border-dashed border-[#D8C7B4] hover:border-[#493222] rounded-2xl p-4 text-center transition-colors bg-white">
+                <label
+                  htmlFor="teacher-doc-upload"
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={handleFileDrop}
+                  className="border-2 border-dashed border-[#D8C7B4] hover:border-[#493222] rounded-2xl p-4 text-center transition-colors bg-white cursor-pointer flex flex-col items-center gap-1.5"
+                >
                   <input
                     type="file"
                     id="teacher-doc-upload"
@@ -330,21 +395,16 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
                     onChange={handleFileChange}
                     className="hidden"
                   />
-                  <label
-                    htmlFor="teacher-doc-upload"
-                    className="cursor-pointer flex flex-col items-center gap-1.5"
-                  >
-                    <File className="w-8 h-8 text-[#493222]" />
-                    <span className="text-xs font-bold text-[#493222]">
-                      {selectedFile ? selectedFile.name : 'Click to choose file'}
-                    </span>
-                    <span className="text-[10px] text-[#806A56]">
-                      {selectedFile
-                        ? `${(selectedFile.size / 1024).toFixed(0)} KB`
-                        : 'PDF, PPT, DOC, Images up to 100MB'}
-                    </span>
-                  </label>
-                </div>
+                  <File className="w-8 h-8 text-[#493222]" />
+                  <span className="text-xs font-bold text-[#493222] break-all">
+                    {selectedFile ? selectedFile.name : 'Click or drop file here to upload'}
+                  </span>
+                  <span className="text-[10px] text-[#806A56]">
+                    {selectedFile
+                      ? `${(selectedFile.size / 1024).toFixed(0)} KB`
+                      : 'PDF, PPT, DOC, Images up to 100MB'}
+                  </span>
+                </label>
               </div>
 
               <div className="flex justify-end gap-2 pt-2">

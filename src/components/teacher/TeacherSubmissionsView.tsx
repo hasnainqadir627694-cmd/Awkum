@@ -19,26 +19,42 @@ import {
   Users,
   ShieldCheck,
   Timer,
+  Image as ImageIcon,
+  Lock,
+  ArrowLeftRight,
 } from 'lucide-react';
 import { AssignmentItem } from '../../data/portalData';
-import { SubjectConfig, AdminUser } from '../../data/adminData';
+import { SubjectConfig, AdminUser, StudentGender, normalizeStudentGender } from '../../data/adminData';
 import {
   TeacherSubmissionItem,
   subscribeToAssignmentSubmissions,
   saveStudentGrade,
+  updateAssignmentSubmissionMode,
 } from '../../lib/teacherService';
-import { ClassStudentItem, BASE_CLASS_ROSTERS } from '../../data/classRosterData';
+import { ClassStudentItem } from '../../data/classRosterData';
 import {
   generateAssignmentReportPDF,
   downloadAssignmentReportPDF,
 } from '../../lib/pdfReportService';
-import { db } from '../../lib/firebase';
-import { collection, onSnapshot } from 'firebase/firestore';
+import {
+  generateAssignmentReportPNG,
+  downloadAssignmentReportPNG,
+} from '../../lib/assignmentPngExportService';
+import {
+  canSwitchAssignmentSubmissionMode,
+  isPhysicalAssignment,
+} from '../../lib/assignmentSubmissionPolicy';
+import { PhysicalAssignmentGradingView } from './PhysicalAssignmentGradingView';
+import { UserAvatar } from '../common/UserAvatar';
+import { StudentGenderIcon, partitionRecordsByGender } from '../common/StudentGenderIcon';
+import { subscribeToRealClassStudents } from '../../lib/attendanceService';
+import { formatTeacherClassSectionBadge } from '../../lib/multiSubjectTeachingPolicy';
 
 interface TeacherSubmissionsViewProps {
   selectedSubject: SubjectConfig;
   assignment: AssignmentItem;
   teacher: AdminUser;
+  assignedSubjectsList?: SubjectConfig[];
   roster?: ClassStudentItem[];
   onBackToAssignments: () => void;
 }
@@ -47,11 +63,14 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
   selectedSubject,
   assignment,
   teacher,
+  assignedSubjectsList,
   roster: initialRoster,
   onBackToAssignments,
 }) => {
   type FilterTab = 'All' | 'Submitted' | 'Ungraded' | 'Graded' | 'NotSubmitted';
 
+  const [activeGenderTab, setActiveGenderTab] = useState<StudentGender>('male');
+  const [hasUserPickedGenderTab, setHasUserPickedGenderTab] = useState(false);
   const [activeTab, setActiveTab] = useState<FilterTab>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [submissions, setSubmissions] = useState<TeacherSubmissionItem[]>([]);
@@ -68,10 +87,25 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
   const [gradeSuccess, setGradeSuccess] = useState('');
   const [gradeError, setGradeError] = useState('');
 
-  // PDF Preview Modal state
+  // PDF & PNG Preview Modal state
   const [showPdfPreview, setShowPdfPreview] = useState(false);
   const [pdfDataUri, setPdfDataUri] = useState<string | null>(null);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+  const [showPngPreview, setShowPngPreview] = useState(false);
+  const [pngDataUrl, setPngDataUrl] = useState<string | null>(null);
+  const [pngFilename, setPngFilename] = useState<string>('AWKUM_Assignment_Results.png');
+  const [isGeneratingPng, setIsGeneratingPng] = useState(false);
+
+  // Mode switching state
+  const [isSwitchingMode, setIsSwitchingMode] = useState(false);
+  const [modeSwitchError, setModeSwitchError] = useState('');
+  const [modeSwitchSuccess, setModeSwitchSuccess] = useState('');
+
+  const physicalMode = isPhysicalAssignment(assignment);
+  const modeSwitchGuard = useMemo(
+    () => canSwitchAssignmentSubmissionMode(assignment, submissions),
+    [assignment, submissions]
+  );
 
   // 1. Subscribe strictly to real submissions for this specific assignment
   useEffect(() => {
@@ -89,76 +123,48 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
     return () => unsubscribe();
   }, [assignment.id]);
 
-  // 2. Fetch authoritative eligible roster for assignment targetClass
+  // 2. Fetch authoritative eligible roster strictly scoped to this offering's section
   useEffect(() => {
-    const targetClass = assignment.targetClass || selectedSubject.assignedClass || 'BSSE 1A';
-    const baseList = BASE_CLASS_ROSTERS[targetClass] || [];
+    const targetClass = assignment.targetClass || selectedSubject.assignedClass || '';
+    const targetSectionId = selectedSubject.sectionId || '';
 
-    if (!db) {
-      if (!initialRoster || initialRoster.length === 0) {
-        setEligibleStudents(baseList);
-      }
+    if (
+      !targetSectionId &&
+      (!targetClass || targetClass.trim().toLowerCase() === 'all') &&
+      !(selectedSubject.className && selectedSubject.sectionName)
+    ) {
+      setEligibleStudents(initialRoster && initialRoster.length > 0 ? initialRoster : []);
       return;
     }
 
-    try {
-      const unsub = onSnapshot(collection(db, 'users'), (snapshot) => {
-        const studentMap = new Map<string, ClassStudentItem>();
+    const unsub = subscribeToRealClassStudents(
+      targetClass,
+      undefined,
+      (students) => {
+        if (students.length === 0 && initialRoster && initialRoster.length > 0) {
+          setEligibleStudents(initialRoster);
+        } else {
+          setEligibleStudents(students);
+        }
+      },
+      {
+        sectionId: targetSectionId || undefined,
+        classId: selectedSubject.classId || undefined,
+        className: selectedSubject.className || undefined,
+        sectionName: selectedSubject.sectionName || undefined,
+      }
+    );
 
-        // Seed with authentic base roster if available
-        baseList.forEach((st) => studentMap.set(st.rollNumber.toLowerCase(), st));
-
-        snapshot.forEach((d) => {
-          if (!d.exists()) return;
-          const data = d.data();
-          const userClass = (data.assignedClass || '').trim().toLowerCase();
-          const role = (data.role || '').toLowerCase();
-          const roles = Array.isArray(data.roles)
-            ? data.roles.map((r: any) => String(r).toLowerCase())
-            : [];
-          const isStudent =
-            role === 'student' || role === 'cr' || roles.includes('student') || roles.includes('cr');
-          const isTeacher =
-            role === 'teacher' || roles.includes('teacher') || data.teacherStatus === 'active';
-
-          if (isStudent && !isTeacher) {
-            const cleanTarget = targetClass.trim().toLowerCase();
-            const matches =
-              cleanTarget === 'all' ||
-              !userClass ||
-              userClass === cleanTarget ||
-              cleanTarget.includes(userClass) ||
-              userClass.includes(cleanTarget);
-
-            if (matches) {
-              const roll = data.studentId || data.rollNo || data.rollNumber || d.id;
-              const name = data.name || data.fullName || 'Student';
-              const email = data.email || '';
-              studentMap.set(roll.toLowerCase(), {
-                id: d.id,
-                name: role === 'cr' || data.isCR ? `${name} (CR)` : name,
-                rollNumber: roll,
-                fatherName: data.fatherName || 'Not Recorded',
-                email,
-                class: targetClass,
-                status: data.status === 'suspended' ? 'suspended' : 'active',
-                avatarUrl: data.avatarUrl || undefined,
-              });
-            }
-          }
-        });
-
-        const fullList = Array.from(studentMap.values()).sort((a, b) =>
-          a.rollNumber.localeCompare(b.rollNumber)
-        );
-        setEligibleStudents(fullList);
-      });
-
-      return () => unsub();
-    } catch (err) {
-      console.info('[TeacherSubmissionsView] Roster load notice:', err);
-    }
-  }, [assignment.targetClass, selectedSubject.assignedClass, initialRoster]);
+    return () => unsub();
+  }, [
+    assignment.targetClass,
+    selectedSubject.assignedClass,
+    selectedSubject.sectionId,
+    selectedSubject.classId,
+    selectedSubject.className,
+    selectedSubject.sectionName,
+    initialRoster,
+  ]);
 
   // 3. Set of student roll numbers/emails that have submitted
   const submittedKeys = useMemo(() => {
@@ -170,25 +176,111 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
     return set;
   }, [submissions]);
 
-  // 4. Eligible students who have NOT submitted
+  // 3.5 Student profile lookup map (strictly keyed by UID, rollNumber, or verified email)
+  const studentLookup = useMemo(() => {
+    const map = new Map<string, ClassStudentItem>();
+    eligibleStudents.forEach((st) => {
+      if (st.uid) map.set(`uid:${st.uid.trim()}`, st);
+      if (st.id) map.set(`id:${st.id.trim()}`, st);
+      if (st.rollNumber) map.set(`roll:${st.rollNumber.trim().toLowerCase()}`, st);
+      if (st.email) map.set(`email:${st.email.trim().toLowerCase()}`, st);
+    });
+    return map;
+  }, [eligibleStudents]);
+
+  const resolveSubmissionStudent = (sub: TeacherSubmissionItem): ClassStudentItem | undefined => {
+    if (sub.studentUid) {
+      const byUid = studentLookup.get(`uid:${sub.studentUid.trim()}`) || studentLookup.get(`id:${sub.studentUid.trim()}`);
+      if (byUid) return byUid;
+    }
+    if (sub.studentEmail) {
+      const byEmail = studentLookup.get(`email:${sub.studentEmail.trim().toLowerCase()}`);
+      if (byEmail) return byEmail;
+    }
+    if (sub.studentId) {
+      const byRoll = studentLookup.get(`roll:${sub.studentId.trim().toLowerCase()}`);
+      if (byRoll) return byRoll;
+    }
+    return undefined;
+  };
+
+  const resolveSubmissionGender = (sub: TeacherSubmissionItem): StudentGender => {
+    const matched = resolveSubmissionStudent(sub);
+    return normalizeStudentGender(matched?.gender ?? (sub as any).studentGender);
+  };
+
+  // Partition eligible students & submissions into strictly non-mixed Boys / Girls groups
+  const { male: maleEligibleStudents, female: femaleEligibleStudents } = useMemo(
+    () => partitionRecordsByGender(eligibleStudents, (st) => st.gender),
+    [eligibleStudents]
+  );
+
+  const { male: maleSubmissions, female: femaleSubmissions } = useMemo(
+    () =>
+      partitionRecordsByGender(submissions, (sub) => {
+        const matched = resolveSubmissionStudent(sub);
+        return matched?.gender ?? (sub as any).studentGender;
+      }),
+    [submissions, studentLookup]
+  );
+
+  // Auto-select Girls tab if section currently has 0 Boys and >0 Girls (until user switches manually)
+  useEffect(() => {
+    if (hasUserPickedGenderTab) return;
+    if (
+      maleEligibleStudents.length === 0 &&
+      maleSubmissions.length === 0 &&
+      (femaleEligibleStudents.length > 0 || femaleSubmissions.length > 0)
+    ) {
+      setActiveGenderTab('female');
+    }
+  }, [
+    hasUserPickedGenderTab,
+    maleEligibleStudents.length,
+    maleSubmissions.length,
+    femaleEligibleStudents.length,
+    femaleSubmissions.length,
+  ]);
+
+  // Reset manual tab lock when opening a different assignment
+  useEffect(() => {
+    setHasUserPickedGenderTab(false);
+    setActiveGenderTab('male');
+  }, [assignment.id]);
+
+  const activeGenderEligible =
+    activeGenderTab === 'female' ? femaleEligibleStudents : maleEligibleStudents;
+  const activeGenderSubmissions =
+    activeGenderTab === 'female' ? femaleSubmissions : maleSubmissions;
+  const activeGenderLabel = activeGenderTab === 'female' ? 'Girls' : 'Boys';
+
+  const teacherScopeSubjects = useMemo(
+    () =>
+      assignedSubjectsList && assignedSubjectsList.length > 0
+        ? assignedSubjectsList
+        : [selectedSubject],
+    [assignedSubjectsList, selectedSubject]
+  );
+
+  // 4. Eligible students in the ACTIVE gender tab who have NOT submitted
   const notSubmittedList = useMemo(() => {
-    return eligibleStudents.filter((st) => {
+    return activeGenderEligible.filter((st) => {
       const matchRoll = submittedKeys.has(st.rollNumber.trim().toLowerCase());
       const matchEmail = st.email ? submittedKeys.has(st.email.trim().toLowerCase()) : false;
       return !matchRoll && !matchEmail;
     });
-  }, [eligibleStudents, submittedKeys]);
+  }, [activeGenderEligible, submittedKeys]);
 
-  // 5. Computed authoritative metrics
-  const totalEligible = eligibleStudents.length > 0 ? eligibleStudents.length : Math.max(submissions.length, 1);
-  const totalSubmitted = submissions.length;
-  const gradedList = submissions.filter(
+  // 5. Computed authoritative metrics (strictly scoped to the active Boys/Girls tab)
+  const totalEligible = activeGenderEligible.length;
+  const totalSubmitted = activeGenderSubmissions.length;
+  const gradedList = activeGenderSubmissions.filter(
     (s) => s.grade !== undefined && s.grade !== null && s.grade !== ''
   );
   const gradedCount = gradedList.length;
   const ungradedCount = totalSubmitted - gradedCount;
-  const notSubmittedCount = Math.max(0, totalEligible - totalSubmitted);
-  const lateCount = submissions.filter((s) => s.isLate).length;
+  const notSubmittedCount = notSubmittedList.length;
+  const lateCount = activeGenderSubmissions.filter((s) => s.isLate).length;
 
   const maxMarks = assignment.totalMarks || 10;
   const avgScore =
@@ -225,7 +317,7 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
   // 7. Filtering logic for cards
   const q = searchQuery.toLowerCase().trim();
 
-  const filteredSubmitted = submissions.filter((sub) => {
+  const filteredSubmitted = activeGenderSubmissions.filter((sub) => {
     if (activeTab === 'Ungraded') {
       const isGraded = sub.grade !== undefined && sub.grade !== null && sub.grade !== '';
       if (isGraded) return false;
@@ -338,6 +430,67 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
     });
   };
 
+  const handlePreviewPngReport = () => {
+    setIsGeneratingPng(true);
+    try {
+      const res = generateAssignmentReportPNG({
+        assignment,
+        subject: selectedSubject,
+        teacher,
+        eligibleRoster: eligibleStudents,
+        submissions,
+      });
+      setPngDataUrl(res.dataUrl);
+      setPngFilename(res.filename);
+      setShowPngPreview(true);
+    } catch (err) {
+      console.error('Failed to generate PNG preview:', err);
+    } finally {
+      setIsGeneratingPng(false);
+    }
+  };
+
+  const handleExportPngReport = () => {
+    downloadAssignmentReportPNG({
+      assignment,
+      subject: selectedSubject,
+      teacher,
+      eligibleRoster: eligibleStudents,
+      submissions,
+    });
+  };
+
+  const handleSwitchSubmissionMode = async () => {
+    setModeSwitchError('');
+    setModeSwitchSuccess('');
+    if (!modeSwitchGuard.allowed) {
+      setModeSwitchError(modeSwitchGuard.reason || 'Submission mode switching is currently locked.');
+      return;
+    }
+
+    const targetMode = physicalMode ? 'online' : 'physical';
+    setIsSwitchingMode(true);
+    try {
+      const res = await updateAssignmentSubmissionMode({
+        assignmentId: assignment.id,
+        targetMode,
+      });
+      if (!res.success) {
+        setModeSwitchError(res.error || 'Failed to update submission mode.');
+      } else {
+        setModeSwitchSuccess(
+          targetMode === 'physical'
+            ? 'Switched to Physical / Hardcopy Only mode. Online student uploads are now disabled.'
+            : 'Switched to Online Submissions Allowed mode. Students can now submit in the Student Portal.'
+        );
+      }
+    } catch (err: any) {
+      setModeSwitchError(err?.message || 'Error switching submission mode.');
+    } finally {
+      setIsSwitchingMode(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       {/* 1. Header Bar with Back navigation & Assignment Context */}
@@ -356,8 +509,12 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
             <span className="text-xs font-bold text-[#806A56] bg-[#EFE3D3] px-3 py-1 rounded-xl">
               {selectedSubject.name} ({selectedSubject.code})
             </span>
-            <span className="text-xs font-bold text-[#493222] bg-[#F8F0E5] border border-[#E6D8C7] px-3 py-1 rounded-xl">
-              Class: {assignment.targetClass || selectedSubject.assignedClass || 'BSSE 1A'}
+            <span className="text-xs font-extrabold text-[#493222] bg-[#EFE3D3] border border-[#D8C7B4] px-3 py-1 rounded-xl">
+              {formatTeacherClassSectionBadge({
+                assignedClass: assignment.targetClass || selectedSubject.assignedClass,
+                className: selectedSubject.className,
+                sectionName: selectedSubject.sectionName,
+              })}
             </span>
             <button
               type="button"
@@ -366,7 +523,7 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
               className="px-3 py-1.5 bg-[#FFFDF9] border border-[#E6D8C7] hover:border-[#493222] text-[#493222] rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer active:scale-95"
             >
               <Eye className="w-3.5 h-3.5" />
-              <span>Preview Report</span>
+              <span>Preview PDF</span>
             </button>
             <button
               type="button"
@@ -374,7 +531,24 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
               className="px-3.5 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer active:scale-95"
             >
               <Download className="w-3.5 h-3.5 text-amber-300" />
-              <span>Export Official PDF</span>
+              <span>Export PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={handlePreviewPngReport}
+              disabled={isGeneratingPng}
+              className="px-3 py-1.5 bg-[#FFFDF9] border border-[#E6D8C7] hover:border-[#493222] text-[#493222] rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer active:scale-95"
+            >
+              <ImageIcon className="w-3.5 h-3.5" />
+              <span>Preview PNG</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportPngReport}
+              className="px-3.5 py-1.5 bg-[#668064] hover:bg-[#526950] text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer active:scale-95"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export PNG</span>
             </button>
           </div>
         </div>
@@ -383,7 +557,9 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-1">
           <div>
             <span className="text-[11px] font-bold uppercase tracking-wider text-[#806A56] block">
-              Assignment Submission Queue & Evaluation
+              {physicalMode
+                ? 'Physical / Hardcopy Assignment Marks Manager'
+                : 'Assignment Submission Queue & Evaluation'}
             </span>
             <h2 className="text-lg sm:text-xl font-serif font-bold text-[#38271C]">
               {assignment.title}
@@ -394,99 +570,231 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
                 Due: {assignment.dueDate} {assignment.dueTime ? `(${assignment.dueTime})` : ''}
               </span>
               <span>•</span>
-              <span className="flex items-center gap-1 font-bold text-[#493222]">
+              <span className="flex items-center gap-1 font-bold text-[#493222] font-mono tabular-nums">
                 <Award className="w-3.5 h-3.5 text-[#493222]" />
                 Max Marks: {maxMarks} Points
               </span>
-              <span>•</span>
-              <span className="flex items-center gap-1">
-                <Timer className="w-3.5 h-3.5 text-[#806A56]" />
-                <span className={isPastDeadline ? 'text-[#C84B31] font-bold' : 'text-[#668064] font-bold'}>
-                  {timeRemainingText}
-                </span>
-              </span>
+              {!physicalMode && (
+                <>
+                  <span>•</span>
+                  <span className="flex items-center gap-1">
+                    <Timer className="w-3.5 h-3.5 text-[#806A56]" />
+                    <span className={isPastDeadline ? 'text-[#C84B31] font-bold' : 'text-[#668064] font-bold'}>
+                      {timeRemainingText}
+                    </span>
+                  </span>
+                </>
+              )}
             </div>
           </div>
 
-          {/* Submission status pill */}
-          <div>
-            {isClosed ? (
-              <span className="px-3 py-1 bg-[#FDE8E4] border border-[#F5C2B8] text-[#C84B31] text-xs font-bold rounded-xl inline-flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-[#C84B31]" />
-                <span>Submissions Closed</span>
+          {/* Submission Mode & Switcher Control */}
+          <div className="flex flex-col sm:items-end gap-1.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span
+                className={`px-3 py-1 text-xs font-bold rounded-xl border inline-flex items-center gap-1.5 ${
+                  physicalMode
+                    ? 'bg-[#493222] text-[#FFF9F1] border-[#493222]'
+                    : isClosed
+                    ? 'bg-[#FDE8E4] border-[#F5C2B8] text-[#C84B31]'
+                    : 'bg-[#EAF2E9] border-[#C5DCC3] text-[#668064]'
+                }`}
+              >
+                <span>
+                  {physicalMode
+                    ? 'Physical / Hardcopy Only'
+                    : isClosed
+                    ? 'Online · Closed'
+                    : 'Online · Accepting Submissions'}
+                </span>
               </span>
-            ) : (
-              <span className="px-3 py-1 bg-[#EAF2E9] border border-[#C5DCC3] text-[#668064] text-xs font-bold rounded-xl inline-flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-[#668064] animate-pulse" />
-                <span>Active · Accepting Submissions</span>
-              </span>
+
+              <button
+                type="button"
+                onClick={handleSwitchSubmissionMode}
+                disabled={isSwitchingMode || !modeSwitchGuard.allowed}
+                title={
+                  modeSwitchGuard.allowed
+                    ? physicalMode
+                      ? 'Switch to Online Submissions Allowed'
+                      : 'Switch to Physical / Hardcopy Only'
+                    : modeSwitchGuard.reason
+                }
+                className={`px-3 py-1 text-xs font-bold rounded-xl border inline-flex items-center gap-1.5 transition-colors ${
+                  modeSwitchGuard.allowed
+                    ? 'bg-white hover:bg-[#F8F0E5] text-[#493222] border-[#D8C7B4] cursor-pointer'
+                    : 'bg-[#F8F0E5] text-[#806A56] border-[#E6D8C7] cursor-not-allowed opacity-75'
+                }`}
+              >
+                {modeSwitchGuard.allowed ? (
+                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                ) : (
+                  <Lock className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {isSwitchingMode
+                    ? 'Switching...'
+                    : physicalMode
+                    ? 'Switch to Online'
+                    : 'Switch to Physical Copy'}
+                </span>
+              </button>
+            </div>
+
+            {!modeSwitchGuard.allowed && modeSwitchGuard.reason && (
+              <span className="text-[10px] text-[#806A56]">{modeSwitchGuard.reason}</span>
             )}
           </div>
         </div>
 
-        {/* 2. Top Summary KPI Cards */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 pt-2 border-t border-[#E6D8C7]">
-          <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl text-center shadow-2xs">
-            <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wider block">
-              Total Eligible
-            </span>
-            <span className="text-base font-extrabold text-[#38271C] font-mono">
-              {totalEligible}
+        {modeSwitchError && (
+          <div className="p-2.5 bg-[#FDE8E4] border border-[#F5C2B8] text-[#C84B31] text-xs rounded-xl flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{modeSwitchError}</span>
+          </div>
+        )}
+        {modeSwitchSuccess && (
+          <div className="p-2.5 bg-[#EAF2E9] border border-[#C5DCC3] text-[#446342] text-xs font-semibold rounded-xl flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{modeSwitchSuccess}</span>
+          </div>
+        )}
+
+        {/* 2. Separate Boys & Girls Submissions Switcher + KPI Cards (Online Mode only — strictly never mixed) */}
+        {!physicalMode && (
+        <div className="space-y-3 pt-2 border-t border-[#E6D8C7]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div
+              className="grid grid-cols-2 gap-2 p-1 bg-[#F8F0E5] border border-[#E6D8C7] rounded-2xl sm:w-auto"
+              role="tablist"
+              aria-label="Separate Boys and Girls Submissions"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeGenderTab === 'male'}
+                onClick={() => {
+                  setHasUserPickedGenderTab(true);
+                  setActiveGenderTab('male');
+                }}
+                className={`min-h-[42px] px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-2 ${
+                  activeGenderTab === 'male'
+                    ? 'bg-[#493222] text-[#FFF9F1] shadow-xs'
+                    : 'bg-transparent text-[#493222] hover:bg-[#EFE3D3]'
+                }`}
+              >
+                <StudentGenderIcon gender="male" size="xs" />
+                <span>Boys Submissions</span>
+                <span
+                  className={`text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-md ${
+                    activeGenderTab === 'male'
+                      ? 'bg-blue-500 text-white'
+                      : 'bg-white text-blue-700 border border-blue-200'
+                  }`}
+                >
+                  {maleSubmissions.length}/{maleEligibleStudents.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeGenderTab === 'female'}
+                onClick={() => {
+                  setHasUserPickedGenderTab(true);
+                  setActiveGenderTab('female');
+                }}
+                className={`min-h-[42px] px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-2 ${
+                  activeGenderTab === 'female'
+                    ? 'bg-[#493222] text-[#FFF9F1] shadow-xs'
+                    : 'bg-transparent text-[#493222] hover:bg-[#EFE3D3]'
+                }`}
+              >
+                <StudentGenderIcon gender="female" size="xs" />
+                <span>Girls Submissions</span>
+                <span
+                  className={`text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-md ${
+                    activeGenderTab === 'female'
+                      ? 'bg-pink-500 text-white'
+                      : 'bg-white text-pink-700 border border-pink-200'
+                  }`}
+                >
+                  {femaleSubmissions.length}/{femaleEligibleStudents.length}
+                </span>
+              </button>
+            </div>
+
+            <span className="text-[11px] font-semibold text-[#806A56]">
+              Shared class assignment · Viewing{' '}
+              <strong className="text-[#38271C]">{activeGenderLabel} Only</strong> (never mixed)
             </span>
           </div>
 
-          <div className="p-3 bg-[#EAF2E9] border border-[#C5DCC3] rounded-2xl text-center shadow-2xs">
-            <span className="text-[10px] font-bold text-[#4A5B49] uppercase tracking-wider block">
-              Submitted
-            </span>
-            <span className="text-base font-extrabold text-[#668064] font-mono">
-              {totalSubmitted}
-            </span>
-          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl text-center shadow-2xs">
+              <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wider block">
+                Eligible ({activeGenderLabel})
+              </span>
+              <span className="text-base font-extrabold text-[#38271C] font-mono tabular-nums">
+                {totalEligible}
+              </span>
+            </div>
 
-          <div className="p-3 bg-[#FFFDF9] border border-[#E6D8C7] rounded-2xl text-center shadow-2xs">
-            <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wider block">
-              Graded
-            </span>
-            <span className="text-base font-extrabold text-[#493222] font-mono">
-              {gradedCount}
-            </span>
-          </div>
+            <div className="p-3 bg-[#EAF2E9] border border-[#C5DCC3] rounded-2xl text-center shadow-2xs">
+              <span className="text-[10px] font-bold text-[#4A5B49] uppercase tracking-wider block">
+                Submitted
+              </span>
+              <span className="text-base font-extrabold text-[#668064] font-mono tabular-nums">
+                {totalSubmitted}
+              </span>
+            </div>
 
-          <div className="p-3 bg-[#FFF9E6] border border-[#F5E2B8] rounded-2xl text-center shadow-2xs">
-            <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block">
-              Pending Review
-            </span>
-            <span className="text-base font-extrabold text-amber-900 font-mono">
-              {ungradedCount}
-            </span>
-          </div>
+            <div className="p-3 bg-[#FFFDF9] border border-[#E6D8C7] rounded-2xl text-center shadow-2xs">
+              <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wider block">
+                Graded
+              </span>
+              <span className="text-base font-extrabold text-[#493222] font-mono tabular-nums">
+                {gradedCount}
+              </span>
+            </div>
 
-          <div className="p-3 bg-[#FDE8E4] border border-[#F5C2B8] rounded-2xl text-center shadow-2xs">
-            <span className="text-[10px] font-bold text-[#C84B31] uppercase tracking-wider block">
-              Not Submitted
-            </span>
-            <span className="text-base font-extrabold text-[#C84B31] font-mono">
-              {notSubmittedCount}
-            </span>
-          </div>
+            <div className="p-3 bg-[#FFF9E6] border border-[#F5E2B8] rounded-2xl text-center shadow-2xs">
+              <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block">
+                Pending Review
+              </span>
+              <span className="text-base font-extrabold text-amber-900 font-mono tabular-nums">
+                {ungradedCount}
+              </span>
+            </div>
 
-          <div className="p-3 bg-[#F8F0E5] border border-[#E6D8C7] rounded-2xl text-center shadow-2xs">
-            <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wider block">
-              Avg Marks
-            </span>
-            <span className="text-base font-extrabold text-[#493222] font-mono">
-              {avgScore}
-            </span>
+            <div className="p-3 bg-[#FDE8E4] border border-[#F5C2B8] rounded-2xl text-center shadow-2xs">
+              <span className="text-[10px] font-bold text-[#C84B31] uppercase tracking-wider block">
+                Not Submitted
+              </span>
+              <span className="text-base font-extrabold text-[#C84B31] font-mono tabular-nums">
+                {notSubmittedCount}
+              </span>
+            </div>
+
+            <div className="p-3 bg-[#F8F0E5] border border-[#E6D8C7] rounded-2xl text-center shadow-2xs">
+              <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wider block">
+                Avg Marks
+              </span>
+              <span className="text-base font-extrabold text-[#493222] font-mono tabular-nums">
+                {avgScore}
+              </span>
+            </div>
           </div>
         </div>
+        )}
 
-        {/* 3. Filter Tabs & Search Bar */}
+        {/* 3. Filter Tabs & Search Bar (Online Mode only) */}
+        {!physicalMode && (
         <div className="pt-2 border-t border-[#E6D8C7] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
             {(
               [
-                { key: 'All', label: 'All Students', count: totalEligible },
+                { key: 'All', label: `All ${activeGenderLabel}`, count: totalEligible },
                 { key: 'Submitted', label: 'Submitted', count: totalSubmitted },
                 { key: 'Ungraded', label: 'Pending Review', count: ungradedCount },
                 { key: 'Graded', label: 'Graded', count: gradedCount },
@@ -529,10 +837,25 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
             />
           </div>
         </div>
+        )}
       </div>
 
-      {/* 4. Submissions List View */}
-      {isLoading ? (
+      {/* 4. Physical Copy Grading Workspace OR Online Submissions List View */}
+      {physicalMode ? (
+        <PhysicalAssignmentGradingView
+          assignment={assignment}
+          selectedSubject={selectedSubject}
+          teacher={teacher}
+          teacherScopeSubjects={teacherScopeSubjects}
+          eligibleStudents={eligibleStudents}
+          submissions={submissions}
+          isLoading={isLoading}
+          onPreviewPdf={handlePreviewPdfReport}
+          onExportPdf={handleExportPdfReport}
+          onPreviewPng={handlePreviewPngReport}
+          onExportPng={handleExportPngReport}
+        />
+      ) : isLoading ? (
         <div className="p-8 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl text-center text-xs text-[#806A56]">
           Loading authoritative assignment submissions...
         </div>
@@ -544,19 +867,19 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
           <div>
             <h3 className="text-sm font-bold text-[#38271C]">
               {searchQuery
-                ? 'No Matching Students Found'
+                ? `No Matching ${activeGenderLabel} Found`
                 : activeTab === 'Ungraded'
-                ? 'No Pending Submissions to Grade'
+                ? `No Pending ${activeGenderLabel} Submissions to Grade`
                 : activeTab === 'Graded'
-                ? 'No Submissions Graded Yet'
+                ? `No ${activeGenderLabel} Submissions Graded Yet`
                 : activeTab === 'NotSubmitted'
-                ? 'All Eligible Students Have Submitted'
-                : 'No Submissions Received Yet'}
+                ? `All Eligible ${activeGenderLabel} Have Submitted`
+                : `No ${activeGenderLabel} Submissions Received Yet`}
             </h3>
             <p className="text-xs text-[#806A56] max-w-md mx-auto mt-1 leading-relaxed">
               {searchQuery
-                ? `No student records matching "${searchQuery}" were found.`
-                : 'When students submit their solutions or responses for this assignment, their real records will appear here in real time for review and grading.'}
+                ? `No ${activeGenderLabel.toLowerCase()} records matching "${searchQuery}" were found.`
+                : `When ${activeGenderTab === 'female' ? 'female' : 'male'} students submit their solutions for this shared class assignment, their records will appear here separately in real time.`}
             </p>
           </div>
         </div>
@@ -565,6 +888,7 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
           {/* SECTION A: SUBMITTED STUDENTS (Sorted newest submission first) */}
           {filteredSubmitted.map((sub) => {
             const isGraded = sub.grade !== undefined && sub.grade !== null && sub.grade !== '';
+            const matchedStudent = resolveSubmissionStudent(sub);
 
             return (
               <div
@@ -574,12 +898,36 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
                 {/* Student header row */}
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-start gap-3">
-                    <div className="w-10 h-10 rounded-2xl bg-[#493222] text-[#FFF9F1] flex items-center justify-center font-bold text-sm shrink-0 shadow-2xs">
-                      {sub.studentName?.charAt(0) || 'S'}
-                    </div>
+                    <UserAvatar
+                      name={sub.studentName || matchedStudent?.name || 'Student'}
+                      target={{
+                        uid: sub.studentUid || matchedStudent?.uid,
+                        id: matchedStudent?.id || sub.studentId,
+                        email: sub.studentEmail || matchedStudent?.email,
+                        assignedClass:
+                          matchedStudent?.class ||
+                          assignment.targetClass ||
+                          selectedSubject.assignedClass,
+                        subjectIds: [
+                          selectedSubject.id,
+                          selectedSubject.name,
+                          selectedSubject.code,
+                        ].filter(Boolean) as string[],
+                        profileImage: matchedStudent?.profileImage ?? null,
+                      }}
+                      viewer={teacher}
+                      portalContext="teacher_portal"
+                      teacherSubjects={teacherScopeSubjects}
+                      fallbackAvatarUrl={matchedStudent?.avatarUrl}
+                      size="md"
+                      shape="rounded"
+                      tone="dark"
+                      className="w-10 h-10 rounded-2xl shadow-2xs"
+                    />
                     <div>
                       <h4 className="font-bold text-sm text-[#38271C] flex items-center gap-2 flex-wrap">
                         <span>{sub.studentName}</span>
+                        <StudentGenderIcon gender={resolveSubmissionGender(sub)} size="sm" />
                         {sub.isLate && (
                           <span className="px-2 py-0.5 bg-amber-100 text-amber-800 text-[10px] font-bold rounded-md">
                             Late Submission
@@ -690,12 +1038,34 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
               className="p-4 bg-white border border-[#E6D8C7] rounded-3xl shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 opacity-80 hover:opacity-100 transition-opacity"
             >
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-[#F8F0E5] border border-[#E6D8C7] text-[#806A56] flex items-center justify-center font-bold text-sm shrink-0">
-                  {st.name?.charAt(0) || 'S'}
-                </div>
+                <UserAvatar
+                  name={st.name}
+                  target={{
+                    uid: st.uid,
+                    id: st.id,
+                    email: st.email,
+                    assignedClass:
+                      st.class || assignment.targetClass || selectedSubject.assignedClass,
+                    subjectIds: [
+                      selectedSubject.id,
+                      selectedSubject.name,
+                      selectedSubject.code,
+                    ].filter(Boolean) as string[],
+                    profileImage: st.profileImage ?? null,
+                  }}
+                  viewer={teacher}
+                  portalContext="teacher_portal"
+                  teacherSubjects={teacherScopeSubjects}
+                  fallbackAvatarUrl={st.avatarUrl}
+                  size="md"
+                  shape="rounded"
+                  tone="warm"
+                  className="w-10 h-10 rounded-2xl"
+                />
                 <div>
-                  <h4 className="font-bold text-xs sm:text-sm text-[#38271C] flex items-center gap-2">
+                  <h4 className="font-bold text-xs sm:text-sm text-[#38271C] flex items-center gap-2 flex-wrap">
                     <span>{st.name}</span>
+                    <StudentGenderIcon gender={st.gender} size="sm" />
                     <span className="px-2 py-0.5 bg-[#FDE8E4] text-[#C84B31] text-[10px] font-bold rounded-md">
                       Not Submitted
                     </span>
@@ -725,22 +1095,52 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
       )}
 
       {/* 5. Grading Modal */}
-      {gradingSubmission && (
+      {gradingSubmission && (() => {
+        const matchedGradingStudent = resolveSubmissionStudent(gradingSubmission);
+        return (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in">
           <div className="bg-[#FFFDF9] border border-[#E6D8C7] rounded-3xl max-w-lg w-full p-6 shadow-xl space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-bold text-[#38271C]">
-                  Evaluate Student Submission
-                </h3>
-                <p className="text-xs text-[#806A56]">
-                  {gradingSubmission.studentName} ({gradingSubmission.studentId})
-                </p>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <UserAvatar
+                  name={gradingSubmission.studentName || matchedGradingStudent?.name || 'Student'}
+                  target={{
+                    uid: gradingSubmission.studentUid || matchedGradingStudent?.uid,
+                    id: matchedGradingStudent?.id || gradingSubmission.studentId,
+                    email: gradingSubmission.studentEmail || matchedGradingStudent?.email,
+                    assignedClass:
+                      matchedGradingStudent?.class ||
+                      assignment.targetClass ||
+                      selectedSubject.assignedClass,
+                    subjectIds: [
+                      selectedSubject.id,
+                      selectedSubject.name,
+                      selectedSubject.code,
+                    ].filter(Boolean) as string[],
+                    profileImage: matchedGradingStudent?.profileImage ?? null,
+                  }}
+                  viewer={teacher}
+                  portalContext="teacher_portal"
+                  teacherSubjects={teacherScopeSubjects}
+                  fallbackAvatarUrl={matchedGradingStudent?.avatarUrl}
+                  size="sm"
+                  shape="rounded"
+                  tone="dark"
+                />
+                <div className="min-w-0">
+                  <h3 className="text-base font-bold text-[#38271C]">
+                    Evaluate Student Submission
+                  </h3>
+                  <p className="text-xs text-[#806A56] truncate flex items-center gap-1.5 mt-0.5">
+                    <span className="truncate">{gradingSubmission.studentName} ({gradingSubmission.studentId})</span>
+                    <StudentGenderIcon gender={resolveSubmissionGender(gradingSubmission)} size="xs" />
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => setGradingSubmission(null)}
-                className="p-1.5 text-[#806A56] hover:text-[#38271C] rounded-xl hover:bg-[#EFE3D3] transition-colors cursor-pointer"
+                className="p-1.5 text-[#806A56] hover:text-[#38271C] rounded-xl hover:bg-[#EFE3D3] transition-colors cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -816,7 +1216,8 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
             </form>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* 6. PDF Report Preview Modal */}
       {showPdfPreview && pdfDataUri && (
@@ -856,6 +1257,50 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
                 src={pdfDataUri}
                 className="w-full h-full rounded-2xl border border-gray-300 bg-white"
                 title="Assignment Report Preview"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 7. PNG Results Sheet Preview Modal */}
+      {showPngPreview && pngDataUrl && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/60 backdrop-blur-xs animate-in fade-in">
+          <div className="bg-[#FFFDF9] border border-[#E6D8C7] rounded-3xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between p-4 border-b border-[#E6D8C7] bg-[#F8F0E5]">
+              <div>
+                <h3 className="text-base font-bold text-[#38271C]">
+                  Official Assignment Results Sheet (PNG Image)
+                </h3>
+                <p className="text-xs text-[#806A56]">
+                  {assignment.title} · {selectedSubject.name} ({assignment.targetClass || selectedSubject.assignedClass || 'Section'})
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <a
+                  href={pngDataUrl}
+                  download={pngFilename}
+                  className="px-3.5 py-1.5 bg-[#668064] hover:bg-[#526950] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download PNG</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setShowPngPreview(false)}
+                  className="p-1.5 text-[#806A56] hover:text-[#38271C] rounded-xl hover:bg-[#EFE3D3] transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-auto bg-[#F3E9DD] p-4 flex justify-center">
+              <img
+                src={pngDataUrl}
+                alt="Official AWKUM Assignment Results PNG Preview"
+                className="max-w-full h-auto rounded-2xl border border-[#D8C7B4] shadow-md self-start"
               />
             </div>
           </div>

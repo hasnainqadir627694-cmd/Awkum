@@ -7,10 +7,12 @@ import {
   X,
   AlertCircle,
   Megaphone,
+  Lock,
 } from 'lucide-react';
-import { SubjectConfig, AdminUser } from '../../data/adminData';
+import { SubjectConfig, AdminUser, TeacherAudienceMode } from '../../data/adminData';
 import { NoticeItem } from '../../data/portalData';
 import { createTeacherNotice } from '../../lib/teacherService';
+import { formatTeacherClassSectionBadge } from '../../lib/multiSubjectTeachingPolicy';
 
 interface TeacherNoticesViewProps {
   selectedSubject: SubjectConfig;
@@ -35,7 +37,9 @@ export const TeacherNoticesView: React.FC<TeacherNoticesViewProps> = ({
   // Form State
   const [noticeTitle, setNoticeTitle] = useState('');
   const [noticeContent, setNoticeContent] = useState('');
+  const [audienceMode, setAudienceMode] = useState<TeacherAudienceMode>('enrolled_students');
   const [isUrgent, setIsUrgent] = useState(false);
+  const hasAuthorizedSection = Boolean(selectedSubject?.id && selectedSubject?.sectionId);
 
   const [isPublishing, setIsPublishing] = useState(false);
   const [modalError, setModalError] = useState('');
@@ -72,15 +76,28 @@ export const TeacherNoticesView: React.FC<TeacherNoticesViewProps> = ({
     setIsPublishing(true);
 
     try {
+      if (!hasAuthorizedSection) {
+        setModalError('Select an authorized course and section before publishing a notice.');
+        return;
+      }
+
       const res = await createTeacherNotice({
         subjectId: selectedSubject.id,
         subjectName: selectedSubject.name,
+        subjectCode: selectedSubject.code || undefined,
+        assignmentId: selectedSubject.assignmentId || undefined,
+        classId: selectedSubject.classId || undefined,
+        className: selectedSubject.className || undefined,
+        sectionId: selectedSubject.sectionId || undefined,
+        sectionName: selectedSubject.sectionName || undefined,
         title: noticeTitle.trim(),
         content: noticeContent.trim(),
         urgent: isUrgent,
         teacherEmail: teacher.email,
         teacherName: teacher.name,
-        targetClass: selectedSubject.assignedClass || teacher.assignedClass || 'BSSE 1A',
+        teacherUid: teacher.uid || teacher.id,
+        targetClass: selectedSubject.assignedClass || formatTeacherClassSectionBadge(selectedSubject),
+        audienceMode: 'enrolled_students',
       });
 
       setIsPublishing(false);
@@ -90,10 +107,13 @@ export const TeacherNoticesView: React.FC<TeacherNoticesViewProps> = ({
         return;
       }
 
-      setModalSuccess(`Notice "${noticeTitle}" published live to enrolled students!`);
+      setModalSuccess(
+        `Notice "${noticeTitle}" published live to students enrolled in ${formatTeacherClassSectionBadge(selectedSubject)}!`
+      );
       setTimeout(() => {
         setNoticeTitle('');
         setNoticeContent('');
+        setAudienceMode('enrolled_students');
         setIsUrgent(false);
         setModalSuccess('');
         onCloseNoticeModal();
@@ -110,11 +130,19 @@ export const TeacherNoticesView: React.FC<TeacherNoticesViewProps> = ({
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
+            <div className="flex items-center gap-2 mb-1 flex-wrap">
+              <span className="px-2 py-0.5 bg-[#493222] text-[#FFF9F1] font-mono text-[10px] font-bold rounded-md">
+                {selectedSubject.code || 'COURSE'}
+              </span>
+              <span className="px-2 py-0.5 bg-[#EFE3D3] text-[#493222] text-[10px] font-extrabold rounded-md border border-[#D8C7B4]">
+                {formatTeacherClassSectionBadge(selectedSubject)}
+              </span>
+            </div>
             <h1 className="text-xl font-extrabold text-[#38271C]">
               Course Notices & Announcements — <span className="text-[#493222] underline decoration-amber-600/40">{selectedSubject.name}</span>
             </h1>
             <p className="text-xs text-[#806A56] mt-0.5">
-              Publish official subject updates, quiz alerts, and lab guidelines for {selectedSubject.code}
+              Coordinate official subject updates with section CRs &amp; GRs for {selectedSubject.code} · {formatTeacherClassSectionBadge(selectedSubject)}
             </p>
           </div>
 
@@ -186,10 +214,21 @@ export const TeacherNoticesView: React.FC<TeacherNoticesViewProps> = ({
               key={not.id}
               className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] hover:border-[#D8C7B4] rounded-2xl shadow-2xs space-y-2 transition-colors"
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span
+                    className="px-2 py-0.5 text-[10px] font-bold rounded-md border bg-[#EFE3D3] text-[#493222] border-[#D8C7B4]"
+                  >
+                    {not.teacherAudienceMode === 'cr_only'
+                      ? 'CR Only'
+                      : not.teacherAudienceMode === 'gr_only'
+                        ? 'GR Only'
+                        : not.teacherAudienceMode === 'cr_and_gr_only'
+                          ? 'CR & GR Only'
+                          : 'Enrolled Students'}
+                  </span>
                   {not.urgent && (
-                    <span className="px-2 py-0.5 bg-[#FDE8E4] text-[#C84B31] text-[10px] font-bold rounded-full border border-[#F5C2B8]">
+                    <span className="px-2 py-0.5 bg-[#FDE8E4] text-[#C84B31] text-[10px] font-bold rounded-md border border-[#F5C2B8]">
                       Urgent Alert
                     </span>
                   )}
@@ -246,17 +285,52 @@ export const TeacherNoticesView: React.FC<TeacherNoticesViewProps> = ({
             )}
 
             <form onSubmit={handleNoticeSubmit} className="space-y-3.5">
-              <div>
-                <label className="block text-xs font-bold text-[#38271C] mb-1">
-                  Subject Scope:
-                </label>
-                <input
-                  type="text"
-                  disabled
-                  value={`${selectedSubject.name} (${selectedSubject.code})`}
-                  className="w-full px-3 py-2 bg-[#EFE3D3]/50 border border-[#D8C7B4] rounded-xl text-xs font-bold text-[#493222]"
-                />
+              {/* Active Class & Section Publishing Target Confirmation Badge */}
+              <div className="p-3 bg-[#EAF2E9] border border-[#C5DEC3] rounded-2xl flex items-start justify-between gap-2.5">
+                <div className="flex items-start gap-2 min-w-0">
+                  <Lock className="w-3.5 h-3.5 text-[#2F4F2E] shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#2F4F2E] block">
+                      Publishing Exclusively To
+                    </span>
+                    <span className="text-xs font-extrabold text-[#38271C] block truncate">
+                      {selectedSubject.name} ({selectedSubject.code})
+                    </span>
+                    <span className="text-[10px] text-[#4A5B49] block mt-0.5">
+                      Teacher announcements target only authorized CR / GR representatives in this assigned section.
+                    </span>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 bg-white border border-[#C5DEC3] rounded-lg font-extrabold text-[#2F4F2E] text-[11px] whitespace-nowrap shrink-0">
+                  {formatTeacherClassSectionBadge(selectedSubject)}
+                </span>
               </div>
+
+              {/* Teacher Audience Scope (Enrolled Students in Authorized Section) */}
+              {hasAuthorizedSection ? (
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-[#38271C]">
+                    Target Audience *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setAudienceMode('enrolled_students')}
+                    aria-pressed={audienceMode === 'enrolled_students'}
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border bg-[#493222] border-[#493222] text-[#FFF9F1] text-left transition-all cursor-pointer"
+                  >
+                    <span className="block text-xs font-bold">
+                      Enrolled Students ({formatTeacherClassSectionBadge(selectedSubject)})
+                    </span>
+                    <span className="block text-[10px] mt-0.5 text-[#E6D5C3]">
+                      Sent only to active students enrolled in this authorized class &amp; section
+                    </span>
+                  </button>
+                </div>
+              ) : (
+                <div className="p-3 bg-[#FDE8E4] border border-[#F5C2B8] text-[#C84B31] text-xs rounded-xl">
+                  An authorized class and section assignment is required to publish a notice.
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-bold text-[#38271C] mb-1">
@@ -312,7 +386,7 @@ export const TeacherNoticesView: React.FC<TeacherNoticesViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={isPublishing}
+                  disabled={isPublishing || !hasAuthorizedSection}
                   className="px-5 py-2.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl transition-all shadow-xs cursor-pointer disabled:opacity-50"
                 >
                   {isPublishing ? 'Publishing...' : 'Post Notice'}

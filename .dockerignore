@@ -1,0 +1,70 @@
+# Version control & CI
+.git
+.gitignore
+.github
+
+# Dependencies & build/cache outputs (rebuilt cleanly inside container stages)
+node_modules
+dist
+build
+coverage
+.vite
+.cache
+*.tsbuildinfo
+
+# Environment files & local secrets (NEVER copy into Docker image)
+.env
+.env.*
+.npmrc
+.yarnrc*
+
+# Private keys, certificates & Firebase / GCP service-account credentials
+*service-account*.json
+*serviceAccount*.json
+*firebase-adminsdk*.json
+*credentials*.json
+server-*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.jks
+*.keystore
+
+# Tests & test artifacts
+src/lib/__tests__
+**/*.test.ts
+**/*.test.tsx
+**/*.spec.ts
+**/*.spec.tsx
+__tests__
+
+# Local logs, temporary & OS files
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
+*.swo
+*~
+
+# Workspace tooling, non-runtime Firebase/hosting configs, scripts & documentation
+.agents
+.aistudio
+docs
+scripts
+*.md
+Dockerfile
+.dockerignore
+bun.lock
+firebase.json
+firebase-blueprint.json
+firestore.rules
+firestore.indexes.json
+storage.rules
+metadata.json

@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { motion, AnimatePresence, useReducedMotion } from 'motion/react';
 import {
   User,
   Lock,
@@ -11,45 +12,75 @@ import {
   Mail,
   GraduationCap,
   Building,
+  Layers,
+  Loader2,
   CheckCircle2,
   KeyRound,
-  Sparkles,
   RefreshCw,
   Send,
   Clock,
   ShieldCheck,
   BookOpen,
+  Phone,
 } from 'lucide-react';
 import { AwkumEmblem } from '../common/AwkumLogo';
-import { EmailVerificationPendingScreen } from './EmailVerificationPendingScreen';
+import { EmailVerificationPendingScreen, PendingVerificationContext } from './EmailVerificationPendingScreen';
 import { auth } from '../../lib/firebase';
 import {
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   sendEmailVerification,
+  signOut,
   updateProfile,
 } from 'firebase/auth';
 import { subscribeToBranding, getCachedBranding, saveCachedBranding, getPublishedBranding } from '../../lib/brandingService';
-import { resolveUserRole, registerStudentAccount } from '../../lib/authService';
-import { subscribeToClasses } from '../../lib/classService';
+import {
+  resolveUserRole,
+  registerStudentAccount,
+  recordUserLoginEvent,
+  setAuthOnboardingInProgress,
+} from '../../lib/authService';
+import {
+  fetchRegistrationClasses,
+  fetchRegistrationSections,
+  RegistrationClassOption,
+  RegistrationSectionOption,
+} from '../../lib/academicStructureService';
 import {
   verifyTeacherInvitation,
   reserveTeacherInvitation,
+  completeReservedTeacherRegistration,
   claimTeacherInvitation,
+  normalizeWhatsAppNumber,
 } from '../../lib/teacherInvitationService';
-import { AdminUser, BrandingConfig, UserRole, ClassSection } from '../../data/adminData';
+import { AdminUser, BrandingConfig, StudentGender, UserRole } from '../../data/adminData';
 
 interface LoginScreenProps {
-  onLoginSuccess: (user: AdminUser, role: UserRole) => void;
+  onLoginSuccess: (
+    user: AdminUser,
+    role: UserRole,
+    resolutionMeta?: { isRevokedTeacher?: boolean; revocationDetails?: any }
+  ) => void;
+  onRequireEmailVerification?: (email: string, context?: PendingVerificationContext) => void;
 }
 
-export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
+export const LoginScreen: React.FC<LoginScreenProps> = ({
+  onLoginSuccess,
+  onRequireEmailVerification,
+}) => {
   // Top Entry Mode: 'account' (Student/Admin/Teacher standard login) vs 'teacher_invitation' (Join as Subject Teacher)
   const [portalEntryMode, setPortalEntryMode] = useState<'account' | 'teacher_invitation'>('account');
 
   // Account mode: 'login' | 'register'
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
+  const prefersReducedMotion = useReducedMotion();
+
+  const switchAuthMode = (nextMode: 'login' | 'register') => {
+    setAuthMode(nextMode);
+    setErrorMessage('');
+    setSuccessMessage('');
+  };
 
   // Login form state
   const [studentId, setStudentId] = useState('');
@@ -60,12 +91,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   // Register form state
   const [fullName, setFullName] = useState('');
   const [fatherName, setFatherName] = useState('');
+  const [regGender, setRegGender] = useState<StudentGender | ''>('');
   const [regEmail, setRegEmail] = useState('');
   const [regPassword, setRegPassword] = useState('');
+  const [confirmRegPassword, setConfirmRegPassword] = useState('');
   const [showRegPassword, setShowRegPassword] = useState(false);
-  const [department, setDepartment] = useState('Software Engineering');
-  const [availableClasses, setAvailableClasses] = useState<ClassSection[]>([]);
-  const [selectedClass, setSelectedClass] = useState<string>('');
+  const [showConfirmRegPassword, setShowConfirmRegPassword] = useState(false);
+  const [registrationClasses, setRegistrationClasses] = useState<RegistrationClassOption[]>([]);
+  const [isLoadingClasses, setIsLoadingClasses] = useState<boolean>(false);
+  const [classLoadError, setClassLoadError] = useState<string>('');
+  const [selectedClassId, setSelectedClassId] = useState<string>('');
+
+  const [registrationSections, setRegistrationSections] = useState<RegistrationSectionOption[]>([]);
+  const [isLoadingSections, setIsLoadingSections] = useState<boolean>(false);
+  const [sectionLoadError, setSectionLoadError] = useState<string>('');
+  const [selectedSectionId, setSelectedSectionId] = useState<string>('');
+  const sectionRequestSeqRef = useRef<number>(0);
 
   // Teacher Invitation Claim State
   const [inviteCode, setInviteCode] = useState('');
@@ -74,15 +115,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   const [teacherClaimStep, setTeacherClaimStep] = useState<'verify' | 'register' | 'verification_pending'>('verify');
   const [verifiedSubject, setVerifiedSubject] = useState<{
     id: string;
+    invitationId?: string;
     name: string;
     code: string;
     creditHours: number;
     assignedClass?: string;
+    className?: string;
+    sectionName?: string;
+    institutionName?: string;
     description?: string;
   } | null>(null);
 
   const [teacherFullName, setTeacherFullName] = useState('');
   const [teacherEmail, setTeacherEmail] = useState('');
+  const [teacherWhatsApp, setTeacherWhatsApp] = useState('');
   const [teacherPassword, setTeacherPassword] = useState('');
   const [teacherConfirmPassword, setTeacherConfirmPassword] = useState('');
   const [showTeacherPassword, setShowTeacherPassword] = useState(false);
@@ -114,19 +160,80 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
       saveCachedBranding(cfg);
     });
 
-    const unsubscribeClasses = subscribeToClasses((liveClasses) => {
-      const active = liveClasses.filter((c) => c.status !== 'Inactive');
-      setAvailableClasses(active);
-      if (active.length > 0 && !selectedClass) {
-        setSelectedClass(`${active[0].class} ${active[0].section}`);
-      }
-    });
-
     return () => {
       unsubscribeBranding();
-      unsubscribeClasses();
     };
   }, []);
+
+  // Dynamically load Active + Registration-Open Academic Classes whenever Student Registration opens
+  useEffect(() => {
+    if (portalEntryMode !== 'account' || authMode !== 'register') return;
+    let cancelled = false;
+    setIsLoadingClasses(true);
+    setClassLoadError('');
+
+    fetchRegistrationClasses()
+      .then((res) => {
+        if (cancelled) return;
+        if (!res.success) {
+          setRegistrationClasses([]);
+          setClassLoadError(res.error || 'Unable to load available academic classes.');
+          return;
+        }
+        const classes = Array.isArray(res.classes) ? res.classes : [];
+        setRegistrationClasses(classes);
+        setSelectedClassId((prev) =>
+          prev && classes.some((c) => c.id === prev) ? prev : ''
+        );
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setRegistrationClasses([]);
+        setClassLoadError(err?.message || 'Unable to load available academic classes.');
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingClasses(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [portalEntryMode, authMode]);
+
+  // Dependent dynamic section loader with stale-response sequence guard
+  useEffect(() => {
+    const reqSeq = ++sectionRequestSeqRef.current;
+    setSelectedSectionId('');
+    setRegistrationSections([]);
+    setSectionLoadError('');
+
+    if (!selectedClassId) {
+      setIsLoadingSections(false);
+      return;
+    }
+
+    setIsLoadingSections(true);
+    fetchRegistrationSections(selectedClassId)
+      .then((res) => {
+        if (sectionRequestSeqRef.current !== reqSeq) return;
+        if (!res.success) {
+          setRegistrationSections([]);
+          setSectionLoadError(res.error || 'Unable to load sections for the selected class.');
+          return;
+        }
+        setRegistrationSections(Array.isArray(res.sections) ? res.sections : []);
+      })
+      .catch((err) => {
+        if (sectionRequestSeqRef.current !== reqSeq) return;
+        setRegistrationSections([]);
+        setSectionLoadError(err?.message || 'Unable to load sections for the selected class.');
+      })
+      .finally(() => {
+        if (sectionRequestSeqRef.current === reqSeq) {
+          setIsLoadingSections(false);
+        }
+      });
+  }, [selectedClassId]);
 
   // Cooldown timer for teacher verification email
   useEffect(() => {
@@ -170,9 +277,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
         return;
       }
 
-      setVerifiedSubject(res.subject);
+      setVerifiedSubject({
+        ...res.subject,
+        invitationId: res.invitationId || res.preview?.invitationId,
+        className: res.preview?.className,
+        sectionName: res.preview?.sectionName,
+        institutionName: res.preview?.institutionName,
+      });
       setTeacherClaimStep('register');
-      setSuccessMessage(`Invitation verified! You are registering as teacher for ${res.subject.name} (${res.subject.code}).`);
+      const scopeLabel = res.preview?.className && res.preview?.sectionName
+        ? `${res.preview.className} · Section ${res.preview.sectionName}`
+        : res.subject.assignedClass || '';
+      setSuccessMessage(
+        `Invitation verified! Registering as Subject Teacher for ${res.subject.code} — ${res.subject.name}${scopeLabel ? ` (${scopeLabel})` : ''}.`
+      );
     } catch (err: any) {
       setIsLoading(false);
       setErrorMessage(err?.message || 'Error verifying invitation credentials.');
@@ -193,6 +311,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
       setErrorMessage('Please enter your university/official email.');
       return;
     }
+
+    const phoneValidation = normalizeWhatsAppNumber(teacherWhatsApp);
+    if (!phoneValidation.valid) {
+      setErrorMessage(phoneValidation.error || 'Please enter a valid WhatsApp phone number.');
+      return;
+    }
+
     if (!teacherPassword || teacherPassword.length < 6) {
       setErrorMessage('Please choose a secure password (at least 6 characters).');
       return;
@@ -203,8 +328,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
     }
 
     setIsLoading(true);
+    setAuthOnboardingInProgress(true);
     const cleanEmail = teacherEmail.trim().toLowerCase();
     const cleanName = teacherFullName.trim();
+    const cleanPhone = phoneValidation.normalized;
+    let createdFreshAuthAccount = false;
 
     try {
       let authUser = auth?.currentUser;
@@ -214,13 +342,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
         try {
           const cred = await createUserWithEmailAndPassword(auth, cleanEmail, teacherPassword);
           authUser = cred.user;
+          createdFreshAuthAccount = true;
         } catch (authErr: any) {
           if (authErr?.code === 'auth/email-already-in-use') {
-            // Account already exists in Firebase Auth -> Authenticate with existing password to verify ownership
             try {
               const cred = await signInWithEmailAndPassword(auth, cleanEmail, teacherPassword);
               authUser = cred.user;
-            } catch (signInErr: any) {
+            } catch {
               setIsLoading(false);
               setErrorMessage('An account with this email already exists. Please enter your existing account password to confirm ownership.');
               return;
@@ -239,64 +367,141 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
         return;
       }
 
-      // Update Firebase Auth user profile displayName immediately
+      // Update Firebase Auth displayName
       try {
         await updateProfile(authUser, { displayName: cleanName });
-      } catch (e) {}
+      } catch {
+        // non-blocking displayName update
+      }
 
-      // 2. Immediately and atomically claim teacher invitation and bind teacher to subject!
       const effectiveUid = authUser.uid;
-      const claimRes = await claimTeacherInvitation({
-        invitationCode: inviteCode.trim().toUpperCase(),
-        invitationPassword: invitePassword.trim(),
-        teacherUid: effectiveUid,
-        teacherEmail: cleanEmail,
-        teacherName: cleanName,
-        subjectId: verifiedSubject?.id,
-        subjectName: verifiedSubject?.name,
-        subjectCode: verifiedSubject?.code,
-        assignedClass: verifiedSubject?.assignedClass,
-      });
+      const scopeLabel =
+        verifiedSubject?.className && verifiedSubject?.sectionName
+          ? `${verifiedSubject.className} · Section ${verifiedSubject.sectionName}`
+          : verifiedSubject?.assignedClass || '';
 
-      if (!claimRes.success) {
+      // 2. If email is already verified (e.g., an existing teacher registering a 2nd/3rd subject),
+      //    claim atomically right away (supports both server API and static-hosting Firestore fallback).
+      if (authUser.emailVerified) {
+        const claimRes = await claimTeacherInvitation({
+          invitationCode: inviteCode.trim().toUpperCase(),
+          invitationPassword: invitePassword,
+          teacherUid: effectiveUid,
+          teacherEmail: cleanEmail,
+          teacherName: cleanName,
+          whatsappNumber: cleanPhone,
+          subjectId: verifiedSubject?.id,
+          subjectName: verifiedSubject?.name,
+          subjectCode: verifiedSubject?.code,
+          assignedClass: verifiedSubject?.assignedClass,
+        });
+
+        if (!claimRes.success) {
+          setIsLoading(false);
+          setErrorMessage(claimRes.error || 'Failed to activate teacher assignment.');
+          return;
+        }
+      } else {
+        // 3. Unverified account: atomically reserve the invitation & persist non-privileged
+        //    teacher onboarding intent (prevents Student fallback during/after email verification).
+        const reserveRes = await reserveTeacherInvitation({
+          invitationId: verifiedSubject?.invitationId,
+          invitationCode: inviteCode.trim().toUpperCase(),
+          invitationPassword: invitePassword,
+          teacherUid: effectiveUid,
+          teacherEmail: cleanEmail,
+          teacherName: cleanName,
+          whatsappNumber: cleanPhone,
+        });
+
+        if (!reserveRes.success) {
+          if (createdFreshAuthAccount && auth && !authUser.emailVerified) {
+            await signOut(auth).catch(() => {});
+          }
+          setIsLoading(false);
+          setErrorMessage(reserveRes.error || 'Failed to reserve subject invitation.');
+          return;
+        }
+
+        try {
+          await sendEmailVerification(authUser);
+        } catch (emailErr: any) {
+          console.warn('[Firebase Auth] Verification email notice:', emailErr);
+        }
+
         setIsLoading(false);
-        setErrorMessage(claimRes.error || 'Failed to claim subject invitation.');
+        setTeacherResendCooldown(60);
+
+        if (onRequireEmailVerification) {
+          onRequireEmailVerification(cleanEmail, {
+            intent: 'teacher',
+            subjectName: verifiedSubject?.name,
+            subjectCode: verifiedSubject?.code,
+            classSectionLabel: scopeLabel,
+          });
+        } else {
+          setTeacherClaimStep('verification_pending');
+          setSuccessMessage(
+            `Invitation reserved for ${cleanName}. Please verify ${cleanEmail} using the link sent to your inbox.`
+          );
+        }
         return;
       }
 
-      // 3. Dispatch optional Firebase email verification in background (non-blocking)
-      try {
-        sendEmailVerification(authUser).catch(() => {});
-      } catch (emailErr: any) {
-        console.warn('[Firebase Auth] Verification email notice:', emailErr);
+      setIsLoading(false);
+      setSuccessMessage(
+        `Welcome, ${cleanName}! You are registered as the managing teacher for ${verifiedSubject?.code || ''} ${verifiedSubject?.name || 'your subject'}. Opening your Teacher Workspace...`
+      );
+
+      const resolution = await resolveUserRole(cleanEmail, teacherPassword, effectiveUid);
+      if (resolution.isRevokedTeacher || resolution.user?.teacherStatus === 'revoked') {
+        const revokedUser: AdminUser = {
+          ...(resolution.user || {
+            id: effectiveUid,
+            uid: effectiveUid,
+            name: cleanName,
+            email: cleanEmail,
+            status: 'active',
+            registeredDate: new Date().toISOString(),
+            department: 'Department of Computer Science & Software Engineering',
+          }),
+          role: 'teacher',
+          roles: ['teacher'],
+          isCR: false,
+          crStatus: 'none',
+          teacherStatus: 'revoked',
+        };
+        onLoginSuccess(revokedUser, 'teacher', {
+          isRevokedTeacher: true,
+          revocationDetails: resolution.revocationDetails,
+        });
+        return;
       }
 
-      setIsLoading(false);
-      setSuccessMessage(`Welcome, Professor ${cleanName}! You are successfully registered as the managing teacher for ${verifiedSubject?.name || 'your subject'}. Opening your workspace...`);
-
-      // 4. Resolve user role and immediately log into Teacher Workspace
-      const resolution = await resolveUserRole(cleanEmail, teacherPassword, effectiveUid);
-      const activeTeacherUser: AdminUser = resolution.user ? {
-        ...resolution.user,
-        name: cleanName,
-        role: 'teacher',
-        roles: ['teacher'],
-        teacherStatus: 'active',
-        assignedSubjects: verifiedSubject ? [verifiedSubject.name] : (resolution.user.assignedSubjects || []),
-      } : {
-        id: effectiveUid,
-        uid: effectiveUid,
-        name: cleanName,
-        email: cleanEmail,
-        role: 'teacher',
-        roles: ['teacher'],
-        teacherStatus: 'active',
-        status: 'active',
-        assignedClass: verifiedSubject?.assignedClass || '',
-        assignedSubjects: verifiedSubject ? [verifiedSubject.name] : [],
-        registeredDate: new Date().toISOString(),
-        emailVerified: true,
-      };
+      const activeTeacherUser: AdminUser = resolution.user
+        ? {
+            ...resolution.user,
+            name: cleanName,
+            role: 'teacher',
+            roles: ['teacher'],
+            teacherStatus: 'active',
+            subjectAccessStatus: 'active',
+          }
+        : {
+            id: effectiveUid,
+            uid: effectiveUid,
+            name: cleanName,
+            email: cleanEmail,
+            role: 'teacher',
+            roles: ['teacher'],
+            teacherStatus: 'active',
+            subjectAccessStatus: 'active',
+            status: 'active',
+            assignedClass: verifiedSubject?.assignedClass || '',
+            assignedSubjects: verifiedSubject ? [verifiedSubject.id].filter(Boolean) : [],
+            registeredDate: new Date().toISOString(),
+            emailVerified: true,
+          };
 
       if (rememberMe && typeof window !== 'undefined') {
         try {
@@ -309,20 +514,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
               savedAt: Date.now(),
             })
           );
-        } catch (e) {}
+        } catch {}
       }
 
-      setTimeout(() => {
-        onLoginSuccess(activeTeacherUser, 'teacher');
-      }, 700);
+      recordUserLoginEvent(activeTeacherUser, 'teacher_invite').catch(() => {});
+      onLoginSuccess(activeTeacherUser, 'teacher');
       return;
     } catch (err: any) {
       setIsLoading(false);
       setErrorMessage(err?.message || 'Error completing teacher registration.');
+    } finally {
+      setAuthOnboardingInProgress(false);
     }
   };
 
-  // Handler: Step 3 - Check if email is verified and complete atomic claim
+  // Handler: Step 3 - Check if email is verified and complete reserved teacher registration
   const handleCheckTeacherVerification = async () => {
     setIsCheckingTeacherVerification(true);
     setErrorMessage('');
@@ -334,60 +540,66 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
         return;
       }
 
-      try {
-        await auth.currentUser.reload();
-      } catch (e) {}
-
-      // Execute atomic claim with verified subject metadata
-      const cleanEmail = (auth.currentUser.email || teacherEmail).trim().toLowerCase();
-      const cleanName = teacherFullName.trim() || auth.currentUser.displayName || 'Faculty Member';
-
-      try {
-        await updateProfile(auth.currentUser, { displayName: cleanName });
-      } catch (e) {}
-
-      const claimRes = await claimTeacherInvitation({
-        invitationCode: inviteCode.trim().toUpperCase(),
-        invitationPassword: invitePassword.trim(),
-        teacherUid: auth.currentUser.uid,
-        teacherEmail: cleanEmail,
-        teacherName: cleanName,
-        subjectId: verifiedSubject?.id,
-        subjectName: verifiedSubject?.name,
-        subjectCode: verifiedSubject?.code,
-        assignedClass: verifiedSubject?.assignedClass,
-      });
-
-      setIsCheckingTeacherVerification(false);
-
-      if (!claimRes.success) {
-        setErrorMessage(claimRes.error || 'Failed to claim invitation.');
+      await auth.currentUser.reload();
+      if (!auth.currentUser.emailVerified) {
+        setIsCheckingTeacherVerification(false);
+        setErrorMessage(
+          'Email verification is not detected yet. Please open the link in your inbox (or Spam folder) and try again.'
+        );
         return;
       }
 
-      setSuccessMessage(`Welcome, Professor ${cleanName}! Opening your teacher workspace...`);
+      const cleanEmail = (auth.currentUser.email || teacherEmail).trim().toLowerCase();
+      const cleanName = teacherFullName.trim() || auth.currentUser.displayName || 'Faculty Member';
+
+      const completeRes = await completeReservedTeacherRegistration(verifiedSubject?.invitationId);
+
+      setIsCheckingTeacherVerification(false);
+
+      if (!completeRes.success) {
+        setErrorMessage(completeRes.error || 'Failed to finalize teacher invitation assignment.');
+        return;
+      }
+
+      setSuccessMessage(`Welcome, ${cleanName}! Opening your Teacher Workspace...`);
 
       const resolution = await resolveUserRole(cleanEmail, teacherPassword, auth.currentUser.uid);
-      const teacherUser: AdminUser = resolution.user ? {
+      if (resolution.isRevokedTeacher || resolution.user?.teacherStatus === 'revoked') {
+        const revokedUser: AdminUser = {
+          ...(resolution.user || {
+            id: auth.currentUser.uid,
+            uid: auth.currentUser.uid,
+            name: cleanName,
+            email: cleanEmail,
+            status: 'active',
+            registeredDate: new Date().toISOString(),
+            department: 'Department of Computer Science & Software Engineering',
+          }),
+          role: 'teacher',
+          roles: ['teacher'],
+          isCR: false,
+          crStatus: 'none',
+          teacherStatus: 'revoked',
+        };
+        onLoginSuccess(revokedUser, 'teacher', {
+          isRevokedTeacher: true,
+          revocationDetails: resolution.revocationDetails,
+        });
+        return;
+      }
+
+      if (!resolution.success || !resolution.user) {
+        setErrorMessage(resolution.error || 'Unable to load Teacher Workspace. Please try signing in again.');
+        return;
+      }
+
+      const teacherUser: AdminUser = {
         ...resolution.user,
         name: cleanName,
         role: 'teacher',
         roles: ['teacher'],
         teacherStatus: 'active',
-        assignedSubjects: verifiedSubject ? [verifiedSubject.name] : (resolution.user.assignedSubjects || []),
-      } : {
-        id: auth.currentUser.uid,
-        uid: auth.currentUser.uid,
-        name: cleanName,
-        email: cleanEmail,
-        role: 'teacher',
-        roles: ['teacher'],
-        teacherStatus: 'active',
-        status: 'active',
-        assignedClass: verifiedSubject?.assignedClass || '',
-        assignedSubjects: verifiedSubject ? [verifiedSubject.name] : [],
-        registeredDate: new Date().toISOString(),
-        emailVerified: true,
+        subjectAccessStatus: 'active',
       };
 
       if (rememberMe && typeof window !== 'undefined') {
@@ -401,12 +613,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
               savedAt: Date.now(),
             })
           );
-        } catch (e) {}
+        } catch {}
       }
 
-      setTimeout(() => {
-        onLoginSuccess(teacherUser, 'teacher');
-      }, 700);
+      recordUserLoginEvent(teacherUser, 'teacher_invite').catch(() => {});
+      onLoginSuccess(teacherUser, 'teacher');
     } catch (err: any) {
       setIsCheckingTeacherVerification(false);
       setErrorMessage(err?.message || 'Error checking verification status.');
@@ -461,11 +672,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
 
         if (inviteRes.success && inviteRes.subject) {
           setIsLoading(false);
+          setPortalEntryMode('teacher_invitation');
           setInviteCode(cleanIdentifier.toUpperCase());
           setInvitePassword(cleanPassword);
-          setVerifiedSubject(inviteRes.subject);
+          setVerifiedSubject({
+            ...inviteRes.subject,
+            invitationId: inviteRes.invitationId || inviteRes.preview?.invitationId,
+            className: inviteRes.preview?.className,
+            sectionName: inviteRes.preview?.sectionName,
+            institutionName: inviteRes.preview?.institutionName,
+          });
           setTeacherClaimStep('register');
-          setSuccessMessage(`Invitation verified! Register as teacher for ${inviteRes.subject.name} (${inviteRes.subject.code}).`);
+          const scopeLabel = inviteRes.preview?.className && inviteRes.preview?.sectionName
+            ? `${inviteRes.preview.className} · Section ${inviteRes.preview.sectionName}`
+            : inviteRes.subject.assignedClass || '';
+          setSuccessMessage(
+            `Invitation verified! Registering as Subject Teacher for ${inviteRes.subject.code} — ${inviteRes.subject.name}${scopeLabel ? ` (${scopeLabel})` : ''}.`
+          );
           return;
         }
       } catch (e) {
@@ -476,29 +699,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
     const isMasterAdmin = cleanIdentifier.toLowerCase() === 'hasnainbuilds724656@gmail.com';
     let authVerifiedUid: string | undefined = undefined;
 
-    // 1. If Master Admin email entered, enforce correct credentials
-    if (isMasterAdmin) {
-      if (password !== 'Hasnainqadir8696') {
+    // 1. Authenticate email accounts strictly through Firebase Authentication (fail-closed)
+    if (cleanIdentifier.includes('@')) {
+      if (!auth) {
         setIsLoading(false);
-        setErrorMessage('Invalid credentials for Master Admin. Please check your password.');
+        setErrorMessage('Authentication service is currently unavailable. Please reload and try again.');
         return;
       }
 
-      // Authenticate with Firebase Auth
-      if (auth) {
-        try {
-          await signInWithEmailAndPassword(auth, 'hasnainbuilds724656@gmail.com', 'Hasnainqadir8696');
-        } catch (authErr: any) {
-          console.info('[Firebase Auth] Master Admin sign-in notice:', authErr?.code || authErr?.message);
-          try {
-            await createUserWithEmailAndPassword(auth, 'hasnainbuilds724656@gmail.com', 'Hasnainqadir8696');
-          } catch (createErr) {
-            console.info('[Firebase Auth] Master Admin creation notice:', createErr);
-          }
-        }
-      }
-    } else if (cleanIdentifier.includes('@') && auth) {
-      // General registered student Firebase sign-in with clear error handling
       try {
         const cred = await signInWithEmailAndPassword(auth, cleanIdentifier, password);
         if (cred?.user?.uid) {
@@ -506,15 +714,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
         }
       } catch (authErr: any) {
         const code = authErr?.code || '';
-        console.info('[Firebase Auth] Student sign-in notice:', code, authErr?.message);
+        console.info('[Firebase Auth] Sign-in notice:', code);
 
         if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
           setIsLoading(false);
-          setErrorMessage('Incorrect password. Please verify your credentials and try again.');
+          setErrorMessage(
+            isMasterAdmin
+              ? 'Invalid credentials for Master Admin. Please check your password or use Forgot Password.'
+              : 'Incorrect password. Please verify your credentials and try again.'
+          );
           return;
         } else if (code === 'auth/user-not-found') {
           setIsLoading(false);
-          setErrorMessage('No account found with this email in Firebase Authentication. Please click "Register here" below.');
+          setErrorMessage(
+            isMasterAdmin
+              ? 'Master Admin account not found in Firebase Authentication.'
+              : 'No account found with this email in Firebase Authentication. Please click "Register here" below.'
+          );
           return;
         } else if (code === 'auth/too-many-requests') {
           setIsLoading(false);
@@ -524,13 +740,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
           setIsLoading(false);
           setErrorMessage('This user account has been disabled in Firebase Authentication. Please contact IT Center.');
           return;
+        } else {
+          setIsLoading(false);
+          setErrorMessage('Unable to verify your credentials right now. Please check your connection and try again.');
+          return;
         }
+      }
+
+      if (!authVerifiedUid) {
+        setIsLoading(false);
+        setErrorMessage('Sign-in could not be verified. Please try again.');
+        return;
       }
     }
 
     try {
       // Resolve role securely via authorization service with verified Firebase Auth UID
-      const verifiedUid = authVerifiedUid || auth?.currentUser?.uid || (isMasterAdmin ? '97DtWk8axhfWOyi3hZfOcWgS0n92' : undefined);
+      const verifiedUid = authVerifiedUid || auth?.currentUser?.uid;
       const resolution = await resolveUserRole(cleanIdentifier, password, verifiedUid);
 
       if (resolution.requiresVerification) {
@@ -564,8 +790,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
           } catch (e) {}
         }
 
+        recordUserLoginEvent(resolution.user, 'email').catch(() => {});
         setIsLoading(false);
-        onLoginSuccess(resolution.user, resolution.role);
+        onLoginSuccess(resolution.user, resolution.role, {
+          isRevokedTeacher: resolution.isRevokedTeacher,
+          revocationDetails: resolution.revocationDetails,
+        });
       } else {
         setIsLoading(false);
         setErrorMessage('Unable to determine authorized portal role.');
@@ -591,6 +821,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
       return;
     }
 
+    if (regGender !== 'male' && regGender !== 'female') {
+      setErrorMessage('Please select your gender (Male or Female).');
+      return;
+    }
+
     if (!regEmail.trim()) {
       setErrorMessage('Please enter your email address.');
       return;
@@ -601,21 +836,61 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
       return;
     }
 
-    if (availableClasses.length > 0 && !selectedClass) {
-      setErrorMessage('Please select your enrolled academic class/section.');
+    if (!confirmRegPassword) {
+      setErrorMessage('Please confirm your password.');
+      return;
+    }
+
+    if (regPassword !== confirmRegPassword) {
+      setErrorMessage('Passwords do not match. Please enter the same password in both fields.');
+      return;
+    }
+
+    const chosenClass = registrationClasses.find((c) => c.id === selectedClassId);
+    const chosenSection = registrationSections.find((s) => s.id === selectedSectionId);
+
+    if (registrationClasses.length === 0) {
+      setErrorMessage('No academic classes are currently open for registration. Please contact the institution.');
+      return;
+    }
+
+    if (!chosenClass) {
+      setErrorMessage('Please select your academic class.');
+      return;
+    }
+
+    if (isLoadingSections) {
+      setErrorMessage('Please wait while available sections load for your selected class.');
+      return;
+    }
+
+    if (registrationSections.length === 0) {
+      setErrorMessage('No sections are currently available for this class. Please contact the institution.');
+      return;
+    }
+
+    if (!chosenSection || chosenSection.classId !== chosenClass.id) {
+      setErrorMessage('Please select a valid section belonging to your chosen class.');
       return;
     }
 
     setIsLoading(true);
 
     try {
+      const sectionDisplayLabel = chosenSection.label || `${chosenClass.name} ${chosenSection.name}`;
       const result = await registerStudentAccount({
         fullName,
         fatherName,
+        gender: regGender,
         email: regEmail,
         password: regPassword,
-        department,
-        assignedClass: selectedClass || undefined,
+        department: chosenClass.fullName || chosenClass.name,
+        assignedClass: sectionDisplayLabel,
+        classId: chosenClass.id,
+        className: chosenClass.name,
+        sectionId: chosenSection.id,
+        sectionName: chosenSection.name,
+        academicSession: chosenSection.academicSession || chosenClass.academicSession || '',
       });
 
       if (!result.success) {
@@ -632,7 +907,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
 
       setIsLoading(false);
       setSuccessMessage(
-        `Registration successful! Enrolled in ${selectedClass || department}. Student ID: ${result.user?.studentId}`
+        `Registration successful! Enrolled in ${chosenClass.name} — Section ${chosenSection.name}. Student ID: ${result.user?.studentId}`
       );
 
       // Smooth direct sign-in into student portal
@@ -743,10 +1018,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
               {authMode === 'login' && errorMessage.includes('not registered') && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setAuthMode('register');
-                    setErrorMessage('');
-                  }}
+                  onClick={() => switchAuthMode('register')}
                   className="block mt-1 font-bold underline hover:opacity-90 cursor-pointer"
                 >
                   Click here to register your account →
@@ -765,8 +1037,36 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
 
         {/* Standard Login/Register vs Teacher Claim Flow */}
         {teacherClaimStep === 'verify' ? (
-          authMode === 'login' ? (
-            <form onSubmit={handleLoginSubmit} className="w-full space-y-3.5 mt-5">
+          <div className="w-full overflow-x-clip px-1 -mx-1">
+            <AnimatePresence mode="wait" initial={false} custom={authMode === 'register' ? 1 : -1}>
+              {authMode === 'login' ? (
+                <motion.form
+                  key="auth-login-form"
+                  custom={-1}
+                  initial={
+                    prefersReducedMotion
+                      ? { opacity: 0 }
+                      : { opacity: 0, x: -16, y: 4, scale: 0.99 }
+                  }
+                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+                  exit={
+                    prefersReducedMotion
+                      ? { opacity: 0, transition: { duration: 0.06 } }
+                      : {
+                          opacity: 0,
+                          x: -14,
+                          y: -4,
+                          scale: 0.99,
+                          transition: { duration: 0.15, ease: [0.4, 0, 1, 1] },
+                        }
+                  }
+                  transition={{
+                    duration: prefersReducedMotion ? 0.08 : 0.22,
+                    ease: [0.16, 1, 0.3, 1],
+                  }}
+                  onSubmit={handleLoginSubmit}
+                  className="w-full space-y-3.5 mt-5 will-change-transform"
+                >
               {/* Field 1: University Email */}
               <div className="w-full rounded-2xl bg-white border border-[#E7D9CB] p-2.5 flex items-center gap-3.5 shadow-2xs focus-within:border-[#462D1D] focus-within:ring-2 focus-within:ring-[#462D1D]/15 transition-all">
                 <div className="w-12 h-12 rounded-xl bg-[#F6EDE4] flex items-center justify-center shrink-0 text-[#543925]">
@@ -781,7 +1081,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                     type="text"
                     value={studentId}
                     onChange={(e) => setStudentId(e.target.value)}
-                    placeholder="e.g. 23SW1234@awkum.edu.pk"
+                    placeholder="student@gmail.com"
                     className="w-full text-[13px] text-[#24150E] placeholder-[#9E8B7B] bg-transparent outline-none font-normal leading-normal"
                     autoComplete="email"
                   />
@@ -863,27 +1163,49 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                 </p>
                 <button
                   type="button"
-                  onClick={() => {
-                    setAuthMode('register');
-                    setErrorMessage('');
-                    setSuccessMessage('');
-                  }}
+                  onClick={() => switchAuthMode('register')}
                   className="mt-1 font-bold text-[14px] text-[#2E1D13] hover:underline inline-flex items-center gap-1 cursor-pointer"
                 >
                   <span>Register here</span>
                   <ArrowRight className="w-4 h-4 inline stroke-[2.2]" />
                 </button>
               </div>
-            </form>
+            </motion.form>
           ) : (
             /* Student Registration Form */
-            <form onSubmit={handleRegisterSubmit} className="w-full space-y-3 mt-5">
+            <motion.form
+              key="auth-register-form"
+              custom={1}
+              initial={
+                prefersReducedMotion
+                  ? { opacity: 0 }
+                  : { opacity: 0, x: 16, y: 4, scale: 0.99 }
+              }
+              animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+              exit={
+                prefersReducedMotion
+                  ? { opacity: 0, transition: { duration: 0.06 } }
+                  : {
+                      opacity: 0,
+                      x: 14,
+                      y: -4,
+                      scale: 0.99,
+                      transition: { duration: 0.15, ease: [0.4, 0, 1, 1] },
+                    }
+              }
+              transition={{
+                duration: prefersReducedMotion ? 0.08 : 0.22,
+                ease: [0.16, 1, 0.3, 1],
+              }}
+              onSubmit={handleRegisterSubmit}
+              className="w-full space-y-3 mt-5 will-change-transform"
+            >
               <div className="p-3 bg-[#EAF2E9] border border-[#C5DEC3] rounded-2xl flex items-center gap-2.5 text-xs text-[#3D5C3B]">
                 <GraduationCap className="w-4 h-4 text-[#557353] shrink-0" />
                 <div>
-                  <span className="font-bold block">Automated Enrollment: 1st Semester</span>
+                  <span className="font-bold block">Student Class &amp; Section Enrollment</span>
                   <span className="text-[11px] text-[#557353]">
-                    New registrations are enrolled in BS Software Engineering (Fall 2026).
+                    Select your active academic class and section configured by the institution.
                   </span>
                 </div>
               </div>
@@ -894,15 +1216,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                   <User className="w-4 h-4 stroke-[1.8]" />
                 </div>
                 <div className="flex-1 flex flex-col justify-center min-w-0 pr-2">
-                  <label className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1">
+                  <label htmlFor="reg-full-name" className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1 cursor-pointer">
                     Full Name
                   </label>
                   <input
+                    id="reg-full-name"
                     type="text"
                     required
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
-                    placeholder="e.g. Muhammad Ahmad"
+                    placeholder="Full Name"
+                    autoComplete="off"
                     className="w-full text-[13px] text-[#24150E] placeholder-[#9E8B7B] bg-transparent outline-none font-normal"
                   />
                 </div>
@@ -914,17 +1238,42 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                   <User className="w-4 h-4 stroke-[1.8]" />
                 </div>
                 <div className="flex-1 flex flex-col justify-center min-w-0 pr-2">
-                  <label className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1">
+                  <label htmlFor="reg-father-name" className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1 cursor-pointer">
                     Father&apos;s Name
                   </label>
                   <input
+                    id="reg-father-name"
                     type="text"
                     required
                     value={fatherName}
                     onChange={(e) => setFatherName(e.target.value)}
-                    placeholder="e.g. Tariq Khan"
+                    placeholder="Father Name"
+                    autoComplete="off"
                     className="w-full text-[13px] text-[#24150E] placeholder-[#9E8B7B] bg-transparent outline-none font-normal"
                   />
+                </div>
+              </div>
+
+              {/* Gender (Mandatory — Male or Female) */}
+              <div className="w-full rounded-2xl bg-white border border-[#E7D9CB] p-2.5 flex items-center gap-3.5 shadow-2xs focus-within:border-[#462D1D] focus-within:ring-2 focus-within:ring-[#462D1D]/15 transition-all">
+                <div className="w-10 h-10 rounded-xl bg-[#F6EDE4] flex items-center justify-center shrink-0 text-[#543925]">
+                  <User className="w-4 h-4 stroke-[1.8]" />
+                </div>
+                <div className="flex-1 flex flex-col justify-center min-w-0 pr-2">
+                  <label htmlFor="reg-gender-select" className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1 cursor-pointer">
+                    Gender
+                  </label>
+                  <select
+                    id="reg-gender-select"
+                    value={regGender}
+                    onChange={(e) => setRegGender(e.target.value as StudentGender | '')}
+                    required
+                    className="w-full text-[13px] text-[#24150E] bg-transparent outline-none font-medium cursor-pointer"
+                  >
+                    <option value="">Select Gender</option>
+                    <option value="male">Male</option>
+                    <option value="female">Female</option>
+                  </select>
                 </div>
               </div>
 
@@ -934,47 +1283,121 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                   <Mail className="w-4 h-4 stroke-[1.8]" />
                 </div>
                 <div className="flex-1 flex flex-col justify-center min-w-0 pr-2">
-                  <label className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1">
+                  <label htmlFor="reg-email" className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1 cursor-pointer">
                     Email Address
                   </label>
                   <input
+                    id="reg-email"
                     type="email"
                     required
                     value={regEmail}
                     onChange={(e) => setRegEmail(e.target.value)}
-                    placeholder="student@awkum.edu.pk"
+                    placeholder="student@gmail.com"
+                    autoComplete="off"
                     className="w-full text-[13px] text-[#24150E] placeholder-[#9E8B7B] bg-transparent outline-none font-normal"
                   />
                 </div>
               </div>
 
-              {/* Enrolled Section */}
-              <div className="w-full rounded-2xl bg-white border border-[#E7D9CB] p-2.5 flex items-center gap-3.5 shadow-2xs focus-within:border-[#462D1D] focus-within:ring-2 focus-within:ring-[#462D1D]/15 transition-all">
-                <div className="w-10 h-10 rounded-xl bg-[#F6EDE4] flex items-center justify-center shrink-0 text-[#543925]">
-                  <Building className="w-4 h-4 stroke-[1.8]" />
-                </div>
-                <div className="flex-1 flex flex-col justify-center min-w-0 pr-2">
-                  <label className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1">
-                    Enrolled Section
-                  </label>
-                  <select
-                    value={selectedClass}
-                    onChange={(e) => setSelectedClass(e.target.value)}
-                    className="w-full text-[13px] text-[#24150E] bg-transparent outline-none font-medium cursor-pointer"
-                  >
-                    {availableClasses.map((c) => (
-                      <option key={c.id} value={`${c.class} ${c.section}`}>
-                        {c.class} — Section {c.section}
-                      </option>
-                    ))}
-                    {availableClasses.length === 0 && (
-                      <option value="BS Software Engineering 1st A">
-                        BS Software Engineering 1st — Section A
-                      </option>
+              {/* Step 1: Dynamic Academic Class Selection */}
+              <div className="space-y-1.5">
+                <div className="w-full rounded-2xl bg-white border border-[#E7D9CB] p-2.5 flex items-center gap-3.5 shadow-2xs focus-within:border-[#462D1D] focus-within:ring-2 focus-within:ring-[#462D1D]/15 transition-all">
+                  <div className="w-10 h-10 rounded-xl bg-[#F6EDE4] flex items-center justify-center shrink-0 text-[#543925]">
+                    {isLoadingClasses ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Building className="w-4 h-4 stroke-[1.8]" />
                     )}
-                  </select>
+                  </div>
+                  <div className="flex-1 flex flex-col justify-center min-w-0 pr-2">
+                    <label htmlFor="reg-class-select" className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1 cursor-pointer">
+                      Select Your Class
+                    </label>
+                    <select
+                      id="reg-class-select"
+                      value={selectedClassId}
+                      onChange={(e) => setSelectedClassId(e.target.value)}
+                      disabled={isLoadingClasses || registrationClasses.length === 0}
+                      required
+                      className="w-full text-[13px] text-[#24150E] bg-transparent outline-none font-medium cursor-pointer disabled:opacity-60"
+                    >
+                      <option value="">
+                        {isLoadingClasses
+                          ? 'Loading available classes...'
+                          : registrationClasses.length === 0
+                          ? 'No classes currently open'
+                          : 'Choose your academic class...'}
+                      </option>
+                      {registrationClasses.map((cls) => (
+                        <option key={cls.id} value={cls.id}>
+                          {cls.name}
+                          {cls.academicSession ? ` (${cls.academicSession})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
+                {!isLoadingClasses && (classLoadError || registrationClasses.length === 0) && (
+                  <p className="px-2 text-[11px] font-medium text-[#C84B31] flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {classLoadError ||
+                        'No academic classes are currently open for registration. Please contact the institution.'}
+                    </span>
+                  </p>
+                )}
               </div>
+
+              {/* Step 2: Dependent Section Selection (appears dynamically after Class selection) */}
+              {selectedClassId && (
+                <div className="space-y-1.5">
+                  <div className="w-full rounded-2xl bg-white border border-[#E7D9CB] p-2.5 flex items-center gap-3.5 shadow-2xs focus-within:border-[#462D1D] focus-within:ring-2 focus-within:ring-[#462D1D]/15 transition-all">
+                    <div className="w-10 h-10 rounded-xl bg-[#F6EDE4] flex items-center justify-center shrink-0 text-[#543925]">
+                      {isLoadingSections ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Layers className="w-4 h-4 stroke-[1.8]" />
+                      )}
+                    </div>
+                    <div className="flex-1 flex flex-col justify-center min-w-0 pr-2">
+                      <label htmlFor="reg-section-select" className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1 cursor-pointer">
+                        Select Your Section
+                      </label>
+                      <select
+                        id="reg-section-select"
+                        value={selectedSectionId}
+                        onChange={(e) => setSelectedSectionId(e.target.value)}
+                        disabled={isLoadingSections || registrationSections.length === 0}
+                        required
+                        className="w-full text-[13px] text-[#24150E] bg-transparent outline-none font-medium cursor-pointer disabled:opacity-60"
+                      >
+                        <option value="">
+                          {isLoadingSections
+                            ? 'Loading available sections...'
+                            : registrationSections.length === 0
+                            ? 'No sections available'
+                            : 'Choose your section...'}
+                        </option>
+                        {registrationSections.map((sec) => (
+                          <option key={sec.id} value={sec.id}>
+                            Section {sec.name}
+                            {sec.academicSession ? ` — ${sec.academicSession}` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  {!isLoadingSections && (sectionLoadError || registrationSections.length === 0) && (
+                    <p className="px-2 text-[11px] font-medium text-[#C84B31] flex items-center gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {sectionLoadError ||
+                          'No sections are currently available for this class. Please contact the institution.'}
+                      </span>
+                    </p>
+                  )}
+                </div>
+              )}
 
               {/* Password */}
               <div className="w-full rounded-2xl bg-white border border-[#E7D9CB] p-2.5 flex items-center gap-3.5 shadow-2xs focus-within:border-[#462D1D] focus-within:ring-2 focus-within:ring-[#462D1D]/15 transition-all">
@@ -982,32 +1405,98 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                   <Lock className="w-4 h-4 stroke-[1.8]" />
                 </div>
                 <div className="flex-1 flex flex-col justify-center min-w-0">
-                  <label className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1">
+                  <label htmlFor="reg-password" className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1 cursor-pointer">
                     Password
                   </label>
                   <input
+                    id="reg-password"
                     type={showRegPassword ? 'text' : 'password'}
                     required
                     value={regPassword}
                     onChange={(e) => setRegPassword(e.target.value)}
-                    placeholder="Min 6 characters"
+                    placeholder="Password"
+                    autoComplete="new-password"
                     className="w-full text-[13px] text-[#24150E] placeholder-[#9E8B7B] bg-transparent outline-none font-normal"
                   />
                 </div>
                 <button
                   type="button"
                   onClick={() => setShowRegPassword(!showRegPassword)}
+                  aria-label={showRegPassword ? 'Hide password' : 'Show password'}
                   className="p-1.5 text-[#8C7665] hover:text-[#3D291D] transition-colors cursor-pointer shrink-0"
                 >
                   {showRegPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
 
+              {/* Confirm Password */}
+              <div>
+                <div
+                  className={`w-full rounded-2xl bg-white border p-2.5 flex items-center gap-3.5 shadow-2xs transition-all ${
+                    confirmRegPassword.length > 0 && confirmRegPassword !== regPassword
+                      ? 'border-[#C84B31] focus-within:border-[#C84B31] focus-within:ring-2 focus-within:ring-[#C84B31]/15'
+                      : 'border-[#E7D9CB] focus-within:border-[#462D1D] focus-within:ring-2 focus-within:ring-[#462D1D]/15'
+                  }`}
+                >
+                  <div className="w-10 h-10 rounded-xl bg-[#F6EDE4] flex items-center justify-center shrink-0 text-[#543925]">
+                    <Lock className="w-4 h-4 stroke-[1.8]" />
+                  </div>
+                  <div className="flex-1 flex flex-col justify-center min-w-0">
+                    <label htmlFor="reg-confirm-password" className="block text-[11px] font-semibold text-[#3D291D] leading-none mb-1 cursor-pointer">
+                      Confirm Password
+                    </label>
+                    <input
+                      id="reg-confirm-password"
+                      type={showConfirmRegPassword ? 'text' : 'password'}
+                      required
+                      value={confirmRegPassword}
+                      onChange={(e) => setConfirmRegPassword(e.target.value)}
+                      placeholder="Confirm Password"
+                      autoComplete="new-password"
+                      className="w-full text-[13px] text-[#24150E] placeholder-[#9E8B7B] bg-transparent outline-none font-normal"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmRegPassword(!showConfirmRegPassword)}
+                    aria-label={showConfirmRegPassword ? 'Hide confirm password' : 'Show confirm password'}
+                    className="p-1.5 text-[#8C7665] hover:text-[#3D291D] transition-colors cursor-pointer shrink-0"
+                  >
+                    {showConfirmRegPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                {confirmRegPassword.length > 0 && (
+                  <p
+                    className={`mt-1.5 px-1 text-[11px] font-medium flex items-center gap-1.5 ${
+                      confirmRegPassword === regPassword ? 'text-[#557353]' : 'text-[#C84B31]'
+                    }`}
+                  >
+                    {confirmRegPassword === regPassword ? (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Passwords match</span>
+                      </>
+                    ) : (
+                      <>
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        <span>Passwords do not match</span>
+                      </>
+                    )}
+                  </p>
+                )}
+              </div>
+
               {/* Submit Register Button */}
               <button
                 type="submit"
-                disabled={isLoading}
-                className="w-full py-3.5 sm:py-4 mt-2 rounded-full bg-[#462D1D] hover:bg-[#341F12] text-white font-bold text-[15px] shadow-[0_8px_22px_rgba(70,45,29,0.32)] flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60"
+                disabled={
+                  isLoading ||
+                  isLoadingClasses ||
+                  isLoadingSections ||
+                  registrationClasses.length === 0 ||
+                  (Boolean(selectedClassId) && registrationSections.length === 0)
+                }
+                className="w-full py-3.5 sm:py-4 mt-2 rounded-full bg-[#462D1D] hover:bg-[#341F12] text-white font-bold text-[15px] shadow-[0_8px_22px_rgba(70,45,29,0.32)] flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
               >
                 {isLoading ? (
                   <span className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
@@ -1024,18 +1513,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                 <span>Already registered? </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    setAuthMode('login');
-                    setErrorMessage('');
-                    setSuccessMessage('');
-                  }}
+                  onClick={() => switchAuthMode('login')}
                   className="font-bold text-[#462D1D] hover:underline cursor-pointer"
                 >
                   Sign in here →
                 </button>
               </div>
-            </form>
-          )
+            </motion.form>
+          )}
+            </AnimatePresence>
+          </div>
         ) : (
           /* ----------------------------------------------------------------- */
           /* MODE B: JOIN AS SUBJECT TEACHER (INVITATION CREDENTIAL WORKFLOW)   */
@@ -1045,32 +1532,47 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
             {/* Step 2: Subject Confirmed & Teacher Account Registration */}
             {teacherClaimStep === 'register' && verifiedSubject && (
               <form onSubmit={handleTeacherRegistrationSubmit} className="w-full space-y-3.5 animate-in fade-in">
-                {/* Verified Subject Information Card */}
-                <div className="p-3.5 bg-white border border-[#E7D9CB] rounded-2xl space-y-2 shadow-2xs">
-                  <div className="flex items-center gap-2">
+                {/* Verified Subject Offering Context Card */}
+                <div className="p-3.5 bg-white border border-[#E7D9CB] rounded-2xl space-y-2.5 shadow-2xs">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="px-2 py-0.5 bg-[#462D1D] text-white font-mono text-[10px] font-bold rounded">
                       {verifiedSubject.code}
                     </span>
                     <span className="text-[11px] font-bold text-[#668064] bg-[#EAF2E9] px-2 py-0.5 rounded-full">
-                      Subject Verified
+                      Verified Teacher Invitation
                     </span>
                   </div>
                   <h3 className="font-bold text-base text-[#38271C] leading-tight">
                     {verifiedSubject.name}
                   </h3>
-                  <div className="flex items-center gap-2 text-xs text-[#806A56]">
-                    <span>{verifiedSubject.creditHours} Credit Hours</span>
-                    {verifiedSubject.assignedClass && (
-                      <>
-                        <span>•</span>
-                        <span className="font-bold text-[#462D1D]">{verifiedSubject.assignedClass}</span>
-                      </>
+                  <div className="grid grid-cols-2 gap-2 text-[11px] bg-[#FAF4EC] border border-[#EFE3D3] rounded-xl p-2.5">
+                    <div>
+                      <span className="text-[10px] uppercase tracking-wider text-[#806A56] block font-semibold">Class</span>
+                      <span className="font-bold text-[#38271C]">{verifiedSubject.className || verifiedSubject.assignedClass || 'Assigned Class'}</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] uppercase tracking-wider text-[#806A56] block font-semibold">Section</span>
+                      <span className="font-bold text-[#38271C]">
+                        {verifiedSubject.sectionName ? `Section ${verifiedSubject.sectionName}` : '—'}
+                      </span>
+                    </div>
+                    {verifiedSubject.institutionName && (
+                      <div className="col-span-2 pt-1 border-t border-[#E6D8C7]/70">
+                        <span className="text-[10px] uppercase tracking-wider text-[#806A56] block font-semibold">Institution</span>
+                        <span className="font-semibold text-[#493222]">{verifiedSubject.institutionName}</span>
+                      </div>
                     )}
                   </div>
-
                   <div className="p-2 bg-[#EAF2E9] border border-[#C5DEC3] rounded-xl text-[11px] text-[#3D5C3B] font-semibold flex items-center gap-1.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-[#557353] shrink-0" />
-                    <span>You are registering as the authorized teacher for this course.</span>
+                    <span>
+                      Registering as authorized Subject Teacher for {verifiedSubject.code} — {verifiedSubject.name}
+                      {verifiedSubject.className && verifiedSubject.sectionName
+                        ? ` (${verifiedSubject.className} · Section ${verifiedSubject.sectionName})`
+                        : verifiedSubject.assignedClass
+                        ? ` (${verifiedSubject.assignedClass})`
+                        : ''}.
+                    </span>
                   </div>
                 </div>
 
@@ -1109,6 +1611,29 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                       value={teacherEmail}
                       onChange={(e) => setTeacherEmail(e.target.value)}
                       placeholder="teacher@awkum.edu.pk"
+                      className="w-full text-[13px] text-[#24150E] placeholder-[#9E8B7B] bg-transparent outline-none font-normal"
+                    />
+                  </div>
+                </div>
+
+                {/* Teacher WhatsApp Phone Number (Required for CR Session Attendance Integration) */}
+                <div className="w-full rounded-2xl bg-white border border-[#E7D9CB] p-2.5 flex items-center gap-3.5 shadow-2xs focus-within:border-[#462D1D] focus-within:ring-2 focus-within:ring-[#462D1D]/15 transition-all">
+                  <div className="w-10 h-10 rounded-xl bg-[#EAF2E9] text-[#25D366] flex items-center justify-center shrink-0">
+                    <Phone className="w-4 h-4 stroke-[2]" />
+                  </div>
+                  <div className="flex-1 flex flex-col justify-center min-w-0 pr-2">
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-[11px] font-semibold text-[#3D291D] leading-none">
+                        Teacher WhatsApp Number <span className="text-[#C84B31]">*</span>
+                      </label>
+                      <span className="text-[10px] text-[#668064] font-medium">For attendance reports</span>
+                    </div>
+                    <input
+                      type="tel"
+                      required
+                      value={teacherWhatsApp}
+                      onChange={(e) => setTeacherWhatsApp(e.target.value)}
+                      placeholder="e.g. 03001234567 or +923001234567"
                       className="w-full text-[13px] text-[#24150E] placeholder-[#9E8B7B] bg-transparent outline-none font-normal"
                     />
                   </div>
@@ -1367,7 +1892,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                     required
                     value={forgotEmail}
                     onChange={(e) => setForgotEmail(e.target.value)}
-                    placeholder="student@awkum.edu.pk"
+                    placeholder="student@gmail.com"
                     className="w-full px-3.5 py-2.5 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#462D1D]"
                   />
                 </div>

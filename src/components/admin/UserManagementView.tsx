@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Search,
   Filter,
@@ -20,44 +20,106 @@ import {
   ShieldCheck,
   BookOpen,
 } from 'lucide-react';
-import { AdminUser, UserRole, UserStatus } from '../../data/adminData';
+import {
+  AdminUser,
+  isUserCR,
+  isUserGR,
+  normalizeStudentGender,
+  StudentGender,
+  SubjectConfig,
+  SubjectTeacherAssignment,
+  UserRole,
+  UserStatus,
+} from '../../data/adminData';
 import { searchUsersInFirestoreOrServer, mergeUsers } from '../../lib/authService';
+import { subscribeToAllActiveSubjectAssignments, subscribeToCurriculumSubjects } from '../../lib/subjectService';
+import {
+  backfillLegacyStudentsGender,
+  updateStudentGenderByAdmin,
+} from '../../lib/academicStructureService';
+import {
+  TeacherWorkloadSubjectItem,
+  buildTeacherWorkloadSummaries,
+  formatTeacherClassSectionBadge,
+  normalizeEmail,
+} from '../../lib/multiSubjectTeachingPolicy';
+import { UserAvatar } from '../common/UserAvatar';
 
 interface UserManagementViewProps {
   users: AdminUser[];
+  viewer?: AdminUser;
   onUpdateUser: (userId: string, updates: Partial<AdminUser>) => void;
   onDeleteUserCompletely?: (user: AdminUser) => Promise<void> | void;
-  onRevokeRole?: (user: AdminUser, role: 'teacher' | 'cr', subjectId?: string) => Promise<void> | void;
+  onRevokeRole?: (user: AdminUser, role: 'teacher' | 'cr' | 'gr', subjectId?: string) => Promise<void> | void;
   onReconcileAll?: () => Promise<void> | void;
   onNavigateToTeacherAssignments?: () => void;
   onNavigateToCRAssignments?: () => void;
+  onNavigateToGRAssignments?: () => void;
   onRefreshFirebase?: () => Promise<void> | void;
   isFirebaseSyncing?: boolean;
 }
 
 export const UserManagementView: React.FC<UserManagementViewProps> = ({
   users,
+  viewer,
   onUpdateUser,
   onDeleteUserCompletely,
   onRevokeRole,
   onReconcileAll,
   onNavigateToTeacherAssignments,
   onNavigateToCRAssignments,
+  onNavigateToGRAssignments,
   onRefreshFirebase,
   isFirebaseSyncing = false,
 }) => {
-  const [activeTab, setActiveTab] = useState<'all' | 'students' | 'teachers' | 'crs' | 'firebase' | 'pending'>('all');
+  const [activeTab, setActiveTab] = useState<'all' | 'students' | 'teachers' | 'crs' | 'grs' | 'firebase' | 'pending'>('all');
+  const [genderFilter, setGenderFilter] = useState<'all' | 'male' | 'female'>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedUser, setSelectedUser] = useState<AdminUser | null>(null);
   const [actionMenuUser, setActionMenuUser] = useState<string | null>(null);
   const [confirmSuspendUser, setConfirmSuspendUser] = useState<AdminUser | null>(null);
   const [deleteConfirmUser, setDeleteConfirmUser] = useState<AdminUser | null>(null);
-  const [revokeConfirmUser, setRevokeConfirmUser] = useState<{ user: AdminUser; role: 'teacher' | 'cr'; subject?: string } | null>(null);
+  const [revokeConfirmUser, setRevokeConfirmUser] = useState<{ user: AdminUser; role: 'teacher' | 'cr' | 'gr'; subject?: string } | null>(null);
+  const [revokeRoleError, setRevokeRoleError] = useState<string | null>(null);
+  const [isRevokingRole, setIsRevokingRole] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isReconciling, setIsReconciling] = useState(false);
+  const [isBackfillingGender, setIsBackfillingGender] = useState(false);
+  const [editingGenderUser, setEditingGenderUser] = useState<AdminUser | null>(null);
+  const [pendingGenderValue, setPendingGenderValue] = useState<StudentGender>('male');
+  const [genderUpdateError, setGenderUpdateError] = useState<string | null>(null);
+  const [isUpdatingGender, setIsUpdatingGender] = useState(false);
   const [reconcileFeedback, setReconcileFeedback] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [discoveredUsers, setDiscoveredUsers] = useState<AdminUser[]>([]);
+  const [curriculumSubjects, setCurriculumSubjects] = useState<SubjectConfig[]>([]);
+  const [activeTeacherAssignments, setActiveTeacherAssignments] = useState<SubjectTeacherAssignment[]>([]);
+
+  useEffect(() => {
+    const unsubSubj = subscribeToCurriculumSubjects((list) => setCurriculumSubjects(list));
+    const unsubAsg = subscribeToAllActiveSubjectAssignments((list) => setActiveTeacherAssignments(list));
+    return () => {
+      unsubSubj();
+      unsubAsg();
+    };
+  }, []);
+
+  const teacherSubjectsLookup = useMemo(() => {
+    const summaries = buildTeacherWorkloadSummaries(curriculumSubjects, activeTeacherAssignments);
+    const byKey = new Map<string, TeacherWorkloadSubjectItem[]>();
+    for (const s of summaries) {
+      if (s.teacherUid) byKey.set(`uid:${s.teacherUid}`, s.subjects);
+      if (s.teacherEmail) byKey.set(`email:${normalizeEmail(s.teacherEmail)}`, s.subjects);
+    }
+    return byKey;
+  }, [curriculumSubjects, activeTeacherAssignments]);
+
+  const getTeacherManagedSubjects = (user: AdminUser): TeacherWorkloadSubjectItem[] => {
+    if (user.teacherStatus === 'revoked') return [];
+    const uidKey = user.uid ? `uid:${user.uid}` : user.id ? `uid:${user.id}` : '';
+    const emailKey = user.email ? `email:${normalizeEmail(user.email)}` : '';
+    return (uidKey && teacherSubjectsLookup.get(uidKey)) || (emailKey && teacherSubjectsLookup.get(emailKey)) || [];
+  };
 
   const safeUsers = Array.isArray(users)
     ? users.filter((u): u is AdminUser => Boolean(u && typeof u === 'object' && u.id && u.role && (u.status as string) !== 'deleted'))
@@ -95,15 +157,98 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     }
   };
 
+  const isStudentAccount = (u: AdminUser) =>
+    u.role !== 'master_admin' &&
+    u.role !== 'teacher' &&
+    u.teacherStatus !== 'revoked' &&
+    (u.role === 'student' || u.role === 'cr' || u.role === 'gr' || Boolean(u.roles?.includes('student')));
+
+  const legacyStudentsMissingGenderCount = safeUsers.filter(
+    (u) => isStudentAccount(u) && !u.gender
+  ).length;
+
+  const handleBackfillLegacyGender = async () => {
+    setIsBackfillingGender(true);
+    setReconcileFeedback(null);
+    try {
+      const res = await backfillLegacyStudentsGender();
+      if (!res.success) {
+        setReconcileFeedback(res.error || 'Failed to backfill legacy student genders.');
+      } else {
+        setReconcileFeedback(
+          `Legacy student gender backfill complete: updated ${res.updatedUsersCount ?? 0} student profile(s) and ${res.updatedEnrollmentsCount ?? 0} enrollment record(s) to Male.`
+        );
+        if (onRefreshFirebase) {
+          await onRefreshFirebase();
+        }
+      }
+    } catch (err: any) {
+      setReconcileFeedback(err?.message || 'Unable to backfill legacy student genders.');
+    } finally {
+      setIsBackfillingGender(false);
+    }
+  };
+
+  const handleConfirmGenderUpdate = async () => {
+    if (!editingGenderUser) return;
+    const targetUid = String(editingGenderUser.uid || editingGenderUser.id || '').trim();
+    if (!targetUid) {
+      setGenderUpdateError('Account UID missing.');
+      return;
+    }
+    setIsUpdatingGender(true);
+    setGenderUpdateError(null);
+    try {
+      const res = await updateStudentGenderByAdmin(targetUid, pendingGenderValue);
+      if (!res.success) {
+        setGenderUpdateError(res.error || 'Unable to update gender.');
+        return;
+      }
+      onUpdateUser(editingGenderUser.id, { gender: pendingGenderValue });
+      setEditingGenderUser(null);
+      setReconcileFeedback(
+        `Updated ${editingGenderUser.name}'s gender to ${pendingGenderValue === 'female' ? 'Female' : 'Male'}.`
+      );
+      if (onRefreshFirebase) {
+        await onRefreshFirebase();
+      }
+    } catch (err: any) {
+      setGenderUpdateError(err?.message || 'Unable to update gender.');
+    } finally {
+      setIsUpdatingGender(false);
+    }
+  };
+
   // Filtered users
   const filteredUsers = allAvailableUsers.filter((u) => {
     if (!u || !u.role) return false;
     // Role tab filtering
-    if (activeTab === 'students' && u.role !== 'student' && !u.roles?.includes('student') && u.role !== 'cr') return false;
-    if (activeTab === 'teachers' && u.role !== 'teacher' && !u.roles?.includes('teacher')) return false;
-    if (activeTab === 'crs' && u.role !== 'cr' && !u.isCR && !u.roles?.includes('cr')) return false;
+    if (
+      activeTab === 'students' &&
+      (u.teacherStatus === 'revoked' ||
+        (u.role !== 'student' && !u.roles?.includes('student') && u.role !== 'cr' && u.role !== 'gr'))
+    ) {
+      return false;
+    }
+    if (activeTab === 'teachers' && (u.teacherStatus === 'revoked' || (u.role !== 'teacher' && !u.roles?.includes('teacher')))) return false;
+    if (activeTab === 'crs' && !isUserCR(u)) return false;
+    if (activeTab === 'grs' && !isUserGR(u)) return false;
     if (activeTab === 'firebase' && !u.isFirebaseUser && !u.studentId?.startsWith('26SE')) return false;
-    if (activeTab === 'pending' && u.status !== 'pending') return false;
+    if (
+      activeTab === 'pending' &&
+      u.status !== 'pending' &&
+      u.teacherStatus !== 'registration_pending_verification' &&
+      (u.emailVerified || u.role === 'master_admin')
+    ) {
+      return false;
+    }
+
+    // Gender filter (applies strictly to student/CR/GR accounts)
+    if (genderFilter !== 'all') {
+      if (!isStudentAccount(u)) return false;
+      const effectiveGender = normalizeStudentGender(u.gender, 'male');
+      if (effectiveGender !== genderFilter) return false;
+    }
 
     // Search query
     if (searchTerm.trim()) {
@@ -114,7 +259,18 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       const matchFather = u.fatherName?.toLowerCase().includes(q);
       const matchDept = u.department?.toLowerCase().includes(q);
       const matchClass = u.assignedClass?.toLowerCase().includes(q);
-      return matchName || matchEmail || Boolean(matchId) || Boolean(matchFather) || Boolean(matchDept) || Boolean(matchClass);
+      const matchUid = u.uid?.toLowerCase().includes(q);
+      const matchPhone = u.phone?.toLowerCase().includes(q);
+      return (
+        matchName ||
+        matchEmail ||
+        Boolean(matchId) ||
+        Boolean(matchFather) ||
+        Boolean(matchDept) ||
+        Boolean(matchClass) ||
+        Boolean(matchUid) ||
+        Boolean(matchPhone)
+      );
     }
     return true;
   });
@@ -126,7 +282,23 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     setActionMenuUser(null);
   };
 
-  const getRoleBadge = (role: UserRole) => {
+  const getRoleBadge = (role: UserRole, user?: AdminUser) => {
+    if (user?.teacherStatus === 'revoked') {
+      return <span className="px-2.5 py-0.5 bg-red-100 text-red-800 text-[10px] font-bold rounded-full">Revoked Teacher</span>;
+    }
+    if (
+      (role === 'teacher' || user?.role === 'teacher') &&
+      user?.subjectAccessStatus === 'revoked' &&
+      (!user?.assignedSubjects || user.assignedSubjects.length === 0)
+    ) {
+      return <span className="px-2.5 py-0.5 bg-amber-100 text-amber-800 text-[10px] font-bold rounded-full">Teacher · 0 Subjects</span>;
+    }
+    if (user && isUserGR(user)) {
+      return <span className="px-2.5 py-0.5 bg-[#F4EAE3] text-[#493222] text-[10px] font-bold rounded-full">GR</span>;
+    }
+    if (user && isUserCR(user)) {
+      return <span className="px-2.5 py-0.5 bg-[#F0F5FA] text-[#3A7BD5] text-[10px] font-bold rounded-full">CR</span>;
+    }
     switch (role) {
       case 'master_admin':
         return <span className="px-2.5 py-0.5 bg-[#493222] text-[#FFF9F1] text-[10px] font-bold rounded-full">Admin</span>;
@@ -134,6 +306,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         return <span className="px-2.5 py-0.5 bg-[#EAF2E9] text-[#668064] text-[10px] font-bold rounded-full">Teacher</span>;
       case 'cr':
         return <span className="px-2.5 py-0.5 bg-[#F0F5FA] text-[#3A7BD5] text-[10px] font-bold rounded-full">CR</span>;
+      case 'gr':
+        return <span className="px-2.5 py-0.5 bg-[#F4EAE3] text-[#493222] text-[10px] font-bold rounded-full">GR</span>;
       case 'student':
       default:
         return <span className="px-2.5 py-0.5 bg-[#F8F0E5] text-[#806A56] text-[10px] font-bold rounded-full">Student</span>;
@@ -177,6 +351,22 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2 w-full sm:w-auto justify-end flex-wrap">
+          {legacyStudentsMissingGenderCount > 0 && (
+            <button
+              type="button"
+              onClick={handleBackfillLegacyGender}
+              disabled={isBackfillingGender}
+              className="px-3.5 py-2 bg-[#EAF2E9] hover:bg-[#DCEAD9] border border-[#C5DEC3] text-[#2F4F2E] text-xs font-bold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <UserCheck className={`w-3.5 h-3.5 text-[#668064] ${isBackfillingGender ? 'animate-spin' : ''}`} />
+              <span>
+                {isBackfillingGender
+                  ? 'Assigning Legacy Gender...'
+                  : `Assign ${legacyStudentsMissingGenderCount} Legacy Student${legacyStudentsMissingGenderCount === 1 ? '' : 's'} as Male`}
+              </span>
+            </button>
+          )}
+
           {onReconcileAll && (
             <button
               type="button"
@@ -212,21 +402,28 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               <span>Sync Firebase</span>
             </button>
           )}
-          <button
-            type="button"
-            className="px-3.5 py-2 bg-white border border-[#D8C7B4] hover:bg-[#F8F0E5] text-xs font-semibold text-[#493222] rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
+
+          {/* Segmented Gender Filter */}
+          <div
+            className="inline-flex items-center bg-[#F8F0E5] border border-[#E6D8C7] rounded-xl p-0.5 text-xs font-semibold"
+            role="group"
+            aria-label="Filter students by gender"
           >
-            <Filter className="w-3.5 h-3.5" />
-            <span>Filter</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => alert('AWKUM Student Import is connected to Department Registrar Service.')}
-            className="px-4 py-2 bg-[#493222] hover:bg-[#38271C] text-xs font-bold text-[#FFF9F1] rounded-xl flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add / Import</span>
-          </button>
+            {(['all', 'male', 'female'] as const).map((g) => (
+              <button
+                key={g}
+                type="button"
+                onClick={() => setGenderFilter(g)}
+                className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                  genderFilter === g
+                    ? 'bg-[#493222] text-[#FFF9F1]'
+                    : 'text-[#806A56] hover:text-[#38271C]'
+                }`}
+              >
+                {g === 'all' ? 'All Genders' : g === 'male' ? 'Male' : 'Female'}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -263,7 +460,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               : 'bg-[#FFF9F1] text-[#806A56] hover:text-[#38271C] border border-[#E6D8C7]'
           }`}
         >
-          Students ({safeUsers.filter((u) => u.role === 'student' || u.role === 'cr').length})
+          Students ({safeUsers.filter((u) => isStudentAccount(u)).length})
         </button>
         <button
           onClick={() => setActiveTab('firebase')}
@@ -284,7 +481,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               : 'bg-[#FFF9F1] text-[#806A56] hover:text-[#38271C] border border-[#E6D8C7]'
           }`}
         >
-          Teachers ({safeUsers.filter((u) => u.role === 'teacher').length})
+          Teachers ({safeUsers.filter((u) => (u.role === 'teacher' || u.roles?.includes('teacher')) && u.teacherStatus !== 'revoked').length})
         </button>
         <button
           onClick={() => setActiveTab('crs')}
@@ -294,7 +491,17 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               : 'bg-[#FFF9F1] text-[#806A56] hover:text-[#38271C] border border-[#E6D8C7]'
           }`}
         >
-          Class Representatives ({safeUsers.filter((u) => u.role === 'cr' || u.isCR).length})
+          Class Representatives ({safeUsers.filter((u) => isUserCR(u)).length})
+        </button>
+        <button
+          onClick={() => setActiveTab('grs')}
+          className={`px-3.5 py-1.5 rounded-xl transition-colors shrink-0 cursor-pointer ${
+            activeTab === 'grs'
+              ? 'bg-[#493222] text-[#FFF9F1]'
+              : 'bg-[#FFF9F1] text-[#806A56] hover:text-[#38271C] border border-[#E6D8C7]'
+          }`}
+        >
+          Girl Representatives ({safeUsers.filter((u) => isUserGR(u)).length})
         </button>
         <button
           onClick={() => setActiveTab('pending')}
@@ -304,7 +511,17 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               : 'bg-[#FFF9F1] text-[#806A56] hover:text-[#38271C] border border-[#E6D8C7]'
           }`}
         >
-          Pending ({safeUsers.filter((u) => u.status === 'pending').length})
+          Pending (
+          {
+            safeUsers.filter(
+              (u) =>
+                u.role !== 'master_admin' &&
+                (u.status === 'pending' ||
+                  u.teacherStatus === 'registration_pending_verification' ||
+                  !u.emailVerified)
+            ).length
+          }
+          )
         </button>
       </div>
 
@@ -316,17 +533,18 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               <tr>
                 <th className="py-3 px-4 w-12">#</th>
                 <th className="py-3 px-4">Name</th>
-                <th className="py-3 px-4">Email</th>
-                <th className="py-3 px-4">Role</th>
+                <th className="py-3 px-4">Email & Verification</th>
+                <th className="py-3 px-4">Role & Class</th>
                 <th className="py-3 px-4">Status</th>
                 <th className="py-3 px-4">Registered</th>
+                <th className="py-3 px-4">Last Login</th>
                 <th className="py-3 px-4 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E6D8C7]/50 text-[#38271C]">
               {filteredUsers.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-8 text-center text-xs text-[#806A56]">
+                  <td colSpan={8} className="py-8 text-center text-xs text-[#806A56]">
                     No registered users match your search criteria.
                   </td>
                 </tr>
@@ -336,9 +554,22 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                     <td className="py-3.5 px-4 font-semibold text-[#806A56]">{idx + 1}</td>
                     <td className="py-3.5 px-4 font-bold text-[#38271C]">
                       <div className="flex items-center gap-2.5">
-                        <div className="w-7 h-7 rounded-full bg-[#EFE3D3] text-[#493222] flex items-center justify-center font-bold text-[11px] shrink-0">
-                          {user.name.charAt(0)}
-                        </div>
+                        <UserAvatar
+                          name={user.name}
+                          target={{
+                            uid: user.uid,
+                            id: user.id,
+                            email: user.email,
+                            assignedClass: user.assignedClass,
+                            profileImage: user.profileImage ?? null,
+                          }}
+                          viewer={viewer || { role: 'master_admin', email: 'hasnainbuilds724656@gmail.com' }}
+                          portalContext="admin_portal"
+                          fallbackAvatarUrl={user.avatarUrl}
+                          size="xs"
+                          shape="circle"
+                          tone="warm"
+                        />
                         <div>
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span>{user.name}</span>
@@ -348,28 +579,82 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                               </span>
                             )}
                           </div>
-                          <div className="flex items-center gap-1.5 mt-0.5">
+                          <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
                             {user.studentId && (
                               <span className="text-[10px] text-[#493222] font-mono bg-[#EFE3D3] px-1 rounded">
                                 {user.studentId}
                               </span>
                             )}
-                            {user.isFirebaseUser && (
-                              <span className="text-[9px] text-[#668064] font-bold bg-[#EAF2E9] px-1.5 rounded-full flex items-center gap-0.5">
-                                <Database className="w-2.5 h-2.5" />
-                                <span>Firebase</span>
+                            {isStudentAccount(user) && (
+                              <span className="text-[10px] text-[#806A56] font-semibold">
+                                · {normalizeStudentGender(user.gender, 'male') === 'female' ? 'Female' : 'Male'}
+                                {!user.gender ? ' (Legacy)' : ''}
+                              </span>
+                            )}
+                            {user.phone && (
+                              <span className="text-[10px] text-[#806A56] font-normal">
+                                {user.phone}
                               </span>
                             )}
                           </div>
                         </div>
                       </div>
                     </td>
-                    <td className="py-3.5 px-4 text-[#493222] font-mono text-[11px]">
-                      {user.email}
+                    <td className="py-3.5 px-4">
+                      <div className="text-[#493222] font-mono text-[11px]">{user.email}</div>
+                      <div className="mt-1">
+                        {user.emailVerified || user.role === 'master_admin' ? (
+                          <span className="px-2 py-0.5 bg-[#EAF2E9] text-[#668064] text-[9px] font-bold rounded-full">
+                            Verified
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 bg-amber-100 text-amber-800 text-[9px] font-bold rounded-full">
+                            Pending Verification
+                          </span>
+                        )}
+                      </div>
                     </td>
-                    <td className="py-3.5 px-4">{getRoleBadge(user.role)}</td>
+                    <td className="py-3.5 px-4">
+                      <div>{getRoleBadge(user.role, user)}</div>
+                      {(() => {
+                        const managed = getTeacherManagedSubjects(user);
+                        if (managed.length > 0) {
+                          return (
+                            <div className="mt-1 space-y-0.5 max-w-[240px]">
+                              <div className="text-[10px] font-bold text-[#2F4F2E]">
+                                Manages {managed.length} {managed.length === 1 ? 'subject' : 'subjects'}
+                              </div>
+                              <div className="text-[10px] text-[#806A56] truncate" title={managed.map((m) => `${m.subjectName} (${formatTeacherClassSectionBadge(m)})`).join(', ')}>
+                                {managed
+                                  .slice(0, 2)
+                                  .map((m) => `${m.subjectName} (${formatTeacherClassSectionBadge(m)})`)
+                                  .join(', ')}
+                                {managed.length > 2 ? ` +${managed.length - 2} more` : ''}
+                              </div>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div className="text-[10px] text-[#806A56] mt-1">
+                            {user.assignedClass || user.department || 'Unassigned'}
+                          </div>
+                        );
+                      })()}
+                    </td>
                     <td className="py-3.5 px-4">{getStatusBadge(user.status)}</td>
-                    <td className="py-3.5 px-4 text-[#806A56]">{user.registeredDate}</td>
+                    <td className="py-3.5 px-4 text-[#806A56] whitespace-nowrap">{user.registeredDate}</td>
+                    <td className="py-3.5 px-4 whitespace-nowrap">
+                      {user.lastLogin ? (
+                        <div>
+                          <div className="font-semibold text-[#38271C]">{user.lastLogin}</div>
+                          <div className="text-[10px] text-[#806A56]">
+                            {user.loginCount || 1} {(user.loginCount || 1) === 1 ? 'login' : 'logins'}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-[#806A56] italic">Never</span>
+                      )}
+                    </td>
                     <td className="py-3.5 px-4 text-right relative">
                       <button
                         onClick={() => setActionMenuUser(actionMenuUser === user.id ? null : user.id)}
@@ -417,10 +702,38 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                                 <span>Appoint Class CR</span>
                               </button>
                             )}
+                            {onNavigateToGRAssignments && (
+                              <button
+                                onClick={() => {
+                                  onNavigateToGRAssignments();
+                                  setActionMenuUser(null);
+                                }}
+                                className="w-full px-3.5 py-1.5 text-xs text-[#38271C] hover:bg-[#F3E9DD] flex items-center gap-2 cursor-pointer"
+                              >
+                                <UserCheck className="w-3.5 h-3.5 text-[#493222]" />
+                                <span>Appoint Section GR</span>
+                              </button>
+                            )}
+                            {isStudentAccount(user) && (
+                              <button
+                                onClick={() => {
+                                  setEditingGenderUser(user);
+                                  setPendingGenderValue(normalizeStudentGender(user.gender, 'male'));
+                                  setGenderUpdateError(null);
+                                  setActionMenuUser(null);
+                                }}
+                                className="w-full px-3.5 py-1.5 text-xs text-[#38271C] hover:bg-[#F3E9DD] flex items-center gap-2 cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5 text-[#668064]" />
+                                <span>Edit Student Gender</span>
+                              </button>
+                            )}
                           </div>
 
                           {/* Distinct Operation A: Revoke Role (Preserves Firebase Auth Account) */}
-                          {user.role !== 'master_admin' && (user.role === 'teacher' || user.roles?.includes('teacher') || user.role === 'cr' || user.isCR) && (
+                          {user.role !== 'master_admin' &&
+                            user.teacherStatus !== 'revoked' &&
+                            (user.role === 'teacher' || user.roles?.includes('teacher') || isUserCR(user) || isUserGR(user)) && (
                             <div className="py-1">
                               {(user.role === 'teacher' || user.roles?.includes('teacher')) && (
                                 <button
@@ -434,7 +747,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                                   <span>Revoke Faculty Role</span>
                                 </button>
                               )}
-                              {(user.role === 'cr' || user.isCR) && user.role !== 'teacher' && (
+                              {isUserCR(user) && user.role !== 'teacher' && (
                                 <button
                                   onClick={() => {
                                     setRevokeConfirmUser({ user, role: 'cr' });
@@ -444,6 +757,18 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                                 >
                                   <UserMinus className="w-3.5 h-3.5 text-[#3A7BD5]" />
                                   <span>Revoke CR Privileges</span>
+                                </button>
+                              )}
+                              {isUserGR(user) && user.role !== 'teacher' && (
+                                <button
+                                  onClick={() => {
+                                    setRevokeConfirmUser({ user, role: 'gr' });
+                                    setActionMenuUser(null);
+                                  }}
+                                  className="w-full px-3.5 py-1.5 text-xs text-[#493222] hover:bg-[#F8F0E5] flex items-center gap-2 cursor-pointer font-medium"
+                                >
+                                  <UserMinus className="w-3.5 h-3.5 text-[#493222]" />
+                                  <span>Revoke GR Privileges</span>
                                 </button>
                               )}
                             </div>
@@ -562,35 +887,134 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
             </div>
 
             <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-full bg-[#493222] text-[#FFF9F1] flex items-center justify-center font-bold text-lg">
-                {selectedUser.name.charAt(0)}
-              </div>
+              <UserAvatar
+                name={selectedUser.name}
+                target={{
+                  uid: selectedUser.uid,
+                  id: selectedUser.id,
+                  email: selectedUser.email,
+                  assignedClass: selectedUser.assignedClass,
+                  profileImage: selectedUser.profileImage ?? null,
+                }}
+                viewer={viewer || { role: 'master_admin', email: 'hasnainbuilds724656@gmail.com' }}
+                portalContext="admin_portal"
+                fallbackAvatarUrl={selectedUser.avatarUrl}
+                size="md"
+                shape="circle"
+                tone="dark"
+                className="w-12 h-12"
+              />
               <div>
                 <h4 className="font-bold text-sm text-[#38271C]">{selectedUser.name}</h4>
                 <p className="text-xs text-[#806A56]">{selectedUser.email}</p>
                 <div className="flex items-center gap-2 mt-1">
-                  {getRoleBadge(selectedUser.role)}
+                  {getRoleBadge(selectedUser.role, selectedUser)}
                   {getStatusBadge(selectedUser.status)}
                 </div>
               </div>
             </div>
 
             <div className="p-3 bg-white border border-[#E6D8C7] rounded-xl space-y-2 text-xs">
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
+                <span className="text-[#806A56]">Firebase UID:</span>
+                <span className="font-mono text-[11px] text-[#38271C] break-all text-right">
+                  {selectedUser.uid || selectedUser.id}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
                 <span className="text-[#806A56]">Student / Employee ID:</span>
                 <span className="font-semibold text-[#38271C]">{selectedUser.studentId || 'N/A'}</span>
               </div>
-              <div className="flex justify-between">
+              {selectedUser.fatherName && (
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#806A56]">Father / Guardian Name:</span>
+                  <span className="font-semibold text-[#38271C]">{selectedUser.fatherName}</span>
+                </div>
+              )}
+              <div className="flex justify-between gap-2">
+                <span className="text-[#806A56]">Phone / Contact:</span>
+                <span className="font-semibold text-[#38271C]">{selectedUser.phone || 'Not provided'}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#806A56]">Email Verification:</span>
+                <span
+                  className={`font-bold ${
+                    selectedUser.emailVerified || selectedUser.role === 'master_admin'
+                      ? 'text-[#668064]'
+                      : 'text-amber-700'
+                  }`}
+                >
+                  {selectedUser.emailVerified || selectedUser.role === 'master_admin' ? 'Verified' : 'Pending Verification'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
                 <span className="text-[#806A56]">Department:</span>
                 <span className="font-semibold text-[#38271C]">{selectedUser.department || 'Computer Science'}</span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span className="text-[#806A56]">Assigned Section / Class:</span>
                 <span className="font-semibold text-[#38271C]">{selectedUser.assignedClass || 'None'}</span>
               </div>
-              <div className="flex justify-between">
+              {(() => {
+                const managed = getTeacherManagedSubjects(selectedUser);
+                if (managed.length > 0) {
+                  return (
+                    <div className="space-y-1.5 pt-1 border-t border-[#E6D8C7]/60">
+                      <div className="flex justify-between gap-2">
+                        <span className="text-[#806A56]">Managed Subjects:</span>
+                        <span className="font-bold text-[#2F4F2E]">
+                          {managed.length} {managed.length === 1 ? 'Subject' : 'Subjects'}
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        {managed.map((m) => (
+                          <div
+                            key={m.subjectId}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#F8F0E5] border border-[#E6D8C7] flex items-center justify-between gap-2"
+                          >
+                            <span className="font-semibold text-[#38271C] truncate">
+                              {m.subjectName}
+                              {m.subjectCode ? (
+                                <span className="font-mono text-[10px] text-[#806A56] ml-1">({m.subjectCode})</span>
+                              ) : null}
+                            </span>
+                            <span className="text-[10px] font-bold text-[#493222] whitespace-nowrap shrink-0">
+                              {formatTeacherClassSectionBadge(m)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                }
+                if (selectedUser.assignedSubjects && selectedUser.assignedSubjects.length > 0) {
+                  return (
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#806A56]">Assigned Subjects:</span>
+                      <span className="font-semibold text-[#38271C] text-right">
+                        {selectedUser.assignedSubjects.join(', ')}
+                      </span>
+                    </div>
+                  );
+                }
+                return null;
+              })()}
+              <div className="flex justify-between gap-2 border-t border-[#E6D8C7]/60 pt-2">
                 <span className="text-[#806A56]">Registered Date:</span>
                 <span className="font-semibold text-[#38271C]">{selectedUser.registeredDate}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#806A56]">Last Login:</span>
+                <span className="font-semibold text-[#38271C]">
+                  {selectedUser.lastLogin || 'Not logged in yet'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#806A56]">Total Logins / Method:</span>
+                <span className="font-semibold text-[#38271C]">
+                  {selectedUser.loginCount || 0}
+                  {selectedUser.lastLoginMethod ? ` (${selectedUser.lastLoginMethod})` : ''}
+                </span>
               </div>
             </div>
 
@@ -614,7 +1038,13 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               </div>
               <div>
                 <h3 className="text-base font-bold text-[#38271C]">
-                  Revoke {revokeConfirmUser.role === 'teacher' ? 'Faculty Assignment' : 'CR Privileges'}?
+                  {revokeConfirmUser.role === 'teacher'
+                    ? revokeConfirmUser.subject
+                      ? 'Revoke Subject Assignment?'
+                      : 'Revoke Entire Teacher Role?'
+                    : revokeConfirmUser.role === 'gr'
+                      ? 'Revoke GR Privileges?'
+                      : 'Revoke CR Privileges?'}
                 </h3>
                 <p className="text-xs text-[#806A56]">
                   Role Revocation preserves the user's underlying account and identity.
@@ -639,18 +1069,32 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               )}
             </div>
 
+            {revokeRoleError && (
+              <div className="p-3 bg-[#FDE8E4] border border-[#C84B31]/40 rounded-xl text-xs font-semibold text-[#A73B24]">
+                {revokeRoleError}
+              </div>
+            )}
+
             <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl space-y-1.5 text-[11px] text-amber-900 leading-relaxed">
               <p className="font-bold flex items-center gap-1.5">
                 <ShieldCheck className="w-3.5 h-3.5 text-amber-700" />
                 <span>Account Preservation Guarantees:</span>
               </p>
               <ul className="list-disc pl-4 space-y-1 text-amber-800">
-                <li>The user's Firebase Authentication account remains active.</li>
-                <li>The user retains their Student Portal access and student identity.</li>
+                <li>The user's Firebase Authentication account and historical records remain preserved.</li>
                 {revokeConfirmUser.role === 'teacher' ? (
-                  <li>Occupied subject(s) will be vacated and marked Unassigned, while all lecture files, assignments, student submissions, and attendance history remain 100% intact.</li>
+                  <>
+                    <li>Both Teacher Portal and Student Portal access are disabled — on sign-in, this user will see the Teacher Access Revoked screen.</li>
+                    <li>Occupied subject(s) will be vacated and marked Unassigned, while all lecture files, assignments, student submissions, and attendance history remain 100% intact.</li>
+                  </>
                 ) : (
-                  <li>CR privileges for {revokeConfirmUser.user.assignedClass || 'their class'} will be revoked.</li>
+                  <>
+                    <li>The user retains their Student Portal access and student identity.</li>
+                    <li>
+                      {revokeConfirmUser.role === 'gr' ? 'GR' : 'CR'} privileges for{' '}
+                      {revokeConfirmUser.user.assignedClass || 'their class'} will be revoked.
+                    </li>
+                  </>
                 )}
               </ul>
             </div>
@@ -658,22 +1102,35 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
             <div className="flex items-center gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setRevokeConfirmUser(null)}
-                className="flex-1 py-2.5 bg-white border border-[#E6D8C7] text-xs font-semibold text-[#806A56] rounded-xl hover:bg-[#F8F0E5] cursor-pointer"
+                disabled={isRevokingRole}
+                onClick={() => {
+                  setRevokeConfirmUser(null);
+                  setRevokeRoleError(null);
+                }}
+                className="flex-1 py-2.5 bg-white border border-[#E6D8C7] text-xs font-semibold text-[#806A56] rounded-xl hover:bg-[#F8F0E5] cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isRevokingRole}
                 onClick={async () => {
-                  if (onRevokeRole) {
-                    await onRevokeRole(revokeConfirmUser.user, revokeConfirmUser.role, revokeConfirmUser.subject);
+                  setRevokeRoleError(null);
+                  setIsRevokingRole(true);
+                  try {
+                    if (onRevokeRole) {
+                      await onRevokeRole(revokeConfirmUser.user, revokeConfirmUser.role, revokeConfirmUser.subject);
+                    }
+                    setRevokeConfirmUser(null);
+                  } catch (err: any) {
+                    setRevokeRoleError(err?.message || 'Failed to execute role revocation.');
+                  } finally {
+                    setIsRevokingRole(false);
                   }
-                  setRevokeConfirmUser(null);
                 }}
-                className="flex-1 py-2.5 text-xs font-bold rounded-xl text-white bg-amber-700 hover:bg-amber-800 shadow-xs cursor-pointer"
+                className="flex-1 py-2.5 text-xs font-bold rounded-xl text-white bg-amber-700 hover:bg-amber-800 shadow-xs cursor-pointer disabled:opacity-50"
               >
-                Confirm Revoke
+                {isRevokingRole ? 'Revoking...' : 'Confirm Revoke'}
               </button>
             </div>
           </div>
@@ -783,6 +1240,73 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                     <span>Confirm Permanent Deletion</span>
                   </>
                 )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Guarded Edit Student Gender Modal */}
+      {editingGenderUser && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-[#E6D8C7]">
+              <h3 className="text-sm font-bold text-[#38271C]">Edit Student Gender</h3>
+              <button
+                type="button"
+                onClick={() => !isUpdatingGender && setEditingGenderUser(null)}
+                className="p-1 text-[#806A56] hover:text-[#38271C] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="text-xs space-y-1">
+              <div className="font-bold text-[#38271C]">{editingGenderUser.name}</div>
+              <div className="font-mono text-[11px] text-[#806A56]">{editingGenderUser.email}</div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="admin-edit-gender" className="text-xs font-bold text-[#38271C] block">
+                Student Gender
+              </label>
+              <select
+                id="admin-edit-gender"
+                value={pendingGenderValue}
+                onChange={(e) => setPendingGenderValue(e.target.value as StudentGender)}
+                disabled={isUpdatingGender}
+                className="w-full px-3 py-2.5 bg-white border border-[#D8C7B4] rounded-xl text-xs font-semibold text-[#38271C] focus:outline-none focus:ring-2 focus:ring-[#493222]"
+              >
+                <option value="male">Male</option>
+                <option value="female">Female</option>
+              </select>
+              <p className="text-[11px] text-[#806A56]">
+                If this student is currently an active CR or GR, revoke their representative role first before changing gender.
+              </p>
+            </div>
+
+            {genderUpdateError && (
+              <div className="p-3 bg-[#FDE8E4] border border-[#C84B31]/40 rounded-xl text-xs font-semibold text-[#A73B24]">
+                {genderUpdateError}
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 pt-2">
+              <button
+                type="button"
+                disabled={isUpdatingGender}
+                onClick={() => setEditingGenderUser(null)}
+                className="flex-1 py-2.5 bg-white border border-[#E6D8C7] text-xs font-semibold text-[#806A56] rounded-xl hover:bg-[#F8F0E5] cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isUpdatingGender}
+                onClick={handleConfirmGenderUpdate}
+                className="flex-1 py-2.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50"
+              >
+                {isUpdatingGender ? 'Saving...' : 'Save Gender'}
               </button>
             </div>
           </div>

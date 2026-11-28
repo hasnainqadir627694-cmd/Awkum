@@ -12,6 +12,8 @@ import {
 } from 'lucide-react';
 import { AssignmentItem, SubjectInfo } from '../../data/portalData';
 import { VoiceInstructionPlayer } from '../common/VoiceInstructionPlayer';
+import { doesStudentContentMatchSubject } from '../../lib/multiSubjectTeachingPolicy';
+import { isPhysicalAssignment } from '../../lib/assignmentSubmissionPolicy';
 
 interface AssignmentsScreenProps {
   assignments: AssignmentItem[];
@@ -58,8 +60,7 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
     const targetSubj = subjects.find((s) => s.id === selectedSubjectId);
     const matchesSubject =
       selectedSubjectId === 'all' ||
-      item.subjectId === selectedSubjectId ||
-      (targetSubj && (item.subjectName === targetSubj.name || (item as any).subject === targetSubj.name));
+      (targetSubj ? doesStudentContentMatchSubject(item, targetSubj) : item.subjectId === selectedSubjectId);
 
     if (!matchesSubject) return false;
 
@@ -82,8 +83,15 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
   const overdueCount = assignments.filter((a) => getComputedStatus(a) === 'overdue').length;
 
   const formatDeadlineRemaining = (item: AssignmentItem) => {
+    const isPhysical = isPhysicalAssignment(item);
+    if (item.status === 'graded') {
+      if (isPhysical && item.autoZeroed && !item.submittedPhysically) {
+        return `0 / ${item.totalMarks} · Not Submitted`;
+      }
+      return `Graded: ${item.grade ?? 0} / ${item.totalMarks}`;
+    }
     if (item.status === 'submitted') return 'Submitted';
-    if (item.status === 'graded') return `Graded: ${item.grade ?? ''}`;
+    if (isPhysical) return 'Hardcopy · Pending Grading';
 
     let targetDateEpoch = 0;
     if (item.deadlineAt) {
@@ -109,12 +117,12 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
   };
 
   return (
-    <div className="space-y-4 pb-20">
+    <div className="space-y-4 pb-20 lg:pb-8">
       {/* Title & Overview */}
       <div className="flex items-center justify-between pt-1">
         <div>
-          <h2 className="text-xl font-extrabold tracking-tight text-[#38271C]">
-            Assignments & Tasks
+          <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#38271C]">
+            Assignments &amp; Tasks
           </h2>
           <p className="text-xs font-medium text-[#806A56] mt-0.5">
             Course problem sets, homework, voice guidelines, and submissions
@@ -154,7 +162,7 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
               : 'text-[#806A56] hover:text-[#38271C]'
           }`}
         >
-          <span>Submitted</span>
+          <span>Submitted / Graded</span>
           <span
             className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
               statusFilter === 'submitted'
@@ -230,7 +238,7 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
       </div>
 
       {/* Assignment Cards List */}
-      <div className="space-y-3">
+      <div className="space-y-3 md:space-y-0 md:grid md:grid-cols-2 md:gap-4">
         {filteredAssignments.length === 0 ? (
           <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-8 text-center space-y-2">
             <CheckCircle2 className="w-8 h-8 text-[#668064] mx-auto opacity-70" />
@@ -249,9 +257,11 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
           </div>
         ) : (
           filteredAssignments.map((asg) => {
+            const isPhysical = isPhysicalAssignment(asg);
             const isClosed = asg.status === 'closed' || (isAssignmentOverdue(asg) && !asg.allowLate);
             const isSubmitted = asg.status === 'submitted';
             const isGraded = asg.status === 'graded';
+            const isAutoZero = isPhysical && isGraded && Boolean(asg.autoZeroed) && !asg.submittedPhysically;
             const remainingLabel = formatDeadlineRemaining(asg);
 
             return (
@@ -271,6 +281,11 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
                       <span className="text-xs text-[#806A56] font-medium truncate">
                         {asg.teacher}
                       </span>
+                      {isPhysical && (
+                        <span className="text-[10px] font-bold uppercase px-2 py-0.5 bg-[#493222] text-[#FFF9F1] rounded-md">
+                          Physical / Hardcopy
+                        </span>
+                      )}
                     </div>
 
                     {/* Bold Assignment Title */}
@@ -279,24 +294,36 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
                     </h3>
                   </div>
 
-                  {/* Dynamic Status Pill */}
+                  {/* Dynamic Status Badge */}
                   <div className="shrink-0">
                     {isGraded ? (
-                      <span className="text-[10px] font-bold text-[#493222] bg-[#EFE3D3] border border-[#D8C7B4] px-2.5 py-1 rounded-full">
-                        Graded: {asg.grade}
+                      <span
+                        className={`text-[10px] font-bold px-2.5 py-1 rounded-md border font-mono tabular-nums ${
+                          isAutoZero
+                            ? 'text-[#C84B31] bg-[#FDE8E4] border-[#F5C2B8]'
+                            : 'text-[#446342] bg-[#EAF2E9] border-[#C5DCC3]'
+                        }`}
+                      >
+                        {isAutoZero
+                          ? `0 / ${asg.totalMarks} · Not Submitted`
+                          : `Marks: ${asg.grade} / ${asg.totalMarks}`}
                       </span>
                     ) : isSubmitted ? (
-                      <span className="text-[10px] font-bold text-[#668064] bg-[#EAF2E9] border border-[#C5DEC3] px-2.5 py-1 rounded-full flex items-center gap-1">
+                      <span className="text-[10px] font-bold text-[#668064] bg-[#EAF2E9] border border-[#C5DEC3] px-2.5 py-1 rounded-md flex items-center gap-1">
                         <CheckCircle2 className="w-3 h-3" />
                         <span>Submitted</span>
                       </span>
+                    ) : isPhysical ? (
+                      <span className="text-[10px] font-bold text-[#493222] bg-[#EFE3D3] border border-[#D8C7B4] px-2.5 py-1 rounded-md">
+                        Hardcopy · Pending Marks
+                      </span>
                     ) : isClosed ? (
-                      <span className="text-[10px] font-bold text-[#C84B31] bg-[#FDE8E4] border border-[#F5C2B8] px-2.5 py-1 rounded-full flex items-center gap-1">
+                      <span className="text-[10px] font-bold text-[#C84B31] bg-[#FDE8E4] border border-[#F5C2B8] px-2.5 py-1 rounded-md flex items-center gap-1">
                         <Lock className="w-3 h-3" />
                         <span>Closed</span>
                       </span>
                     ) : (
-                      <span className="text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-200 px-2.5 py-1 rounded-full">
+                      <span className="text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-200 px-2.5 py-1 rounded-md">
                         {remainingLabel}
                       </span>
                     )}
@@ -323,31 +350,48 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
                 )}
 
                 {/* 4. Attached Teacher Reference File (if present) */}
-                {asg.attachedFileName && (
-                  <div
-                    onClick={(e) => {
-                      if (asg.attachedFileUrl) {
-                        e.stopPropagation();
-                        window.open(asg.attachedFileUrl, '_blank', 'noopener,noreferrer');
-                      }
-                    }}
-                    className="p-2.5 bg-white border border-[#E6D8C7] rounded-xl flex items-center justify-between text-xs text-[#493222] hover:bg-[#F8F0E5] transition-colors"
-                  >
-                    <div className="flex items-center gap-2 truncate font-semibold">
-                      <Paperclip className="w-3.5 h-3.5 text-[#806A56] shrink-0" />
-                      <span className="truncate">{asg.attachedFileName}</span>
-                      {asg.attachedFileSize && (
-                        <span className="text-[10px] text-[#806A56]">({asg.attachedFileSize})</span>
-                      )}
-                    </div>
-                    {asg.attachedFileUrl && (
+                {asg.attachedFileName && (() => {
+                  const safeAttachmentHref = (() => {
+                    if (!asg.attachedFileUrl) return null;
+                    try {
+                      const parsed = new URL(asg.attachedFileUrl);
+                      return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null;
+                    } catch {
+                      return null;
+                    }
+                  })();
+                  return safeAttachmentHref ? (
+                    <a
+                      href={safeAttachmentHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => e.stopPropagation()}
+                      className="p-2.5 bg-white border border-[#E6D8C7] rounded-xl flex items-center justify-between text-xs text-[#493222] hover:bg-[#F8F0E5] transition-colors"
+                    >
+                      <div className="flex items-center gap-2 truncate font-semibold">
+                        <Paperclip className="w-3.5 h-3.5 text-[#806A56] shrink-0" />
+                        <span className="truncate">{asg.attachedFileName}</span>
+                        {asg.attachedFileSize && (
+                          <span className="text-[10px] text-[#806A56]">({asg.attachedFileSize})</span>
+                        )}
+                      </div>
                       <span className="text-[11px] font-bold text-[#493222] flex items-center gap-1 shrink-0 ml-2">
                         <Download className="w-3 h-3" />
                         <span>Open</span>
                       </span>
-                    )}
-                  </div>
-                )}
+                    </a>
+                  ) : (
+                    <div className="p-2.5 bg-white border border-[#E6D8C7] rounded-xl flex items-center justify-between text-xs text-[#493222]">
+                      <div className="flex items-center gap-2 truncate font-semibold">
+                        <Paperclip className="w-3.5 h-3.5 text-[#806A56] shrink-0" />
+                        <span className="truncate">{asg.attachedFileName}</span>
+                        {asg.attachedFileSize && (
+                          <span className="text-[10px] text-[#806A56]">({asg.attachedFileSize})</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* 5. Card Footer: Deadline, Marks & Clear Primary Action */}
                 <div className="flex items-center justify-between text-xs text-[#806A56] pt-2.5 border-t border-[#E6D8C7]">
@@ -365,7 +409,11 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
                   <div className="flex items-center gap-1 font-bold text-xs text-[#493222] group-hover:translate-x-0.5 transition-transform shrink-0">
                     <span>
                       {isGraded
-                        ? 'View Score & Feedback'
+                        ? isPhysical
+                          ? 'View Published Marks'
+                          : 'View Score & Feedback'
+                        : isPhysical
+                        ? 'Hardcopy Details'
                         : isSubmitted
                         ? 'View Submission'
                         : isClosed

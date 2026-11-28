@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   FileText,
   Plus,
@@ -18,6 +18,7 @@ import {
   UploadCloud,
   FileCheck2,
   HelpCircle,
+  Lock,
 } from 'lucide-react';
 import { SubjectConfig, AdminUser } from '../../data/adminData';
 import { AssignmentItem } from '../../data/portalData';
@@ -29,6 +30,8 @@ import {
 import { VoiceRecorder } from './VoiceRecorder';
 import { VoiceInstructionPlayer } from '../common/VoiceInstructionPlayer';
 import { uploadToCloudinary, fileToDataUrl } from '../../lib/cloudinary';
+import { formatTeacherClassSectionBadge } from '../../lib/multiSubjectTeachingPolicy';
+import { isPhysicalAssignment } from '../../lib/assignmentSubmissionPolicy';
 
 interface TeacherAssignmentsViewProps {
   selectedSubject: SubjectConfig;
@@ -59,6 +62,8 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
   const [dueTime, setDueTime] = useState('23:59');
   const [totalMarks, setTotalMarks] = useState<number>(10);
   const [allowLate, setAllowLate] = useState(false);
+  const [allowOnlineSubmission, setAllowOnlineSubmission] = useState(true);
+  const [physicalInstructions, setPhysicalInstructions] = useState('');
 
   // Attachment state
   const [attachedFile, setAttachedFile] = useState<File | null>(null);
@@ -80,6 +85,20 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
   // Action status on existing assignments
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const [assignmentToDelete, setAssignmentToDelete] = useState<AssignmentItem | null>(null);
+
+  // Clear stale feedback on open and dismiss cleanly on Escape when not actively publishing
+  useEffect(() => {
+    if (!isOpenCreateModal) return;
+    setModalError('');
+    setModalSuccess('');
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isPublishing) {
+        onCloseCreateModal();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isOpenCreateModal, isPublishing, onCloseCreateModal]);
 
   const filteredAssignments = assignments.filter((asg) => {
     if (activeTab === 'Active' && asg.status === 'closed') return false;
@@ -173,13 +192,22 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
       const res = await createTeacherAssignment({
         subjectId: selectedSubject.id,
         subjectName: selectedSubject.name,
+        subjectCode: selectedSubject.code || undefined,
+        assignmentId: selectedSubject.assignmentId || undefined,
+        classId: selectedSubject.classId || undefined,
+        className: selectedSubject.className || undefined,
+        sectionId: selectedSubject.sectionId || undefined,
+        sectionName: selectedSubject.sectionName || undefined,
         title: title.trim(),
         description: description.trim(),
         dueDate,
         dueTime: formattedDueTime,
         deadlineAt: computedDeadlineAt,
         totalMarks: Number(totalMarks) || 10,
-        allowLate,
+        allowLate: allowOnlineSubmission ? allowLate : false,
+        submissionMode: allowOnlineSubmission ? 'online' : 'physical',
+        allowOnlineSubmission,
+        physicalInstructions: !allowOnlineSubmission ? physicalInstructions.trim() || undefined : undefined,
         attachedFile,
         voiceInstructionUrl: uploadedVoiceUrl || undefined,
         voiceInstructionDuration: voiceDuration > 0 ? voiceDuration : undefined,
@@ -187,7 +215,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
         teacherEmail: teacher.email,
         teacherName: teacher.name,
         teacherUid: teacher.uid,
-        targetClass: selectedSubject.assignedClass || 'BSSE 1A',
+        targetClass: selectedSubject.assignedClass || formatTeacherClassSectionBadge(selectedSubject),
       });
 
       setIsPublishing(false);
@@ -203,6 +231,9 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
         setDescription('');
         setDueDate('');
         setDueTime('23:59');
+        setAllowOnlineSubmission(true);
+        setPhysicalInstructions('');
+        setAllowLate(false);
         setAttachedFile(null);
         setVoiceBlob(null);
         setVoiceDuration(0);
@@ -210,7 +241,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
         setShowStudentPreview(false);
         setModalSuccess('');
         onCloseCreateModal();
-      }, 1400);
+      }, 700);
     } catch (err: any) {
       setIsPublishing(false);
       setModalError(err?.message || 'Error occurred while publishing assignment.');
@@ -248,15 +279,13 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <div className="flex items-center gap-2 mb-1">
+            <div className="flex items-center gap-2 mb-1 flex-wrap">
               <span className="px-2.5 py-0.5 bg-[#493222] text-[#FFF9F1] font-mono text-[11px] font-bold rounded-lg">
                 {selectedSubject.code || 'COURSE'}
               </span>
-              {selectedSubject.assignedClass && (
-                <span className="px-2.5 py-0.5 bg-[#EADBCC] text-[#493222] text-[11px] font-bold rounded-lg">
-                  {selectedSubject.assignedClass}
-                </span>
-              )}
+              <span className="px-2.5 py-0.5 bg-[#EFE3D3] text-[#493222] text-[11px] font-extrabold rounded-lg border border-[#D8C7B4]">
+                {formatTeacherClassSectionBadge(selectedSubject)}
+              </span>
             </div>
             <h1 className="text-xl font-extrabold text-[#38271C]">
               Course Assignments — {selectedSubject.name}
@@ -358,6 +387,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
         <div className="space-y-3">
           {filteredAssignments.map((asg) => {
             const isClosed = asg.status === 'closed';
+            const isPhysical = isPhysicalAssignment(asg);
 
             return (
               <div
@@ -368,7 +398,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span
-                      className={`px-2.5 py-0.5 text-[10px] font-bold uppercase rounded-full ${
+                      className={`px-2.5 py-0.5 text-[10px] font-bold uppercase rounded-md ${
                         isClosed
                           ? 'bg-[#FDE8E4] text-[#C84B31] border border-[#F5C2B8]'
                           : 'bg-[#EAF2E9] text-[#668064] border border-[#C5DCC3]'
@@ -376,18 +406,32 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                     >
                       {isClosed ? 'Closed' : 'Active'}
                     </span>
+                    <span
+                      className={`px-2.5 py-0.5 text-[10px] font-bold uppercase rounded-md border ${
+                        isPhysical
+                          ? 'bg-[#493222] text-[#FFF9F1] border-[#493222]'
+                          : 'bg-white text-[#493222] border-[#D8C7B4]'
+                      }`}
+                    >
+                      {isPhysical ? 'Physical / Hardcopy Only' : 'Online Submissions Allowed'}
+                    </span>
+                    {isPhysical && asg.resultsFinalized && (
+                      <span className="px-2.5 py-0.5 text-[10px] font-bold uppercase rounded-md bg-[#EAF2E9] text-[#446342] border border-[#C5DCC3]">
+                        Results Published
+                      </span>
+                    )}
                     <span className="text-xs font-semibold text-[#806A56] flex items-center gap-1">
                       <Calendar className="w-3.5 h-3.5 text-[#493222]" />
                       Due: {asg.dueDate} {asg.dueTime ? `(${asg.dueTime})` : ''}
                     </span>
-                    {asg.allowLate && (
+                    {!isPhysical && asg.allowLate && (
                       <span className="text-[10px] font-bold text-amber-700 bg-amber-100 px-2 py-0.5 rounded-md">
                         Late Accepted
                       </span>
                     )}
                   </div>
 
-                  <span className="text-xs font-bold text-[#493222] bg-[#EFE3D3] px-2.5 py-1 rounded-xl self-start sm:self-auto">
+                  <span className="text-xs font-bold text-[#493222] bg-[#EFE3D3] px-2.5 py-1 rounded-xl self-start sm:self-auto font-mono tabular-nums">
                     {asg.totalMarks || 10} Total Marks
                   </span>
                 </div>
@@ -443,7 +487,13 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                 <div className="flex items-center justify-between pt-2.5 border-t border-[#E6D8C7] flex-wrap gap-2">
                   <div className="flex items-center gap-2 text-xs text-[#806A56]">
                     <Users className="w-4 h-4 text-[#493222]" />
-                    <span>Review Submissions Queue</span>
+                    <span>
+                      {isPhysical
+                        ? asg.resultsFinalized
+                          ? 'Physical Marks Finalized — Edit or Export PDF / PNG'
+                          : 'Teacher-Controlled Physical Marks Sheet'
+                        : 'Review Submissions Queue'}
+                    </span>
                   </div>
 
                   <div className="flex items-center gap-2">
@@ -476,7 +526,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                       onClick={() => onSelectAssignmentForSubmissions(asg)}
                       className="px-4 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl transition-all shadow-2xs flex items-center gap-1.5 cursor-pointer active:scale-95"
                     >
-                      <span>Review Submissions</span>
+                      <span>{isPhysical ? 'Manage Marks & Export' : 'Review Submissions'}</span>
                     </button>
                   </div>
                 </div>
@@ -488,8 +538,16 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
 
       {/* 3. Modern Title-First Creation Modal */}
       {isOpenCreateModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/60 backdrop-blur-xs">
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 sm:p-6 max-w-xl w-full shadow-2xl space-y-4 animate-in zoom-in-95 max-h-[92vh] overflow-y-auto">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Create New Assignment"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isPublishing) onCloseCreateModal();
+          }}
+        >
+          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 sm:p-6 max-w-xl w-full shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
             {/* Modal Header */}
             <div className="flex items-center justify-between border-b border-[#E6D8C7] pb-3">
               <div>
@@ -503,7 +561,9 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
               <button
                 type="button"
                 onClick={onCloseCreateModal}
-                className="p-1.5 text-[#806A56] hover:text-[#38271C] hover:bg-[#EFE3D3] rounded-xl transition-colors cursor-pointer"
+                disabled={isPublishing}
+                aria-label="Close create assignment modal"
+                className="p-1.5 text-[#806A56] hover:text-[#38271C] hover:bg-[#EFE3D3] rounded-xl transition-colors cursor-pointer disabled:opacity-50"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -553,7 +613,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
 
                 <div className="space-y-1">
                   <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wide">
-                    {selectedSubject.name} · {teacher.name}
+                    {selectedSubject.name} · {formatTeacherClassSectionBadge(selectedSubject)} · {teacher.name}
                   </span>
                   <h4 className="text-base font-extrabold text-[#38271C]">
                     {title || 'Untitled Assignment'}
@@ -583,25 +643,45 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                     <span className="truncate">{attachedFile.name}</span>
                   </div>
                 )}
+
+                {!allowOnlineSubmission ? (
+                  <div className="p-3 bg-[#F8F0E5] border border-[#D8C7B4] rounded-xl space-y-1">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#C84B31] block">
+                      Physical / Hardcopy Submission Only — Online Upload Disabled
+                    </span>
+                    <p className="text-xs text-[#493222]">
+                      {physicalInstructions.trim() ||
+                        'Submit your hardcopy assignment physically to your instructor in class. Your marks will appear here once finalized.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="p-2.5 bg-[#EAF2E9] border border-[#C5DCC3] rounded-xl text-[11px] font-semibold text-[#446342]">
+                    Online Submission Enabled — Students can upload solution files or written responses in the portal.
+                  </div>
+                )}
               </div>
             ) : (
               /* Title-First Creation Form */
               <form onSubmit={handleCreateSubmit} className="space-y-4">
-                {/* 1. Subject Scope (Auto-Bound) */}
-                <div className="p-3 bg-[#EFE3D3]/50 border border-[#D8C7B4] rounded-2xl flex items-center justify-between text-xs">
-                  <div>
-                    <span className="text-[10px] uppercase font-bold text-[#806A56] block">
-                      Target Course Scope
-                    </span>
-                    <span className="font-bold text-[#38271C]">
-                      {selectedSubject.name} ({selectedSubject.code})
-                    </span>
+                {/* 1. Active Class & Section Publishing Target Confirmation Badge */}
+                <div className="p-3 bg-[#EAF2E9] border border-[#C5DEC3] rounded-2xl flex items-start justify-between gap-2.5 text-xs">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <Lock className="w-3.5 h-3.5 text-[#2F4F2E] shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <span className="text-[10px] uppercase tracking-wider font-bold text-[#2F4F2E] block">
+                        Publishing Exclusively To
+                      </span>
+                      <span className="font-extrabold text-[#38271C] block truncate">
+                        {selectedSubject.name} ({selectedSubject.code})
+                      </span>
+                      <span className="text-[10px] text-[#4A5B49] block mt-0.5">
+                        This assignment &amp; its attachments will only appear for this class &amp; section.
+                      </span>
+                    </div>
                   </div>
-                  {selectedSubject.assignedClass && (
-                    <span className="px-2.5 py-1 bg-white border border-[#D8C7B4] rounded-lg font-bold text-[#493222] text-[11px]">
-                      {selectedSubject.assignedClass}
-                    </span>
-                  )}
+                  <span className="px-2.5 py-1 bg-white border border-[#C5DEC3] rounded-lg font-extrabold text-[#2F4F2E] text-[11px] whitespace-nowrap shrink-0">
+                    {formatTeacherClassSectionBadge(selectedSubject)}
+                  </span>
                 </div>
 
                 {/* 2. Assignment Title (Mandatory, Bold Title-First) */}
@@ -738,23 +818,103 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                   </div>
                 </div>
 
-                {/* 7. Late Submission Policy Toggle */}
-                <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl flex items-center justify-between gap-3">
+                {/* 7. Submission Mode Control (Online vs Physical/Hardcopy Only) */}
+                <div className="p-3.5 bg-white border border-[#D8C7B4] rounded-2xl space-y-3">
                   <div>
-                    <span className="text-xs font-bold text-[#38271C] block">
-                      Allow Late Submissions
+                    <span className="text-xs font-extrabold text-[#38271C] block">
+                      Submission Control Mode *
                     </span>
-                    <span className="text-[11px] text-[#806A56] block">
-                      If disabled, submissions automatically close once the deadline passes.
+                    <span className="text-[11px] text-[#806A56] block mt-0.5">
+                      Choose whether students submit online through ClassHub or submit a physical hardcopy in class under teacher-only control.
                     </span>
                   </div>
-                  <input
-                    type="checkbox"
-                    id="allow-late"
-                    checked={allowLate}
-                    onChange={(e) => setAllowLate(e.target.checked)}
-                    className="w-4 h-4 accent-[#493222] rounded cursor-pointer shrink-0"
-                  />
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setAllowOnlineSubmission(true)}
+                      className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                        allowOnlineSubmission
+                          ? 'bg-[#EAF2E9] border-[#668064] ring-1 ring-[#668064]'
+                          : 'bg-[#FFFDF9] border-[#E6D8C7] hover:border-[#D8C7B4]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-[#38271C]">
+                          Allow Online Submissions
+                        </span>
+                        <span
+                          className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                            allowOnlineSubmission ? 'border-[#668064] bg-[#668064]' : 'border-[#D8C7B4]'
+                          }`}
+                        >
+                          {allowOnlineSubmission && <Check className="w-2.5 h-2.5 text-white" />}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-[#806A56] block mt-1 leading-snug">
+                        Students upload files or typed answers directly in their Student Portal.
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setAllowOnlineSubmission(false)}
+                      className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                        !allowOnlineSubmission
+                          ? 'bg-[#F8F0E5] border-[#493222] ring-1 ring-[#493222]'
+                          : 'bg-[#FFFDF9] border-[#E6D8C7] hover:border-[#D8C7B4]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-[#38271C]">
+                          Physical / Hardcopy Only
+                        </span>
+                        <span
+                          className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                            !allowOnlineSubmission ? 'border-[#493222] bg-[#493222]' : 'border-[#D8C7B4]'
+                          }`}
+                        >
+                          {!allowOnlineSubmission && <Check className="w-2.5 h-2.5 text-amber-300" />}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-[#806A56] block mt-1 leading-snug">
+                        Blocks online upload. Collect hardcopies in class, enter marks, auto-zero unmarked on finalize, and export PDF/PNG.
+                      </span>
+                    </button>
+                  </div>
+
+                  {!allowOnlineSubmission ? (
+                    <div className="pt-1">
+                      <label className="block text-[11px] font-bold text-[#38271C] mb-1">
+                        Hardcopy Hand-In Instructions (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={physicalInstructions}
+                        onChange={(e) => setPhysicalInstructions(e.target.value)}
+                        placeholder="e.g. Submit handwritten sheets in Room 104 during Thursday lecture"
+                        className="w-full px-3 py-2 bg-[#FFFDF9] border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
+                      />
+                    </div>
+                  ) : (
+                    <div className="pt-2 border-t border-[#E6D8C7] flex items-center justify-between gap-3">
+                      <div>
+                        <span className="text-xs font-bold text-[#38271C] block">
+                          Allow Late Submissions
+                        </span>
+                        <span className="text-[11px] text-[#806A56] block">
+                          If disabled, online submissions automatically close once the deadline passes.
+                        </span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        id="allow-late"
+                        checked={allowLate}
+                        onChange={(e) => setAllowLate(e.target.checked)}
+                        className="w-4 h-4 accent-[#493222] rounded cursor-pointer shrink-0"
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {/* Modal Footer Actions */}

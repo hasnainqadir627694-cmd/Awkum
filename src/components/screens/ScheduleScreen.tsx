@@ -19,7 +19,6 @@ import {
   ChevronRight,
   ShieldCheck,
   AlertTriangle,
-  GraduationCap,
 } from 'lucide-react';
 import { ScheduleItem } from '../../data/portalData';
 import {
@@ -31,7 +30,11 @@ import {
   WEEKDAY_FULL_NAMES,
   getKarachiDateTime,
   timeStringToMinutes,
+  normalizeWeekday,
 } from '../../lib/scheduleEngine';
+import { UserAvatar } from '../common/UserAvatar';
+import { useOptionalTeacherIdentity } from '../../contexts/TeacherIdentityContext';
+import { formatCachedTimestamp } from '../../lib/offlineCacheService';
 
 interface ScheduleScreenProps {
   scheduleItems: ScheduleItem[];
@@ -40,6 +43,8 @@ interface ScheduleScreenProps {
   publishedSchedule?: RecurringSchedule | null;
   scheduleOverrides?: ScheduleOverrideItem[];
   liveScheduleState?: LiveScheduleState | null;
+  isOffline?: boolean;
+  scheduleCachedAt?: number | null;
 }
 
 export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
@@ -49,7 +54,10 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
   publishedSchedule,
   scheduleOverrides = [],
   liveScheduleState,
+  isOffline = false,
+  scheduleCachedAt = null,
 }) => {
+  const teacherIdentity = useOptionalTeacherIdentity();
   // Determine current date & weekday in Asia/Karachi
   const karachiNow = getKarachiDateTime();
   const currentWeekday: WeekdayCode = karachiNow.weekday;
@@ -85,29 +93,33 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
       d.setDate(monday.getDate() + index);
       const karachiD = getKarachiDateTime(d);
 
+      const canonicalDayCode = normalizeWeekday(dayCode);
       const hasClasses = publishedSchedule
-        ? publishedSchedule.items.some((it) => it.day === dayCode)
-        : scheduleItems.some((it) => it.day === dayCode);
+        ? publishedSchedule.items.some((it) => normalizeWeekday(it.day) === canonicalDayCode)
+        : scheduleItems.some((it) => normalizeWeekday(it.day) === canonicalDayCode);
 
       return {
         day: dayCode,
         dateNum: karachiD.day,
         dateString: karachiD.dateString,
         label: dayCode,
-        isToday: dayCode === currentWeekday,
+        isToday: canonicalDayCode === normalizeWeekday(currentWeekday),
         hasClasses,
       };
     });
   }, [currentWeekday, publishedSchedule, scheduleItems]);
 
   const activeDay: WeekdayCode = viewMode === 'today' ? currentWeekday : selectedDay;
-  const activeDayMeta = currentWeekDays.find((d) => d.day === activeDay);
+  const activeDayMeta = currentWeekDays.find(
+    (d) => normalizeWeekday(d.day) === normalizeWeekday(activeDay)
+  );
 
   // Filter items for activeDay
   const displayedEntries = React.useMemo(() => {
-    if (publishedSchedule && publishedSchedule.items.length > 0) {
-      const dayEntries = publishedSchedule.items
-        .filter((entry) => entry.day === activeDay)
+    const canonicalActiveDay = normalizeWeekday(activeDay);
+    if (publishedSchedule) {
+      const dayEntries = (publishedSchedule.items || [])
+        .filter((entry) => normalizeWeekday(entry.day) === canonicalActiveDay)
         .sort((a, b) => timeStringToMinutes(a.startTime) - timeStringToMinutes(b.startTime));
 
       return dayEntries.map((entry) => {
@@ -117,29 +129,41 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
           (o) => o.date === dateStr && o.entryId === entry.id
         );
 
-        const isCancelled = override?.type === 'cancelled';
-        const isRescheduled = override?.type === 'rescheduled';
+        const ovType = String(override?.type || '').toLowerCase();
+        const isCancelled = ovType === 'cancelled' || ovType === 'cancel';
+        const isRescheduled = ovType === 'rescheduled' || ovType === 'reschedule';
+
+        const hasDifferentOverrideTeacher = Boolean(
+          isRescheduled &&
+            override?.rescheduledTeacher &&
+            entry.teacherName &&
+            override.rescheduledTeacher.trim().toLowerCase() !==
+              entry.teacherName.trim().toLowerCase()
+        );
 
         return {
           id: entry.id,
           subjectId: entry.subjectId,
-          subjectCode: entry.subjectCode,
+          subjectCode: entry.subjectCode || entry.code,
           subjectName: entry.subjectName,
           startTime: isRescheduled && override?.rescheduledStartTime ? override.rescheduledStartTime : entry.startTime,
           endTime: isRescheduled && override?.rescheduledEndTime ? override.rescheduledEndTime : entry.endTime,
           room: isRescheduled && override?.rescheduledRoom ? override.rescheduledRoom : entry.room || 'Department Lecture Hall',
           teacher: isRescheduled && override?.rescheduledTeacher ? override.rescheduledTeacher : entry.teacherName || 'Faculty Instructor',
+          teacherUid: hasDifferentOverrideTeacher ? undefined : entry.teacherUid,
+          teacherEmail: hasDifferentOverrideTeacher ? undefined : entry.teacherEmail,
           isCancelled,
-          cancelReason: override?.reason,
+          cancelReason: isCancelled ? override?.cancellationReason || override?.reason || undefined : undefined,
+          cancelNote: isCancelled ? override?.cancellationNote || undefined : undefined,
           isRescheduled,
-          rescheduleReason: override?.reason,
+          rescheduleReason: isRescheduled ? override?.reason : undefined,
         };
       });
     }
 
-    // Fallback to legacy scheduleItems if no publishedSchedule is available
+    // Fallback to legacy scheduleItems only when no publishedSchedule exists
     return scheduleItems
-      .filter((it) => it.day === activeDay)
+      .filter((it) => normalizeWeekday(it.day) === canonicalActiveDay)
       .map((it) => ({
         id: it.id,
         subjectId: it.subjectId,
@@ -149,6 +173,8 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
         endTime: it.endTime,
         room: it.room,
         teacher: it.teacher,
+        teacherUid: it.teacherUid,
+        teacherEmail: it.teacherEmail,
         isCancelled: false,
         cancelReason: undefined,
         isRescheduled: false,
@@ -190,7 +216,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
   };
 
   return (
-    <div className="space-y-4 pb-20">
+    <div className="space-y-4 pb-20 lg:pb-8">
       {/* Toast Alert */}
       {toastMessage && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-[#493222] text-[#FFF9F1] px-4 py-2 rounded-full text-xs font-semibold shadow-lg flex items-center gap-2 animate-in fade-in slide-in-from-top-2">
@@ -202,7 +228,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
       {/* Screen Title */}
       <div className="flex items-center justify-between pt-1">
         <div>
-          <h2 className="text-xl font-bold tracking-tight text-[#38271C]">
+          <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-[#38271C]">
             Weekly Timetable
           </h2>
           <p className="text-xs font-medium text-[#806A56] mt-0.5">
@@ -233,7 +259,9 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
             </div>
           </div>
           <span className="text-[10px] font-bold text-[#668064] bg-[#EAF2E9] px-2 py-0.5 rounded-full shrink-0">
-            Recurring Weekly
+            {isOffline
+              ? `Offline Copy${formatCachedTimestamp(scheduleCachedAt) ? ` · ${formatCachedTimestamp(scheduleCachedAt)}` : ''}`
+              : 'Recurring Weekly'}
           </span>
         </div>
       )}
@@ -327,7 +355,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
       </div>
 
       {/* Schedule Items List */}
-      <div className="space-y-3">
+      <div className="space-y-3 md:space-y-0 md:grid md:grid-cols-2 md:gap-4">
         {displayedEntries.length === 0 ? (
           <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-8 text-center">
             <Calendar className="w-8 h-8 text-[#806A56] mx-auto mb-2" />
@@ -348,15 +376,18 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
               liveScheduleState?.nextClass?.entryId === item.id &&
               activeDay === currentWeekday;
 
+            const effectiveCurrent = !item.isCancelled && isCurrentClass;
+            const effectiveNext = !item.isCancelled && isNextClass;
+
             return (
               <div
                 key={item.id}
                 className={`p-3 rounded-2xl border transition-all shadow-xs ${
                   item.isCancelled
-                    ? 'bg-rose-50/50 border-rose-200 opacity-80'
-                    : isCurrentClass
+                    ? 'bg-[#FFF5F3] border-[#C84B31]/35'
+                    : effectiveCurrent
                     ? 'bg-[#FFFDF9] border-[#668064] ring-2 ring-[#668064]/20'
-                    : isNextClass
+                    : effectiveNext
                     ? 'bg-[#FFFDF9] border-[#493222] ring-1 ring-[#493222]/20'
                     : 'bg-[#FFF9F1] border-[#E6D8C7]'
                 }`}
@@ -366,23 +397,29 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
                   <div className="min-w-0 flex-1 space-y-1">
                     {/* Top Row: Time Badge & Status Badges */}
                     <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#F8F0E5] border border-[#E6D8C7] text-[11px] font-bold text-[#493222]">
-                        <Clock className="w-3 h-3 text-[#806A56]" />
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-bold tabular-nums ${
+                          item.isCancelled
+                            ? 'bg-[#FDE8E4] border-[#C84B31]/30 text-[#A73B24]'
+                            : 'bg-[#F8F0E5] border-[#E6D8C7] text-[#493222]'
+                        }`}
+                      >
+                        <Clock className="w-3 h-3 text-current opacity-75" />
                         {item.startTime} - {item.endTime}
                       </span>
-                      {isCurrentClass && (
+                      {effectiveCurrent && (
                         <span className="text-[10px] font-bold text-white bg-[#668064] px-1.5 py-0.5 rounded-full flex items-center gap-1">
                           <Radio className="w-2.5 h-2.5 animate-pulse" />
                           Live Now
                         </span>
                       )}
-                      {isNextClass && (
+                      {effectiveNext && (
                         <span className="text-[10px] font-bold text-[#668064] bg-[#EAF2E9] px-1.5 py-0.5 rounded-full">
                           Next Class
                         </span>
                       )}
                       {item.isCancelled && (
-                        <span className="text-[10px] font-bold text-rose-700 bg-rose-100 px-1.5 py-0.5 rounded-full">
+                        <span className="text-[10px] font-bold text-[#A73B24] bg-[#FDE8E4] border border-[#C84B31]/30 px-2 py-0.5 rounded-md">
                           Cancelled
                         </span>
                       )}
@@ -396,7 +433,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
                     {/* Subject Name & Code */}
                     <h3
                       className={`text-sm font-extrabold tracking-tight pt-0.5 ${
-                        item.isCancelled ? 'line-through text-rose-800' : 'text-[#38271C]'
+                        item.isCancelled ? 'line-through text-[#8F2F1B]' : 'text-[#38271C]'
                       }`}
                     >
                       {item.subjectName}
@@ -407,21 +444,50 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
                       )}
                     </h3>
 
-                    {/* Teacher & Room Details (Separately identifiable with icons) */}
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-0.5 text-xs text-[#806A56]">
-                      <div className="flex items-center gap-1 min-w-0">
-                        <GraduationCap className="w-3.5 h-3.5 text-[#493222] shrink-0" />
-                        <span className="truncate font-medium text-[#38271C]">{item.teacher}</span>
-                      </div>
+                    {/* Teacher & Room Details (Separately identifiable with avatar & icon) */}
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-1 text-xs text-[#806A56]">
+                      {(() => {
+                        const teacherInput = {
+                          teacherUid: item.teacherUid,
+                          subjectId: item.subjectId,
+                          teacherEmail: item.teacherEmail,
+                          teacherName: item.teacher,
+                        };
+                        const resolvedTeacherName = teacherIdentity
+                          ? teacherIdentity.resolveTeacherName(teacherInput)
+                          : item.teacher;
+                        const resolvedTarget = teacherIdentity
+                          ? teacherIdentity.resolveTeacherTarget(teacherInput)
+                          : null;
+                        return (
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <UserAvatar
+                              name={resolvedTeacherName}
+                              target={resolvedTarget}
+                              viewer={teacherIdentity?.viewer}
+                              portalContext="student_portal"
+                              studentScopedSubjects={teacherIdentity?.studentScopedSubjects}
+                              size="xs"
+                              tone="warm"
+                              className="w-6 h-6 text-[10px]"
+                            />
+                            <span className="truncate font-medium text-[#38271C]">
+                              {resolvedTeacherName}
+                            </span>
+                          </div>
+                        );
+                      })()}
                       <div className="flex items-center gap-1 min-w-0">
                         <MapPin className="w-3.5 h-3.5 text-[#493222] shrink-0" />
                         <span className="truncate font-medium text-[#38271C]">{item.room}</span>
                       </div>
                     </div>
 
-                    {item.cancelReason && (
-                      <p className="text-[10px] font-medium text-rose-600 mt-0.5">
+                    {item.isCancelled && (item.cancelReason || (item as any).cancelNote) && (
+                      <p className="text-[11px] font-semibold text-[#A73B24] mt-1">
                         Reason: {item.cancelReason}
+                        {item.cancelReason && (item as any).cancelNote ? ' — ' : ''}
+                        {(item as any).cancelNote}
                       </p>
                     )}
                     {item.rescheduleReason && (
@@ -431,7 +497,8 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
                     )}
                   </div>
 
-                  {/* Right: Reminder Action Button */}
+                  {/* Right: Reminder Action Button (hidden on cancelled classes) */}
+                  {!item.isCancelled && (
                   <div className="shrink-0 pt-0.5">
                     <button
                       onClick={() => {
@@ -461,6 +528,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
                       )}
                     </button>
                   </div>
+                  )}
                 </div>
               </div>
             );

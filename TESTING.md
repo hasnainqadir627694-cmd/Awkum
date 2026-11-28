@@ -23,7 +23,10 @@ npm run lint
 # 2. Production Bundle Compilation Check
 npm run build
 
-# 3. Full-Stack RBAC Lifecycle Integration Test
+# 3. Automated Unit, Policy, Rules & Express API Test Suite
+npx tsx --test src/lib/__tests__/*.test.ts
+
+# 4. Full-Stack RBAC Lifecycle Integration Test
 node -e "
 const http = require('http');
 
@@ -144,3 +147,28 @@ function test(path, method = 'GET', body = null) {
 | **UI-03** | Empty roster condition | Displays exact phrase: *"No students are assigned to this class yet."* | Manual | **Verified** |
 | **UI-04** | Empty attendance history condition | Displays exact phrase: *"No attendance reports available."* | Manual | **Verified** |
 | **UI-05** | Faculty Alert dispatch | Resolves instructor, respects 60s rate limit, records audit item. | Manual | **Verified** |
+
+### Category E: Teacher Profile Image & Student-Facing Resolution
+
+| Test ID | Scenario | Expected Outcome | Execution Type | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **TPI-A** | Teacher UID path & version monotonicity (`teacherProfileImage.test.ts`) | Target path uses `awkum_classhub/profile_images/{uid}`; strictly monotonic versions enforced. | Automated (`tsx --test`) | **Verified** |
+| **TPI-B** | Student views assigned active teacher avatar | `evaluateProfileImageVisibility` & `GET /api/profile-image/view/:uid` return `student_teacher_scoped` / `200 image/webp`. | Automated (`tsx --test`) | **Verified** |
+| **TPI-C** | Same teacher across Physics & Mathematics | `resolveCanonicalTeacherUid` resolves both subjects to one canonical UID; display name alone never resolves. | Automated (`tsx --test`) | **Verified** |
+| **TPI-D/G** | Different teachers & out-of-scope rejection | Unrelated teacher (`Dr. Sara Khan`) blocked with `denied_out_of_scope` / `403 Forbidden`. | Automated (`tsx --test`) | **Verified** |
+| **TPI-E/F** | Teacher replaces or removes photo | Version bump serves `avatar_2002`; removal returns `404` and renders initials fallback without storing URLs in schedules. | Automated (`tsx --test`) | **Verified** |
+| **TPI-H** | Revoked teacher access | Revoked teacher avatar blocked (`denied_revoked_staff` / `403 Forbidden`) even with stale schedule entries. | Automated (`tsx --test`) | **Verified** |
+| **TPI-I** | Batched `teacherProfiles` listener & shared `UserAvatar` | `TeacherIdentityContext` batches `where('uid', 'in', chunk)`; `UserAvatar` opens zero Firestore listeners. | Automated (`tsx --test`) | **Verified** |
+| **TPI-J** | Existing student-to-student privacy | Student viewing another student's photo in `student_portal` remains blocked (`403 Forbidden`). | Automated (`tsx --test`) | **Verified** |
+| **TPI-E2E** | Live browser upload + Firebase Emulator Rules run | End-to-end live Cloudinary upload & Firestore Emulator rule execution against deployed rules. | Live Browser / Emulator | **Pending Deployment / Manual Browser QA** |
+
+### Category F: Smart Subject Revocation & Conditional Notice
+
+| Test ID | Scenario | Expected Outcome | Execution Type | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **SSR-A/B** | N-subject partial revocation (selected vs. unselected) | Revokes only targeted assignment; preserves current or auto-switches to remaining active subject with **zero** revocation notice. | Automated (`tsx --test`) | **Verified** |
+| **SSR-C** | Final subject assignment revoked (`remainingCount === 0`) | Preserves `role: 'teacher'`, `teacherStatus: 'active'`, `profileImage`, and historical docs; sets `subjectAccessStatus: 'revoked'` and renders `No Active Teaching Assignments` only after confirmed sync. | Automated (`tsx --test`) | **Verified** |
+| **SSR-D** | Loading / offline / unsynced initial render (`hasSyncedOnce: false` or `syncError`) | `computeRevocationNoticePolicy` returns `'none'` and never falsely renders zero-assignment revocation. | Automated (`tsx --test`) | **Verified** |
+| **SSR-E** | Idempotent double-revoke & audit trail (`revokedByUid`) | Repeat `POST /api/admin/revoke-subject-assignment` returns `alreadyRevoked: true` without duplicating audit or history entries; non-admin callers rejected (`401`/`403`). | Automated (`tsx --test`) | **Verified** |
+| **SSR-F** | Global Teacher Role revocation separation | `teacherStatus: 'revoked'` resolves `'global_role_revoked'` regardless of subject list and renders `TeacherAccessRevokedScreen`. | Automated (`tsx --test`) | **Verified** |
+| **SSR-EMU** | Live Firestore Security Rules evaluation (`isTeacherAssignedToSubject`) | Live emulator verification of per-subject `documents`/`assignments`/`notices`/`announcements` writes. | Firebase Emulator | **Blocked in container (missing `firebase` CLI & `java`)** |

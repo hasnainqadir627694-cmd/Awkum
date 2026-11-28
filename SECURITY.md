@@ -35,7 +35,9 @@ Security in AWKUM ClassHub is enforced through **layered defense-in-depth**:
 - **Submissions**: Can submit assignments to `/submissions`. Submissions are private to the student and faculty.
 
 ### 2.4 Faculty / Teacher Role
-- **Scope**: Restricted to assigned subjects and course materials.
+- **Scope**: Restricted strictly to actively assigned subjects (`subjectTeacherAssignments` with `status == 'active'`) and non-revoked classes.
+- **Individual Subject Revocation vs. Global Role Revocation**: Revoking one subject via `POST /api/admin/revoke-subject-assignment` revokes only that assignment while preserving other active subjects, `teacherStatus: 'active'`, `profileImage`, and historical records. When zero active assignments remain (`subjectAccessStatus: 'revoked'`), subject operations are blocked via a dedicated `No Active Teaching Assignments` state without downgrading to Student Portal. Global role revocation (`teacherStatus: 'revoked'`) independently triggers `TeacherAccessRevokedScreen`.
+- **Database Rules**: `firestore.rules` enforces `isTeacherAssignedToSubject(subjectId, subjectName)` on teacher writes to `documents`, `assignments`, `notices`, and `announcements`, and blocks `documents`/`assignments` reads when `teacherStatus == 'revoked'`.
 
 ---
 
@@ -66,6 +68,25 @@ Security in AWKUM ClassHub is enforced through **layered defense-in-depth**:
   - Server validates file payloads (100MB limit) and enforces mime-type checks.
   - Client bundles contain only public upload presets; `CLOUDINARY_API_SECRET` is strictly kept on the server.
 
+### 3.5 Private Student & Teacher Profile Image Privacy Policy (Cloudinary Authenticated Delivery + `firestore.rules`)
+- **Strict Staff-Only + Owner Visibility for Student Photos**:
+  - **Student Owner**: Can upload, replace, crop (512×512 WebP/JPEG, max 512 KB), and remove their own photo stored privately on Cloudinary at `awkum_classhub/profile_images/{authUid}/avatar_{version}` (`type: 'authenticated'`).
+  - **Other Students**: **NEVER** permitted to view or read classmates' profile photos in Student Portal UI, `firestore.rules`, or `/api/profile-image/view/:targetUid` (including CRs browsing the Student Portal).
+  - **Active CRs**: Permitted inside CR Portal strictly for students matching `requesterDoc.assignedClass == targetDoc.assignedClass` and `crStatus == 'active'`.
+  - **Active Teachers**: Permitted inside Teacher Portal strictly for assigned classes/subjects (`teacherStatus == 'active'`, `assignedSubjects.size() > 0`, `assignedClasses` check).
+  - **Master Admin**: Authorized read/delete oversight.
+  - **Revoked / Suspended Staff**: Immediately blocked by `firestore.rules`, `/api/profile-image/view/:targetUid`, and `evaluateProfileImageVisibility`.
+- **Scoped Visibility for Teacher Photos (`student_teacher_scoped`)**:
+  - **Teacher Owner**: Can upload, crop, replace, and remove their own photo via `TeacherProfileView` & `ProfileImageModal` (`portalContext="teacher_portal"`), writing atomically to `users/{uid}` and `teacherProfiles/{uid}`.
+  - **Zero-PII `teacherProfiles/{teacherUid}` Projection**: `/users` list queries stay restricted away from plain students; `teacherProfiles/{teacherUid}` allows `get, list` only to signed-in users and enforces `request.auth.uid == teacherUid`, an exact field allowlist (`['uid', 'name', 'department', 'teacherStatus', 'profileImage', 'updatedAt']` — zero email/phone/URLs), `getAfter` active-teacher verification, and monotonic `version` validation.
+  - **Student Viewers**: Permitted inside `student_portal` strictly for active teachers (`teacherStatus !== 'revoked'`) assigned to the student's active subjects/classes/schedules (`student_teacher_scoped`); rejected (`403 Forbidden`) for out-of-scope or revoked teachers even if a Cloudinary `publicId` or stale schedule entry exists.
+  - **Canonical UID Resolution**: `TeacherIdentityContext` resolves faculty avatars strictly by `teacherUid`, `subjectId`, or verified `teacherEmail`—never by display name alone.
+- **No Public URLs / Zero SVG / Server-Signed Upload**:
+  - Client validates binary magic bytes (`FF D8 FF`, PNG, `RIFF....WEBP`) and re-encodes via HTML5 Canvas (`<= 512 KB`), stripping EXIF metadata and rejecting SVG/script files.
+  - Uploads are authorized by `POST /api/profile-image/signature` (verifying Firebase ID Token) and sent via multipart `FormData` with `type: 'authenticated'`; `CLOUDINARY_API_SECRET` never leaves the server.
+  - Unrestricted public URLs are never written to Firestore (`firestore.rules` `validProfileImageValue` enforces exact field allowlist).
+  - Authorized views load images via `GET /api/profile-image/view/:targetUid` backed by an in-memory `ObjectURL` cache purged on logout.
+
 ---
 
 ## 4. Threat Matrix & Status
@@ -78,6 +99,9 @@ Security in AWKUM ClassHub is enforced through **layered defense-in-depth**:
 | Revoked CR attempts to mark attendance | High | Endpoint checks `assignment.status === 'active'`. | **Verified** (Returns 403) |
 | User attempts to tamper with audit logs | Medium | `firestore.rules` sets `allow update, delete: if false;`. | **Verified** |
 | User attempts to forge account via localStorage | Low | `App.tsx` re-resolves role against Firestore on every auth change. | **Verified** |
+| Student / revoked staff reads classmate profile image | High | `firestore.rules` + `/api/profile-image/view/:targetUid` restrict `/users` & authenticated Cloudinary delivery to Owner/Admin/Active Scoped Staff; UI blocks in `student_portal`. | **Verified in unit & Express API tests** |
+| Student requests out-of-scope or revoked teacher photo | High | `/api/profile-image/view/:targetUid` & `evaluateProfileImageVisibility` enforce active subject/class scope & `teacherStatus !== 'revoked'`; `teacherProfiles` enforces zero-PII allowlist & `getAfter` active-teacher verification. | **Verified in unit & Express API tests** |
+| Revoked subject teacher writes coursework or spoofs stale client selection | High | `/api/admin/revoke-subject-assignment` atomically prunes `assignedSubjects`; `firestore.rules` enforces `isTeacherAssignedToSubject` & `isActiveTeacher()` (`assignedSubjects.size() > 0`). | **Verified in unit/API tests; Rules checked statically** |
 
 ---
 

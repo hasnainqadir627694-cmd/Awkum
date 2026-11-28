@@ -1,0 +1,735 @@
+IMPLEMENTATION TASK: Multi-Subject Teaching System with Secure Invitations & Global Subject Switcher
+
+Act as a senior full-stack engineering team consisting of a Software Architect, Firebase Backend Engineer, Frontend Engineer, UI/UX Designer, Security Engineer, and QA Engineer.
+
+Your task is to implement a complete, production-quality Multi-Subject Teaching System inside the EXISTING AWKUM ClassHub application.
+
+This is an implementation task, not a planning-only task or UI prototype.
+
+The objective is to allow an existing teacher to join additional subjects through Admin-generated invitation credentials and seamlessly switch between all authorized subjects from within the same Teacher Portal account.
+
+---
+
+1. CRITICAL PROJECT RULES
+
+Before changing anything:
+
+1. Inspect the entire existing project structure and understand its actual architecture.
+2. Read project instructions and relevant documentation, including AGENTS.md, GEMINI.md, README, Firebase configuration, Firestore schema documentation, and existing implementation notes wherever available.
+3. Discover the installed Agent Skills and read the relevant SKILL.md files before implementation. Prioritize Firebase, frontend engineering, UI/UX, accessibility, and code quality skills.
+4. Inspect the existing authentication system, role management, teacher portal, subject management, teacher invitation system, Firestore collections, Security Rules, Cloud Functions/backend services, and existing routing architecture.
+5. Identify existing reusable components and services. Extend them instead of creating unnecessary duplicates.
+
+Non-negotiable constraints:
+
+- Work exclusively inside the existing AWKUM ClassHub project.
+- Do not create a new application or replace the existing architecture.
+- Do not redesign unrelated pages.
+- Do not break existing Teacher, Student, CR, or Master Admin portals.
+- Preserve existing teacher assignments and historical academic records.
+- Do not introduce mock data, fake statistics, demo invitations, or hardcoded subjects.
+- Firebase Authentication remains the identity provider.
+- Firestore remains the authoritative source for business data, roles, assignments, and permissions.
+- Firebase UID must be used as the stable teacher identity.
+- Never use localStorage, IndexedDB, or another client-side database as a replacement for Firestore.
+- Never trust frontend state as proof of authorization.
+- Do not deploy to production or modify production data during testing.
+- Do not claim completion until actual implementation and verification have been performed.
+
+2. FEATURE ARCHITECTURE
+
+Implement the feature using the following conceptual architecture:
+
+One Teacher Account → One Teacher Role → Multiple Subject Assignments → One Global Subject Switcher.
+
+A teacher must retain:
+
+- One Firebase Authentication account.
+- One Firebase UID.
+- One Teacher Portal.
+- One teacher profile.
+- Multiple independently manageable subject assignments.
+
+A subject assignment is not a separate user role.
+
+Do not create separate teacher accounts, duplicate profiles, or additional login sessions for different subjects.
+
+The teacher's existing Teacher role and account must remain intact when additional subjects are joined.
+
+Each assignment must independently define its permitted academic scope, including subject, class, and section where applicable.
+
+3. TEACHER PORTAL: ADD ANOTHER SUBJECT
+
+Add a new navigation option to the existing Teacher Portal hamburger menu:
+
+Label: Add Another Subject
+
+Icon: Use an appropriate existing Lucide icon, such as "book-plus" or "plus-circle".
+
+Placement:
+
+- Keep the existing navigation items and their order intact wherever possible.
+- Add the new option in a logical position near My Subjects or other subject-related navigation.
+- Maintain the existing portal navigation design.
+- Ensure the new item works on desktop and mobile.
+
+When clicked, open a dedicated Add Another Subject page or an appropriately designed joining interface.
+
+Do not simply display a decorative dialog. It must connect to the real invitation redemption backend.
+
+4. ADD ANOTHER SUBJECT: INVITATION REDEMPTION EXPERIENCE
+
+Create a professional and minimal joining interface.
+
+Page heading:
+
+Join Another Subject
+
+Supporting text:
+
+"Use the invitation credentials provided by your institution to add another teaching assignment to your existing account."
+
+Required fields:
+
+1. Invitation Code
+2. Invitation Password
+
+Requirements:
+
+- Provide proper input labels and validation.
+- Password input must support visibility toggle.
+- Trim unintended whitespace from the invitation code.
+- Never silently alter password characters.
+- Prevent duplicate submissions.
+- Show a real verification/loading state.
+- Disable the submit button while verification is running.
+- Provide accessible inline validation and backend error messages.
+- Never expose invitation secrets in URLs, logs, analytics, browser console, or error reports.
+
+Primary action:
+
+Verify Invitation
+
+After successful verification, retrieve the actual invitation details from the trusted backend.
+
+Do not trust subject names or IDs supplied by the frontend.
+
+5. INVITATION VERIFICATION AND CONFIRMATION
+
+After verification, show a confirmation screen containing real backend-provided information:
+
+- Subject name.
+- Class.
+- Section, where applicable.
+- Institution.
+- Teacher identity being assigned.
+- Invitation validity/status where useful.
+
+Provide two actions:
+
+Confirm & Join Subject
+
+Cancel
+
+The teacher must explicitly confirm before creating the assignment.
+
+After confirmation:
+
+1. Submit redemption to the trusted backend.
+2. Revalidate the authenticated Firebase UID.
+3. Revalidate the teacher's current role and account eligibility.
+4. Revalidate invitation credentials, expiry, status, and remaining redemption allowance.
+5. Check whether the teacher already has an equivalent active assignment.
+6. Atomically consume the invitation and create the teacher assignment.
+7. Record a successful redemption audit event.
+8. Return the authoritative assignment details.
+9. Refresh the teacher's available subjects from Firestore.
+10. Make the newly joined assignment available in the global Subject Switcher.
+
+The teacher must remain logged in. Do not redirect them through the login screen.
+
+On success, display a clear confirmation:
+
+"Subject added successfully. You can now switch to this subject from your dashboard."
+
+Provide an action to:
+
+Go to Subject Dashboard
+
+The newly joined subject should be selected when the teacher uses this action.
+
+6. MASTER ADMIN: INVITATION MANAGEMENT
+
+Inspect the existing Master Admin invitation system first.
+
+If subject-specific teacher invitations already exist, extend the existing implementation.
+
+Do not create a second conflicting invitation system.
+
+If the required functionality does not exist, implement an appropriate invitation management interface in the existing Master Admin portal.
+
+Admin must be able to:
+
+1. Select an existing subject.
+2. Select its applicable class.
+3. Select an applicable section, where required by the existing academic structure.
+4. Generate an invitation.
+5. Set its expiry.
+6. Set its maximum redemption count.
+7. Optionally bind it to a specific teacher email.
+8. View its status and redemption history.
+9. Revoke an unused or active invitation.
+
+Recommended defaults:
+
+- Single-use invitation.
+- Configurable expiry.
+- Maximum one successful redemption by default.
+- Optional teacher-email restriction.
+- Explicit active/revoked/expired/consumed states.
+
+The invitation must be generated against existing Firestore subject/class records. Do not introduce fictional subjects or classes.
+
+Invitation security
+
+- Generate sufficiently unpredictable credentials using a cryptographically secure random generator.
+- Validate credentials only on a trusted backend.
+- Never store invitation passwords in plaintext.
+- Use an appropriate secure password-hashing method on the backend.
+- Protect invitation codes against guessing and brute-force attempts.
+- Apply rate limiting and abuse protection.
+- Ensure invitation secrets are not written to application logs.
+- Show generated credentials securely to the Admin; do not expose stored password hashes.
+- Ensure only authorized Master Admin operations can create, inspect, and revoke invitations.
+- Record who generated, redeemed, or revoked an invitation and when.
+
+Do not implement a client-side invitation verification bypass.
+
+7. BACKEND: ATOMIC INVITATION REDEMPTION
+
+This is a security-critical part of the implementation.
+
+Use the project's existing trusted backend architecture. If Firebase Cloud Functions are already used, extend them. Otherwise, establish the smallest appropriate trusted backend implementation within the existing project architecture.
+
+Suggested backend operations:
+
+- "createSubjectInvitation"
+- "verifySubjectInvitation"
+- "redeemSubjectInvitation"
+- "revokeSubjectInvitation"
+- "getTeacherAssignments"
+
+These are conceptual operation names. Follow the project's existing naming and service conventions.
+
+The final redemption operation must execute server-side and use a Firestore transaction or equivalent atomic operation.
+
+It must prevent:
+
+- Multiple simultaneous redemptions of a single-use invitation.
+- Invitation reuse after successful redemption.
+- Redemption of revoked invitations.
+- Redemption of expired invitations.
+- Redemption beyond the maximum usage limit.
+- Duplicate active teacher assignments.
+- Unauthorized teacher UID substitution.
+- Cross-institution assignment.
+- Frontend manipulation of subject/class/section IDs.
+- Unauthorized Admin invitation creation or revocation.
+
+The backend must derive the teacher UID from the authenticated request context, never from a client-supplied UID.
+
+Do not treat successful invitation verification as permission to access subject data until the assignment has been successfully committed.
+
+Use server timestamps for authoritative audit and assignment dates.
+
+8. FIRESTORE DATA MODEL
+
+Inspect the actual existing Firestore schema before selecting collection names or document structures.
+
+Reuse the existing models if suitable.
+
+Do not blindly create duplicate collections.
+
+A conceptual structure may look like this:
+
+"teacherAssignments/{assignmentId}"
+
+- teacherUid
+- subjectId
+- classId
+- sectionId
+- institutionId, if applicable
+- status
+- invitationId
+- assignedAt
+- assignedBy
+- revokedAt
+- revokedBy
+
+"subjectInvitations/{invitationId}"
+
+- subjectId
+- classId
+- sectionId
+- institutionId
+- invitationCodeHash
+- invitationPasswordHash
+- boundTeacherEmail, if configured
+- expiresAt
+- maxUses
+- usedCount
+- status
+- createdBy
+- createdAt
+- revokedAt
+- redeemedAt, where applicable
+
+These are illustrative field suggestions, not instructions to replace the existing schema.
+
+Important implementation requirements:
+
+- Use Firebase UID as the canonical teacher identity.
+- Maintain appropriate document relationships and indexes.
+- Maintain assignment status independently of invitation status.
+- Prevent duplicate active assignments for the same teacher and academic scope.
+- Preserve existing assignment records and historical data.
+- Make operations idempotent where appropriate.
+- Use server-controlled timestamps and audit records.
+- Update relevant Firestore indexes and project documentation if required.
+
+If the existing application stores assignments in another valid structure, extend that structure instead of migrating everything unnecessarily.
+
+9. GLOBAL SUBJECT SWITCHER
+
+This is the central user experience of the feature.
+
+Implement a persistent Subject Switcher in the existing Teacher Portal header.
+
+It must be clearly visible near the top of the Teacher Dashboard.
+
+Recommended label:
+
+Currently Managing
+
+The selected subject should display:
+
+- Subject name.
+- Class.
+- Section.
+- A dropdown or switcher control.
+
+Example conceptual layout:
+
+Currently Managing
+
+Physics
+BSCS — Semester 1 — Section B
+
+[ Switch Subject ▾ ]
+
+When clicked, open a clean dropdown or popover containing all active assignments available to that authenticated teacher.
+
+Each option should clearly distinguish the relevant academic context:
+
+- Subject name.
+- Class.
+- Section.
+
+If the same teacher has multiple classes or sections for one subject, distinguish those assignments properly.
+
+The switcher must display real Firestore-backed assignments only.
+
+Do not use hardcoded subject lists.
+
+Switching behaviour
+
+When a teacher selects another assignment:
+
+1. Immediately show a suitable switching/loading state.
+2. Validate that the selected assignment belongs to the current Firebase UID and is still active.
+3. Update the global selected academic context.
+4. Update the current subject information in the header.
+5. Refresh or re-scope the relevant page data.
+6. Rebuild relevant listeners and queries using the selected assignment.
+7. Clear or invalidate stale subject-specific client caches.
+8. Display the selected subject's correct information without requiring logout or a full-page reload.
+
+The currently selected subject is a UI preference, not an authorization credential.
+
+Every backend operation and Firestore access must independently enforce the teacher's actual active assignment permissions.
+
+Initial selection behaviour
+
+When a teacher opens the Teacher Portal:
+
+- If the teacher has only one active assignment, select it automatically.
+- If multiple assignments exist, restore the last selected valid assignment where possible.
+- If the remembered assignment no longer exists or has been revoked, choose another valid active assignment.
+- If no active assignments exist, display a clear empty state and explain that no subject is currently assigned.
+- Never automatically select an unauthorized assignment.
+
+Persist the last selected assignment through the existing user-preference architecture where possible.
+
+Do not introduce browser storage as a replacement for the authoritative Firestore assignment records.
+
+10. GLOBAL SUBJECT CONTEXT ACROSS THE TEACHER PORTAL
+
+The Subject Switcher must not work only visually on the dashboard.
+
+It must provide a shared, application-wide academic context throughout the Teacher Portal.
+
+Inspect all existing teacher pages and integrate the selected assignment context wherever subject-specific data or actions are used.
+
+At minimum, inspect:
+
+- Dashboard.
+- My Subjects.
+- Assignments.
+- Assignment creation and editing.
+- Student submissions.
+- Documents.
+- Class or student lists.
+- Attendance-related teacher views, if available.
+- Schedule and timetable.
+- Notifications.
+- Any existing subject-specific management feature.
+
+For every relevant page:
+
+- Load data for the selected authorized subject/class/section only.
+- Keep page headings and breadcrumbs synchronized with the current subject.
+- Ensure actions operate on the selected assignment.
+- Ensure assignment creation uses the correct subject/class/section IDs.
+- Prevent accidental submission under another subject.
+- Avoid mixing students, submissions, documents, or assignment records between different academic contexts.
+
+If a page is intentionally institution-wide rather than subject-specific, preserve its existing behaviour.
+
+Do not force unrelated pages to use a subject filter.
+
+11. TEACHER SUBJECT OVERVIEW
+
+Improve the existing Teacher Dashboard without redesigning the whole portal.
+
+Add a compact section such as:
+
+My Teaching Subjects
+
+Display each active assignment as a clean card or list item.
+
+Each item should show:
+
+- Subject.
+- Class.
+- Section.
+- Active status.
+- A clear action such as "Open Subject".
+
+Selecting a card must update the global subject context and open the correct dashboard.
+
+The cards must be generated from real assignment records.
+
+Do not introduce fabricated counts, performance graphs, student totals, or assignment statistics.
+
+Keep the current visual identity and existing dashboard components.
+
+12. REAL-TIME ASSIGNMENT UPDATES
+
+The system must respond correctly when Admin changes teacher assignments.
+
+Examples:
+
+- Admin grants an additional subject.
+- Admin revokes one subject assignment.
+- Admin disables or revokes the teacher's Teacher role.
+- Invitation expires or is revoked.
+- Teacher changes the currently selected assignment.
+
+Requirements:
+
+- Keep active assignments synchronized with Firestore.
+- Avoid duplicate Firestore listeners.
+- Unsubscribe from old subject listeners when switching.
+- Prevent stale snapshots from restoring revoked assignments.
+- Prevent delayed writes from recreating removed assignments.
+- Do not restore permissions from stale cached state.
+- Revalidate permissions for sensitive operations against current authoritative data.
+- If the currently selected assignment is revoked, immediately block further access to that assignment and switch to another authorized assignment or show a safe empty state.
+
+Revoking an additional subject assignment must not automatically revoke the teacher's entire account or unrelated assignments.
+
+Likewise, adding another subject must never create or grant Admin or CR permissions.
+
+13. FIRESTORE SECURITY RULES AND ACCESS CONTROL
+
+Review all existing Firestore Security Rules before modifying them.
+
+Implement least-privilege access based on current authenticated UID, active teacher role, and active assignment scope.
+
+Teacher access must be limited to the precise subjects/classes/sections assigned to that teacher.
+
+Requirements:
+
+- Teachers cannot create their own assignments.
+- Teachers cannot change assignment ownership.
+- Teachers cannot edit their own role.
+- Teachers cannot grant themselves subject access.
+- Teachers cannot access an unassigned subject by changing a URL, document ID, dropdown value, or frontend state.
+- Teachers cannot write assignments directly into Firestore.
+- Invitation creation and redemption must use trusted backend operations.
+- Student and unrelated role permissions must remain unchanged.
+- Existing historical academic records must remain protected.
+
+Where authorization relies on document relationships, ensure the rules verify the relationship against authoritative data.
+
+Do not implement permissive rules such as unrestricted authenticated reads or writes.
+
+Use Firebase Emulator tests to verify access denial and access allowance for relevant roles.
+
+14. ACCESS REVOCATION AND HISTORICAL DATA
+
+The Admin must retain control of subject assignments.
+
+When a specific subject assignment is revoked:
+
+- Change its assignment status through an authorized backend operation.
+- Immediately stop the teacher from accessing that assignment's protected data.
+- Remove it from active Subject Switcher options.
+- Preserve its historical assignment record.
+- Preserve attendance records.
+- Preserve assignments and submissions.
+- Preserve documents and academic history.
+- Do not delete the teacher's Firebase Authentication account.
+- Do not remove other active teacher assignments.
+- Do not restore the revoked assignment through stale listeners or role synchronization.
+
+If all teaching assignments are revoked, follow the existing Teacher role revocation policy. Do not silently invent a new account disablement or role-removal behaviour.
+
+Maintain an audit trail for changes.
+
+15. UI/UX DESIGN REQUIREMENTS
+
+The implementation must feel like a natural extension of the existing AWKUM ClassHub interface.
+
+Design direction:
+
+- Professional institutional interface.
+- Clean and restrained.
+- Clear visual hierarchy.
+- Compact, purposeful spacing.
+- Consistent typography.
+- Existing color system and design tokens.
+- Consistent border radii and component styles.
+- Smooth but subtle transitions.
+- Clear success, loading, empty, and error states.
+- Fully usable on mobile and desktop.
+
+Avoid:
+
+- Generic AI-generated dashboard layouts.
+- Unnecessary gradients and neon effects.
+- Excessively large cards.
+- Decorative statistics.
+- Fake charts.
+- Excessive animations.
+- Unnecessary modals.
+- Redundant navigation.
+- Duplicate subject lists.
+- Inconsistent component styling.
+
+The Subject Switcher must be easy to discover but must not dominate the dashboard.
+
+Ensure:
+
+- Keyboard accessibility.
+- Correct focus handling.
+- Proper labels and accessible names.
+- Touch-friendly mobile controls.
+- Responsive dropdown behaviour.
+- Screen-reader-friendly status messages.
+
+Do not change unrelated mobile or desktop layouts.
+
+16. ERROR HANDLING
+
+Handle real backend outcomes with meaningful messages.
+
+Examples:
+
+- Invalid invitation code or password.
+- Expired invitation.
+- Invitation revoked.
+- Invitation already consumed.
+- Redemption limit reached.
+- Teacher email does not match invitation restriction.
+- Subject already assigned.
+- Teacher account not eligible.
+- Session expired.
+- Network failure.
+- Backend temporarily unavailable.
+- Assignment revoked during use.
+- Permission denied.
+
+Do not expose sensitive backend details.
+
+Do not show generic success when a Firestore transaction fails.
+
+Every loading state must resolve correctly on success or failure.
+
+Use reliable "try/catch/finally" handling and appropriate timeout/retry behaviour where suitable.
+
+Prevent accidental duplicate requests.
+
+17. PERFORMANCE AND CODE QUALITY
+
+- Reuse the existing authentication and Firestore service layers.
+- Create a reusable teacher assignment service if the architecture needs one.
+- Create a shared Subject Context or equivalent state-management mechanism that fits the existing framework.
+- Avoid duplicating subject-switching logic across pages.
+- Avoid unnecessary Firestore reads.
+- Use appropriate query indexes.
+- Avoid N+1 data fetching.
+- Unsubscribe from obsolete listeners.
+- Prevent race conditions during rapid subject switching.
+- Prevent stale async responses from overwriting the newly selected subject.
+- Use proper loading and error boundaries.
+- Follow existing code conventions and TypeScript types, where applicable.
+- Do not introduce unnecessary dependencies.
+
+Do not perform broad refactors unrelated to this feature.
+
+18. TESTING AND VERIFICATION
+
+Do not stop after generating components.
+
+Test the complete workflow using the project's actual testing setup and Firebase Emulator where available.
+
+At minimum, verify the following scenarios:
+
+Scenario A — Existing Teacher
+
+A teacher with one active subject logs in.
+
+Expected: existing Teacher Portal works normally and the single subject is selected automatically.
+
+Scenario B — Join Another Subject
+
+Admin generates a valid invitation. The teacher enters the invitation credentials and confirms.
+
+Expected: assignment is created for the authenticated UID and the new subject appears in the switcher.
+
+Scenario C — Switch Between Subjects
+
+Teacher switches between Physics, Mathematics, and Computer Science.
+
+Expected: correct subject context and data load without logout, portal reload, or cross-subject data mixing.
+
+Scenario D — Multiple Sections
+
+Teacher has Physics for two different sections.
+
+Expected: the switcher distinguishes both academic assignments.
+
+Scenario E — Duplicate Redemption
+
+Teacher attempts to join an already assigned subject or reuses a consumed invitation.
+
+Expected: duplicate assignment is prevented and the user sees an accurate message.
+
+Scenario F — Invalid or Expired Credentials
+
+Expected: backend rejects the invitation without creating an assignment.
+
+Scenario G — Concurrent Redemption
+
+Two requests attempt to consume the same single-use invitation simultaneously.
+
+Expected: only one valid redemption succeeds.
+
+Scenario H — Assignment Revocation
+
+Admin revokes one subject assignment.
+
+Expected: it disappears from the switcher, access is blocked, other assignments continue working, and historical data remains intact.
+
+Scenario I — Unauthorized Access
+
+Teacher manually changes a URL, subject ID, assignment ID, or client-side context to access an unassigned subject.
+
+Expected: backend and Firestore Security Rules reject access.
+
+Scenario J — Session and Refresh
+
+Teacher refreshes the page, logs out and logs in again, and opens another Teacher Portal page.
+
+Expected: the last selected valid assignment is restored without restoring revoked access.
+
+Scenario K — Other Roles
+
+Test Master Admin, Student, and CR flows.
+
+Expected: unrelated portal permissions and workflows remain unchanged.
+
+Also run:
+
+- TypeScript checks.
+- Lint checks.
+- Production build.
+- Relevant unit/integration tests.
+- Firebase Emulator Security Rules tests.
+- Existing tests affected by the changes.
+
+Fix errors introduced by this implementation.
+
+19. DOCUMENTATION
+
+Update the project's existing documentation.
+
+Document:
+
+- Multi-subject teaching architecture.
+- Invitation generation and redemption workflow.
+- Firestore data relationships.
+- Backend operations.
+- Security Rules and authorization model.
+- Subject Switcher state management.
+- Revocation behaviour.
+- Required indexes and deployment prerequisites.
+- Test scenarios and verification results.
+
+Follow the project's existing documentation conventions.
+
+Do not create unnecessary duplicate documentation files.
+
+20. FINAL IMPLEMENTATION REPORT
+
+When implementation is complete, provide a concise but technically accurate report.
+
+Include:
+
+1. Features actually implemented.
+2. Existing files/components/services modified.
+3. New files/functions created, if any.
+4. Firestore schema changes.
+5. Security Rules changes.
+6. Tests actually executed and their results.
+7. Any required Firebase configuration, index, or function deployment steps.
+8. Any remaining blockers or limitations.
+
+Clearly distinguish between implemented, tested locally, and requiring deployment.
+
+Never claim a backend function, security rule, or feature is production-ready if it has not been properly verified.
+
+---
+
+FINAL EXECUTION INSTRUCTION
+
+Implement this feature end to end inside the existing AWKUM ClassHub project.
+
+Prioritize correctness, security, usability, and compatibility with the existing system over speed.
+
+Do not merely provide a proposed implementation, sample code, screenshots, or a checklist.
+
+Inspect the existing codebase, make the necessary changes, connect the real frontend to the trusted Firebase backend, validate permissions, run the available tests, fix implementation errors, and report the actual result.
+
+The desired final experience is simple: one teacher logs in once, joins additional subjects using Admin-issued invitation credentials, and seamlessly switches between all authorized teaching assignments through a global Subject Switcher without changing accounts or logging in again.

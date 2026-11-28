@@ -15,13 +15,19 @@
         "isCR": { "type": "boolean" },
         "crStatus": { "type": "string", "enum": ["active", "revoked", "none"] },
         "teacherStatus": { "type": "string", "enum": ["active", "revoked", "none"] },
+        "subjectAccessStatus": { "type": "string", "enum": ["active", "revoked", "none"] },
         "status": { "type": "string", "enum": ["active", "pending", "suspended"] },
         "registeredDate": { "type": "string" },
         "department": { "type": "string" },
         "semester": { "type": "string" },
         "assignedClass": { "type": "string" },
+        "assignedClasses": { "type": "array" },
         "assignedSubjects": { "type": "array" },
-        "avatarUrl": { "type": "string" }
+        "avatarUrl": { "type": "string" },
+        "profileImage": {
+          "type": "object",
+          "description": "Private UID-scoped Cloudinary avatar metadata (publicId, assetId, version, cloudinaryVersion, format, bytes, storageProvider, updatedAt)"
+        }
       },
       "required": ["email", "role", "status"]
     },
@@ -56,8 +62,11 @@
         "name": { "type": "string" },
         "panelType": { "type": "string" },
         "assignedSubjects": { "type": "array" },
+        "assignedClasses": { "type": "array" },
         "assignedClass": { "type": "string" },
+        "lastAssignmentId": { "type": "string" },
         "status": { "type": "string", "enum": ["active", "revoked"] },
+        "subjectAccessStatus": { "type": "string", "enum": ["active", "revoked", "none"] },
         "grantedAt": { "type": "string" },
         "grantedBy": { "type": "string" },
         "revokedAt": { "type": "string" },
@@ -81,6 +90,144 @@
         "timestamp": { "type": "string" }
       },
       "required": ["userEmail", "role", "assignedBy"]
+    },
+    "RoleAuditLog": {
+      "title": "RoleAuditLog",
+      "description": "Immutable administrative audit record for CR role grants, revocations, and scope alterations",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "enum": ["grant_cr", "revoke_cr"] },
+        "targetUid": { "type": "string" },
+        "targetEmail": { "type": "string", "format": "email" },
+        "targetClass": { "type": "string" },
+        "performedBy": { "type": "string" },
+        "reason": { "type": "string" },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["action", "targetEmail", "performedBy", "timestamp"]
+    },
+    "ClassSection": {
+      "title": "ClassSection",
+      "description": "Academic class offering and section with soft-archival support and historical data protection",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "class": { "type": "string" },
+        "section": { "type": "string" },
+        "totalStudents": { "type": "number" },
+        "assignedCR": { "type": "string" },
+        "assignedCREmail": { "type": "string" },
+        "status": { "type": "string", "enum": ["Active", "Inactive", "Archived"] },
+        "isArchived": { "type": "boolean" },
+        "archivedAt": { "type": "string" },
+        "archivedBy": { "type": "string" }
+      },
+      "required": ["class", "section", "status"]
+    },
+    "AcademicClass": {
+      "title": "AcademicClass",
+      "description": "Parent academic class / program cohort managed by Master Admin with registration visibility controls",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "fullName": { "type": "string" },
+        "code": { "type": "string" },
+        "academicSession": { "type": "string" },
+        "status": { "type": "string", "enum": ["Active", "Inactive", "Archived"] },
+        "registrationStatus": { "type": "string", "enum": ["open", "closed"] },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["id", "name", "status", "registrationStatus"]
+    },
+    "AcademicSection": {
+      "title": "AcademicSection",
+      "description": "Unlimited child section belonging strictly to a parent AcademicClass with independent CR and offerings",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "classId": { "type": "string" },
+        "className": { "type": "string" },
+        "name": { "type": "string" },
+        "academicSession": { "type": "string" },
+        "status": { "type": "string", "enum": ["Active", "Inactive", "Archived"] },
+        "registrationStatus": { "type": "string", "enum": ["open", "closed"] },
+        "assignedCRUid": { "type": "string" },
+        "assignedCRName": { "type": "string" },
+        "assignedCREmail": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["id", "classId", "name", "status", "registrationStatus"]
+    },
+    "SubjectCatalogItem": {
+      "title": "SubjectCatalogItem",
+      "description": "Central reusable institutional subject catalogue entry linked into section-specific offerings",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "code": { "type": "string" },
+        "creditHours": { "type": "number" },
+        "department": { "type": "string" },
+        "description": { "type": "string" },
+        "status": { "type": "string", "enum": ["Active", "Inactive", "Archived"] },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["id", "name", "code", "creditHours", "status"]
+    },
+    "StudentEnrollment": {
+      "title": "StudentEnrollment",
+      "description": "Authoritative student-to-section enrollment record bound to Firebase Auth UID with transfer audit trail",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "studentUid": { "type": "string" },
+        "studentEmail": { "type": "string", "format": "email" },
+        "studentName": { "type": "string" },
+        "studentId": { "type": "string" },
+        "classId": { "type": "string" },
+        "className": { "type": "string" },
+        "sectionId": { "type": "string" },
+        "sectionName": { "type": "string" },
+        "assignedClass": { "type": "string" },
+        "academicSession": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "transferred", "inactive"] },
+        "registrationStatus": { "type": "string", "enum": ["approved", "pending", "revoked"] },
+        "enrolledAt": { "type": "string" },
+        "transferredAt": { "type": "string" },
+        "transferredBy": { "type": "string" },
+        "previousEnrollmentId": { "type": "string" },
+        "nextEnrollmentId": { "type": "string" }
+      },
+      "required": ["id", "studentUid", "classId", "sectionId", "status", "enrolledAt"]
+    },
+    "CurriculumSubject": {
+      "title": "CurriculumSubject",
+      "description": "Master curriculum subject with credit hours, teacher assignments, and safe soft-archiving",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "code": { "type": "string" },
+        "creditHours": { "type": "number" },
+        "department": { "type": "string" },
+        "semester": { "type": "string" },
+        "classScope": { "type": "string" },
+        "assignedTeacher": { "type": "string" },
+        "assignedTeacherEmail": { "type": "string" },
+        "assignedTeacherUid": { "type": "string" },
+        "status": { "type": "string", "enum": ["Active", "Inactive", "Archived"] },
+        "isArchived": { "type": "boolean" },
+        "archivedAt": { "type": "string" },
+        "archivedBy": { "type": "string" }
+      },
+      "required": ["name", "code", "creditHours"]
     },
     "AttendanceSession": {
       "title": "AttendanceSession",
@@ -109,23 +256,29 @@
     },
     "Submission": {
       "title": "Submission",
-      "description": "Student assignment submission record with attachments, feedback, and grading",
+      "description": "Student online assignment submission or teacher-recorded physical/hardcopy evaluation record",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
         "assignmentId": { "type": "string" },
         "studentUid": { "type": "string" },
+        "studentId": { "type": "string" },
         "studentEmail": { "type": "string", "format": "email" },
         "studentName": { "type": "string" },
         "subjectId": { "type": "string" },
         "subjectName": { "type": "string" },
+        "submissionType": { "type": "string", "enum": ["online", "physical"] },
         "fileUrl": { "type": "string" },
         "submittedAt": { "type": "string" },
-        "grade": { "type": "string" },
+        "grade": { "type": "number" },
+        "maxMarks": { "type": "number" },
         "feedback": { "type": "string" },
-        "status": { "type": "string" }
+        "status": { "type": "string", "enum": ["submitted", "late", "graded", "not_submitted_zero"] },
+        "submittedPhysically": { "type": "boolean" },
+        "autoZeroed": { "type": "boolean" },
+        "publishedToStudent": { "type": "boolean" }
       },
-      "required": ["assignmentId", "studentEmail", "fileUrl"]
+      "required": ["assignmentId", "studentName"]
     },
     "BrandingConfig": {
       "title": "BrandingConfig",
@@ -195,7 +348,7 @@
     },
     "SubjectTeacherAssignment": {
       "title": "SubjectTeacherAssignment",
-      "description": "Subject-scoped faculty teacher assignment linking a verified teacher UID to an exact subject",
+      "description": "Subject-and-section-scoped faculty teacher assignment linking a verified teacher UID to a course offering",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
@@ -203,6 +356,15 @@
         "subjectName": { "type": "string" },
         "subjectCode": { "type": "string" },
         "assignedClass": { "type": "string" },
+        "classId": { "type": "string" },
+        "className": { "type": "string" },
+        "sectionId": { "type": "string" },
+        "sectionName": { "type": "string" },
+        "institutionId": { "type": "string" },
+        "institutionName": { "type": "string" },
+        "creditHours": { "type": "number" },
+        "invitationId": { "type": "string" },
+        "invitationCode": { "type": "string" },
         "teacherUid": { "type": "string" },
         "teacherEmail": { "type": "string", "format": "email" },
         "teacherName": { "type": "string" },
@@ -210,11 +372,59 @@
         "assignedBy": { "type": "string" },
         "assignedAt": { "type": "string" },
         "revokedBy": { "type": "string" },
+        "revokedByUid": { "type": "string" },
         "revokedAt": { "type": "string" },
         "revocationReason": { "type": "string" },
         "lastConfirmedActiveAt": { "type": "string" }
       },
       "required": ["subjectId", "teacherUid", "teacherEmail", "status", "assignedBy", "assignedAt"]
+    },
+    "SubjectInvitation": {
+      "title": "SubjectInvitation",
+      "description": "Hashed, expirable, usage-bounded subject teaching invitation generated via CSPRNG",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "subjectName": { "type": "string" },
+        "subjectCode": { "type": "string" },
+        "assignedClass": { "type": "string" },
+        "classId": { "type": "string" },
+        "className": { "type": "string" },
+        "sectionId": { "type": "string" },
+        "sectionName": { "type": "string" },
+        "institutionId": { "type": "string" },
+        "institutionName": { "type": "string" },
+        "invitationCode": { "type": "string" },
+        "invitationCodeHash": { "type": "string" },
+        "invitationPasswordHash": { "type": "string" },
+        "status": { "type": "string", "enum": ["available", "active", "reserved", "registration_pending_verification", "claimed", "revoked", "expired"] },
+        "boundTeacherEmail": { "type": "string" },
+        "maxUses": { "type": "number" },
+        "usedCount": { "type": "number" },
+        "redemptions": { "type": "array" },
+        "expiresAt": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["subjectId", "invitationCodeHash", "invitationPasswordHash", "status", "maxUses", "usedCount", "createdAt", "createdBy"]
+    },
+    "InvitationRedemption": {
+      "title": "InvitationRedemption",
+      "description": "Immutable redemption audit record tying an invitation claim to a Firebase UID and assignment ID",
+      "type": "object",
+      "properties": {
+        "invitationId": { "type": "string" },
+        "invitationCode": { "type": "string" },
+        "assignmentId": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "subjectName": { "type": "string" },
+        "assignedClass": { "type": "string" },
+        "teacherUid": { "type": "string" },
+        "teacherEmail": { "type": "string" },
+        "redeemedAt": { "type": "string" }
+      },
+      "required": ["invitationId", "assignmentId", "subjectId", "teacherUid", "redeemedAt"]
     },
     "UserBackupArchive": {
       "title": "UserBackupArchive",
@@ -228,12 +438,267 @@
         "restorationEligible": { "type": "boolean" }
       },
       "required": ["originalDocId", "archiveReason", "migrationTimestamp"]
+    },
+    "TeacherProfile": {
+      "title": "TeacherProfile",
+      "description": "Zero-PII canonical teacher display projection synced with users/{uid} for Student Portal timetable avatar resolution",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Verified Firebase Authentication UID" },
+        "name": { "type": "string" },
+        "department": { "type": "string" },
+        "teacherStatus": { "type": "string", "enum": ["active", "revoked", "none"] },
+        "profileImage": {
+          "type": "object",
+          "description": "Private UID-scoped Cloudinary avatar metadata (publicId, assetId, version, cloudinaryVersion, format, bytes, storageProvider, updatedAt)"
+        },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "name", "teacherStatus"]
+    },
+    "Quiz": {
+      "title": "Quiz",
+      "description": "Teacher-owned section-subject quiz record with roster snapshot status, progress counts, optional temporary assistant pointer, and revisioned finalization metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "institutionId": { "type": "string" },
+        "createdByTeacherUid": { "type": "string" },
+        "teacherAssignmentId": { "type": "string" },
+        "sectionSubjectId": { "type": "string" },
+        "classId": { "type": "string" },
+        "sectionId": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "quizName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "quizNumber": { "type": "number" },
+        "questionCount": { "type": "number" },
+        "totalMarks": { "type": "number" },
+        "quizDate": { "type": "string" },
+        "status": { "type": "string", "enum": ["draft", "in_progress", "awaiting_review", "finalizing", "finalized"] },
+        "rosterStatus": { "type": "string", "enum": ["initializing", "ready", "failed"] },
+        "rosterCount": { "type": "number" },
+        "enteredCount": { "type": "number" },
+        "blankCount": { "type": "number" },
+        "autoZeroCount": { "type": "number" },
+        "resultRevision": { "type": "number" },
+        "currentMarkEntryTaskId": { "type": "string" },
+        "currentAssistantUid": { "type": "string" },
+        "currentAssistantStatus": { "type": "string", "enum": ["assigned", "in_progress", "submitted", "revoked", "expired"] },
+        "currentAssistantExpiresAtMs": { "type": "number" }
+      },
+      "required": ["id", "createdByTeacherUid", "teacherAssignmentId", "sectionSubjectId", "quizName", "totalMarks", "status"]
+    },
+    "QuizStudentResult": {
+      "title": "QuizStudentResult",
+      "description": "Canonical per-student quiz result snapshot keyed by Firebase UID with optimistic concurrency version and explicit vs auto-zero tracking",
+      "type": "object",
+      "properties": {
+        "studentUid": { "type": "string" },
+        "enrollmentId": { "type": "string" },
+        "studentNameSnapshot": { "type": "string" },
+        "rollNumberSnapshot": { "type": "string" },
+        "classId": { "type": "string" },
+        "sectionId": { "type": "string" },
+        "obtainedMarks": { "type": "number" },
+        "entryStatus": { "type": "string", "enum": ["blank", "entered", "auto_zero"] },
+        "entrySource": { "type": "string", "enum": ["none", "teacher", "assistant", "system_finalization"] },
+        "enteredByUid": { "type": "string" },
+        "version": { "type": "number" },
+        "automaticallyZeroed": { "type": "boolean" },
+        "zeroReason": { "type": "string" },
+        "finalizationRevision": { "type": "number" }
+      },
+      "required": ["studentUid", "studentNameSnapshot", "rollNumberSnapshot", "entryStatus", "entrySource", "version"]
+    },
+    "QuizMarkEntryTask": {
+      "title": "QuizMarkEntryTask",
+      "description": "Temporary, quiz-specific mark-entry delegation record for one eligible student without granting permanent roles",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "quizId": { "type": "string" },
+        "teacherUid": { "type": "string" },
+        "helperUid": { "type": "string" },
+        "sectionSubjectId": { "type": "string" },
+        "classId": { "type": "string" },
+        "sectionId": { "type": "string" },
+        "status": { "type": "string", "enum": ["assigned", "in_progress", "submitted", "revoked", "expired"] },
+        "assignedAt": { "type": "string" },
+        "expiresAt": { "type": "string" },
+        "expiresAtMs": { "type": "number" },
+        "submittedAt": { "type": "string" },
+        "revokedAt": { "type": "string" }
+      },
+      "required": ["id", "quizId", "teacherUid", "helperUid", "status", "assignedAt", "expiresAtMs"]
+    },
+    "QuizAuditEvent": {
+      "title": "QuizAuditEvent",
+      "description": "Immutable quiz assessment audit log event readable only by owning teacher or Master Admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "quizId": { "type": "string" },
+        "eventType": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "actorType": { "type": "string", "enum": ["teacher", "assistant", "system", "admin"] },
+        "affectedStudentUid": { "type": "string" },
+        "taskId": { "type": "string" },
+        "revision": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "quizId", "eventType", "actorUid", "actorType", "createdAt"]
+    },
+    "ClassScheduleException": {
+      "title": "ClassScheduleException",
+      "description": "Single-occurrence class cancellation and controlled restoration record bound to an exact recurring timetable entry and date",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "scheduledSessionId": { "type": "string" },
+        "recurringScheduleId": { "type": "string" },
+        "entryId": { "type": "string" },
+        "teacherUid": { "type": "string" },
+        "classId": { "type": "string" },
+        "academicClassId": { "type": "string" },
+        "sectionId": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "sectionSubjectOfferingId": { "type": "string" },
+        "occurrenceDate": { "type": "string" },
+        "status": { "type": "string", "enum": ["cancelled", "restored"] },
+        "cancellationReason": { "type": "string" },
+        "cancellationNote": { "type": "string" },
+        "cancelledBy": { "type": "string" },
+        "cancelledAt": { "type": "string" },
+        "restoredBy": { "type": "string" },
+        "restoredAt": { "type": "string" },
+        "notificationOutboxId": { "type": "string" },
+        "recipientCount": { "type": "number" },
+        "history": { "type": "array" }
+      },
+      "required": ["id", "scheduledSessionId", "entryId", "teacherUid", "subjectId", "occurrenceDate", "status"]
+    },
+    "NotificationOutbox": {
+      "title": "NotificationOutbox",
+      "description": "Idempotent outbox record tracking chunked student notification fan-out for class cancellations and restorations",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "eventId": { "type": "string" },
+        "exceptionId": { "type": "string" },
+        "eventType": { "type": "string", "enum": ["class_cancelled", "class_restored"] },
+        "sectionId": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "teacherUid": { "type": "string" },
+        "occurrenceDate": { "type": "string" },
+        "recipientUids": { "type": "array" },
+        "totalRecipients": { "type": "number" },
+        "deliveredCount": { "type": "number" },
+        "failedCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "processing", "completed", "partial_failure", "failed"] },
+        "pushStatus": { "type": "string", "enum": ["not_configured"] }
+      },
+      "required": ["id", "eventId", "exceptionId", "eventType", "teacherUid", "occurrenceDate", "status"]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "Live multi-portal announcement authored exclusively by Master Admin, active Teacher, or active CR with role/section targeting",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorEmail": { "type": "string" },
+        "authorRole": { "type": "string", "enum": ["admin", "teacher", "cr"] },
+        "audienceRoles": { "type": "array" },
+        "teacherAudienceMode": { "type": "string", "enum": ["students_and_cr", "cr_only"] },
+        "pinPriority": { "type": "string", "enum": ["cr_top", "normal"] },
+        "scope": { "type": "string", "enum": ["institution", "class", "subject"] },
+        "classId": { "type": "string" },
+        "sectionId": { "type": "string" },
+        "targetClass": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "subjectName": { "type": "string" },
+        "urgent": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["published", "withdrawn"] },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": ["title", "message", "authorRole", "status"]
+    },
+    "AnnouncementAcknowledgement": {
+      "title": "AnnouncementAcknowledgement",
+      "description": "Cross-device read-gate acknowledgement persisted after completing the 7-second countdown",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "announcementId": { "type": "string" },
+        "acknowledgedAt": { "type": "string" },
+        "acknowledgedAtMs": { "type": "number" }
+      },
+      "required": ["uid", "announcementId"]
+    },
+    "PushSubscription": {
+      "title": "PushSubscription",
+      "description": "Owner-scoped PWA Web Push subscription and per-category alert preferences",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "role": { "type": "string" },
+        "roles": { "type": "array" },
+        "classId": { "type": "string" },
+        "sectionId": { "type": "string" },
+        "assignedClass": { "type": "string" },
+        "endpoint": { "type": "string" },
+        "subscription": { "type": "object" },
+        "preferences": { "type": "object" }
+      },
+      "required": ["uid", "endpoint", "subscription"]
+    },
+    "ScheduleNotificationConfig": {
+      "title": "ScheduleNotificationConfig",
+      "description": "Mirrored published section timetable configuration used for 7:30 AM PKT daily summaries and 30-minute pre-class alerts",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "scheduleId": { "type": "string" },
+        "classId": { "type": "string" },
+        "status": { "type": "string", "enum": ["published", "draft"] },
+        "semester": { "type": "string" },
+        "startDate": { "type": "string" },
+        "endDate": { "type": "string" },
+        "items": { "type": "array" },
+        "updatedByUid": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "classId", "items"]
+    },
+    "NotificationSchedulerLog": {
+      "title": "NotificationSchedulerLog",
+      "description": "Idempotency ledger preventing duplicate 7:30 AM PKT morning summaries and 30-minute first-class reminders",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "jobType": { "type": "string", "enum": ["morning_summary", "pre_30m_first_class"] },
+        "classId": { "type": "string" },
+        "classKey": { "type": "string" },
+        "dateString": { "type": "string" },
+        "entryId": { "type": "string" },
+        "recipientCount": { "type": "number" },
+        "firedAt": { "type": "string" }
+      },
+      "required": ["id", "jobType", "classId", "dateString"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": "User",
       "description": "Registered student, CR, faculty, and admin user profiles"
+    },
+    "/teacherProfiles/{teacherUid}": {
+      "schema": "TeacherProfile",
+      "description": "Zero-PII canonical faculty display & profileImage projection readable by signed-in students"
     },
     "/crAssignments/{assignmentId}": {
       "schema": "CRAssignment",
@@ -245,11 +710,47 @@
     },
     "/subjectTeacherAssignments/{assignmentId}": {
       "schema": "SubjectTeacherAssignment",
-      "description": "Subject-specific teacher assignments granting management authority over designated course"
+      "description": "Subject-and-section-specific teacher assignments granting management authority over designated course offerings"
+    },
+    "/subjectInvitations/{invitationId}": {
+      "schema": "SubjectInvitation",
+      "description": "Hashed subject teaching invitations supporting multi-use, expiry, email-binding, and revocation"
+    },
+    "/invitationRedemptions/{redemptionId}": {
+      "schema": "InvitationRedemption",
+      "description": "Immutable audit trail of invitation redemptions"
     },
     "/roleAssignments/{docId}": {
       "schema": "RoleAssignment",
       "description": "Role assignment history records"
+    },
+    "/roleAuditLogs/{logId}": {
+      "schema": "RoleAuditLog",
+      "description": "Immutable administrative audit trail of CR grants, revocations, and scope changes"
+    },
+    "/academicClasses/{classId}": {
+      "schema": "AcademicClass",
+      "description": "Parent academic classes and degree cohorts with registration status controls"
+    },
+    "/sections/{sectionId}": {
+      "schema": "AcademicSection",
+      "description": "Unlimited child sections strictly nested under parent academicClasses"
+    },
+    "/subjectCatalog/{catalogId}": {
+      "schema": "SubjectCatalogItem",
+      "description": "Central reusable subject catalogue referenced by section-specific subject offerings"
+    },
+    "/studentEnrollments/{enrollmentId}": {
+      "schema": "StudentEnrollment",
+      "description": "Authoritative UID-bound student enrollments and admin-controlled section transfer history"
+    },
+    "/classes/{classId}": {
+      "schema": "ClassSection",
+      "description": "Legacy-compatible mirrored section documents for attendance and schedule interop"
+    },
+    "/subjects/{subjectId}": {
+      "schema": "CurriculumSubject",
+      "description": "Section-specific subject offerings linking subjectCatalog items to sections and teacher invitations"
     },
     "/attendanceSessions/{sessionId}": {
       "schema": "AttendanceSession",
@@ -282,6 +783,50 @@
     "/auditLogs/{logId}": {
       "schema": "AuditLog",
       "description": "Security audit trail logs"
+    },
+    "/quizzes/{quizId}": {
+      "schema": "Quiz",
+      "description": "Teacher-owned quizzes scoped to exact section-subject offerings"
+    },
+    "/quizzes/{quizId}/students/{studentUid}": {
+      "schema": "QuizStudentResult",
+      "description": "Canonical student roster snapshots and versioned quiz mark rows keyed by Firebase UID"
+    },
+    "/quizzes/{quizId}/auditEvents/{eventId}": {
+      "schema": "QuizAuditEvent",
+      "description": "Immutable audit trail for quiz creation, mark edits, delegation, finalization, reopening, and exports"
+    },
+    "/quizMarkEntryTasks/{taskId}": {
+      "schema": "QuizMarkEntryTask",
+      "description": "Temporary, expiring, quiz-scoped mark-entry tasks assigned to eligible section students"
+    },
+    "/classScheduleExceptions/{exceptionId}": {
+      "schema": "ClassScheduleException",
+      "description": "Authoritative single-occurrence class cancellation and restoration audit records"
+    },
+    "/notificationOutbox/{eventId}": {
+      "schema": "NotificationOutbox",
+      "description": "Outbox tracking idempotent chunked student notifications for class cancellations and restorations"
+    },
+    "/announcements/{announcementId}": {
+      "schema": "Announcement",
+      "description": "Live multi-portal announcements authored strictly by Master Admin, active Teachers, or active CRs"
+    },
+    "/announcementAcknowledgements/{ackId}": {
+      "schema": "AnnouncementAcknowledgement",
+      "description": "Per-user announcement read-gate acknowledgements persisted across devices"
+    },
+    "/pushSubscriptions/{subId}": {
+      "schema": "PushSubscription",
+      "description": "Owner-scoped PWA Web Push subscriptions for announcements, cancellations, assignments, marks, schedule reminders, and attendance"
+    },
+    "/scheduleNotificationConfigs/{configId}": {
+      "schema": "ScheduleNotificationConfig",
+      "description": "Mirrored published section timetable configs for automated PKT schedule alerts"
+    },
+    "/notificationSchedulerLog/{logId}": {
+      "schema": "NotificationSchedulerLog",
+      "description": "Idempotency log preventing duplicate daily morning or 30m pre-class schedule notifications"
     }
   }
 }
