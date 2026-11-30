@@ -25,7 +25,7 @@ export const OfflineBanner: React.FC<OfflineBannerProps> = ({ isOnline, lastSync
         <p className="font-medium leading-snug truncate">
           <span className="font-bold">Offline Mode</span>
           <span className="text-[#E6D8C7]">
-            {' '}— Showing saved Weekly Schedule &amp; Latest Announcements.
+            {' '}— Showing saved schedule, notices, classes, tasks &amp; attendance.
           </span>
         </p>
       </div>

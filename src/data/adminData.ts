@@ -472,6 +472,12 @@ export interface AnnouncementItem {
 export interface BrandingConfig {
   logoUrl: string;
   pwaIconUrl?: string;
+  pwaIcon192Url?: string;
+  pwaIcon512Url?: string;
+  pwaIconMaskable512Url?: string;
+  pwaAppleTouchIconUrl?: string;
+  pwaIconBackground?: string;
+  pwaIconSafeScale?: number;
   bottomImageUrl: string;
   bottomImageEnabled?: boolean;
   bottomImageScale?: number;
@@ -483,6 +489,12 @@ export interface BrandingConfig {
   version: number;
   previousLogoUrl?: string;
   previousPwaIconUrl?: string;
+  previousPwaIcon192Url?: string;
+  previousPwaIcon512Url?: string;
+  previousPwaIconMaskable512Url?: string;
+  previousPwaAppleTouchIconUrl?: string;
+  previousPwaIconBackground?: string;
+  previousPwaIconSafeScale?: number;
   previousBottomImageUrl?: string;
   previousBottomImageEnabled?: boolean;
   previousBottomImageScale?: number;
@@ -493,7 +505,13 @@ export interface BrandingConfig {
 
 export const DEFAULT_BRANDING: BrandingConfig = {
   logoUrl: '/favicon.png',
-  pwaIconUrl: '/icon-512.png',
+  pwaIconUrl: '/pwa-512x512.png',
+  pwaIcon192Url: '',
+  pwaIcon512Url: '',
+  pwaIconMaskable512Url: '',
+  pwaAppleTouchIconUrl: '',
+  pwaIconBackground: 'auto',
+  pwaIconSafeScale: 62,
   bottomImageUrl: '/images/awkum-campus-building.jpg',
   bottomImageEnabled: true,
   bottomImageScale: 100,

@@ -1,20 +1,120 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ShieldCheck,
   Server,
   Database,
   Cloud,
   Key,
-  Lock,
   RefreshCw,
   CheckCircle2,
+  Clock,
+  Bell,
+  Play,
+  AlertTriangle,
 } from 'lucide-react';
 import { runFirebaseHealthCheck, HealthCheckResult } from '../../lib/firebaseHealth';
 import { MASTER_ADMIN_EMAIL } from '../../lib/authService';
+import { AdminUser } from '../../data/adminData';
+import { MasterAdminEmailVerificationCard } from './MasterAdminEmailVerificationCard';
+import { PwaNotificationSetupCard } from '../common/PwaNotificationSetupCard';
+import {
+  AdminSchedulerDiagnosticsResult,
+  AdminSchedulerSimulationResult,
+  fetchAdminSchedulerDiagnostics,
+  runAdminSchedulerSimulation,
+} from '../../lib/pwaNotificationService';
 
-export const SettingsSecurityView: React.FC = () => {
+interface SettingsSecurityViewProps {
+  currentUser?: AdminUser;
+}
+
+function getDefaultKarachiInputs(): { date: string; time: string } {
+  try {
+    const now = new Date();
+    const dateParts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Karachi',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now);
+    const timeParts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Karachi',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(now);
+
+    const getVal = (parts: Intl.DateTimeFormatPart[], t: string) =>
+      parts.find((p) => p.type === t)?.value || '';
+    const date = `${getVal(dateParts, 'year')}-${getVal(dateParts, 'month')}-${getVal(dateParts, 'day')}`;
+    const time = `${getVal(timeParts, 'hour')}:${getVal(timeParts, 'minute')}`;
+    return { date, time };
+  } catch {
+    return { date: '2026-11-30', time: '08:30' };
+  }
+}
+
+function formatSkipReasonLabel(reason: string | null): string {
+  switch (reason) {
+    case 'draft_schedule':
+      return 'Skipped · Draft timetable (unpublished)';
+    case 'calendar_suppressed':
+      return 'Skipped · Academic Calendar holiday/closure';
+    case 'all_classes_cancelled':
+      return 'Skipped · All scheduled classes cancelled';
+    case 'no_classes_today':
+      return 'Skipped · No classes scheduled for day';
+    case 'already_sent':
+      return 'Skipped · Already delivered today (idempotent)';
+    case 'covered_by_combined':
+      return 'Skipped · Covered by 7:30 AM combined alert';
+    case 'already_processing':
+      return 'Skipped · Active lease in progress';
+    case 'retry_backoff':
+      return 'Skipped · Waiting for retry backoff';
+    case 'expired':
+      return 'Skipped · Job expired';
+    case 'outside_time_window':
+      return 'Skipped · Outside 7:30 AM / T-30m alert window';
+    default:
+      return reason ? `Skipped · ${reason}` : 'Skipped';
+  }
+}
+
+export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({ currentUser }) => {
   const [isChecking, setIsChecking] = useState(false);
   const [healthResult, setHealthResult] = useState<HealthCheckResult | null>(null);
+
+  const [isLoadingSchedDiag, setIsLoadingSchedDiag] = useState(false);
+  const [schedDiag, setSchedDiag] = useState<AdminSchedulerDiagnosticsResult | null>(null);
+  const [schedDiagError, setSchedDiagError] = useState<string | null>(null);
+
+  const defaults = getDefaultKarachiInputs();
+  const [simDate, setSimDate] = useState(defaults.date);
+  const [simTime, setSimTime] = useState(defaults.time);
+  const [simSectionFilter, setSimSectionFilter] = useState('');
+  const [isSimulating, setIsSimulating] = useState(false);
+  const [simResult, setSimResult] = useState<AdminSchedulerSimulationResult | null>(null);
+  const [simError, setSimError] = useState<string | null>(null);
+
+  const loadSchedulerDiagnostics = async () => {
+    setIsLoadingSchedDiag(true);
+    setSchedDiagError(null);
+    try {
+      const res = await fetchAdminSchedulerDiagnostics();
+      if (!res.success) {
+        setSchedDiagError(res.error || 'Unable to load scheduler diagnostics.');
+      } else {
+        setSchedDiag(res);
+      }
+    } finally {
+      setIsLoadingSchedDiag(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadSchedulerDiagnostics();
+  }, []);
 
   const handleRunDiagnostics = async () => {
     setIsChecking(true);
@@ -23,6 +123,26 @@ export const SettingsSecurityView: React.FC = () => {
       setHealthResult(result);
     } finally {
       setIsChecking(false);
+    }
+  };
+
+  const handleRunSimulation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSimulating(true);
+    setSimError(null);
+    try {
+      const res = await runAdminSchedulerSimulation({
+        date: simDate || undefined,
+        time: simTime || undefined,
+        sectionKey: simSectionFilter.trim() || undefined,
+      });
+      if (!res.success) {
+        setSimError(res.error || 'Simulation failed.');
+      } else {
+        setSimResult(res);
+      }
+    } finally {
+      setIsSimulating(false);
     }
   };
 
@@ -51,6 +171,20 @@ export const SettingsSecurityView: React.FC = () => {
           Verified Active
         </span>
       </div>
+
+      {/* 2b. Master Admin Email Verification (Settings & Security only) */}
+      <MasterAdminEmailVerificationCard currentUser={currentUser} />
+
+      {/* 2c. Operating-System Push Notifications & Self-Test (current Master Admin device) */}
+      {currentUser && (
+        <PwaNotificationSetupCard
+          uid={currentUser.uid || currentUser.id}
+          email={currentUser.email}
+          role="admin"
+          roles={currentUser.roles || ['master_admin']}
+          compact
+        />
+      )}
 
       {/* 3. System Health & Infrastructure Diagnostics */}
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 shadow-2xs space-y-4">
@@ -144,6 +278,331 @@ export const SettingsSecurityView: React.FC = () => {
               <span>Security Rules Enforcement:</span>
               <span className="font-bold text-[#668064]">{healthResult.securityRulesStatus}</span>
             </div>
+          </div>
+        )}
+      </div>
+
+      {/* 3b. Automated Class Notification Scheduler Diagnostics */}
+      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 shadow-2xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E6D8C7]">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 bg-[#F8F0E5] text-[#493222] rounded-xl border border-[#E6D8C7]">
+              <Bell className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-[#38271C]">
+                Automated Class Notification Scheduler Diagnostics
+              </h2>
+              <p className="text-xs text-[#806A56]">
+                External cron execution state, PKT delivery totals, and upcoming reminder slots
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={loadSchedulerDiagnostics}
+            disabled={isLoadingSchedDiag}
+            className="px-3.5 py-1.5 bg-[#493222] hover:bg-[#38271C] text-xs font-bold text-[#FFF9F1] rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSchedDiag ? 'animate-spin' : ''}`} />
+            <span>Refresh Status</span>
+          </button>
+        </div>
+
+        {schedDiagError && (
+          <div className="p-3 bg-[#FDECEA] border border-[#E6B8B3] rounded-2xl text-xs text-[#9E2A2B] flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{schedDiagError}</span>
+          </div>
+        )}
+
+        {schedDiag && (
+          <div className="space-y-4 text-xs">
+            {/* Runtime metadata */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl">
+                <span className="text-[10px] uppercase tracking-wider text-[#806A56] font-bold block">
+                  Scheduler Mode
+                </span>
+                <span className="font-bold text-[#38271C] mt-0.5 block">
+                  {schedDiag.schedulerMode}
+                </span>
+                <span className="text-[10px] text-[#668064] block mt-0.5">
+                  Auth: {schedDiag.schedulerAuthMode} ({schedDiag.cronSecretConfigured ? 'Configured' : 'Missing'})
+                </span>
+              </div>
+
+              <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl">
+                <span className="text-[10px] uppercase tracking-wider text-[#806A56] font-bold block">
+                  Last Tick Status
+                </span>
+                <span className="font-bold text-[#38271C] mt-0.5 block capitalize">
+                  {schedDiag.lastSchedulerTickStatus}
+                </span>
+                <span className="text-[10px] text-[#806A56] block mt-0.5">
+                  {schedDiag.lastSuccessfulSchedulerTickAt
+                    ? new Date(schedDiag.lastSuccessfulSchedulerTickAt).toLocaleString()
+                    : 'No tick recorded yet'}
+                </span>
+              </div>
+
+              <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl">
+                <span className="text-[10px] uppercase tracking-wider text-[#806A56] font-bold block">
+                  PKT Clock & Web Push
+                </span>
+                <span className="font-bold text-[#38271C] mt-0.5 block">
+                  {schedDiag.dateString} · {schedDiag.karachiTime12h}
+                </span>
+                <span className="text-[10px] text-[#668064] block mt-0.5">
+                  VAPID: {schedDiag.vapidConfigured ? 'Configured' : 'Missing'} · Pending: {schedDiag.pendingSchedulerWorkCount}
+                </span>
+              </div>
+
+              <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl">
+                <span className="text-[10px] uppercase tracking-wider text-[#806A56] font-bold block">
+                  Published Sections
+                </span>
+                <span className="font-bold text-[#38271C] mt-0.5 block">
+                  {schedDiag.publishedSectionsCount} active timetable(s)
+                </span>
+                <span className="text-[10px] text-[#806A56] block mt-0.5">
+                  Duration:{' '}
+                  {schedDiag.lastSchedulerProcessingDurationMs !== null
+                    ? `${schedDiag.lastSchedulerProcessingDurationMs} ms`
+                    : '—'}
+                </span>
+              </div>
+            </div>
+
+            {/* Today's processed counts */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="p-3 bg-[#F8F0E5]/70 border border-[#E6D8C7] rounded-2xl">
+                <span className="text-[10px] text-[#806A56] block">Morning Alerts Sent</span>
+                <span className="text-base font-bold text-[#38271C]">
+                  {schedDiag.todayCounts.morningNotificationsProcessed}
+                </span>
+              </div>
+              <div className="p-3 bg-[#F8F0E5]/70 border border-[#E6D8C7] rounded-2xl">
+                <span className="text-[10px] text-[#806A56] block">T-30 Reminders Sent</span>
+                <span className="text-base font-bold text-[#38271C]">
+                  {schedDiag.todayCounts.pre30RemindersProcessed}
+                </span>
+              </div>
+              <div className="p-3 bg-[#F8F0E5]/70 border border-[#E6D8C7] rounded-2xl">
+                <span className="text-[10px] text-[#806A56] block">Combined Alerts Sent</span>
+                <span className="text-base font-bold text-[#38271C]">
+                  {schedDiag.todayCounts.combinedNotificationsProcessed}
+                </span>
+              </div>
+              <div className="p-3 bg-[#F8F0E5]/70 border border-[#E6D8C7] rounded-2xl">
+                <span className="text-[10px] text-[#806A56] block">Failed Deliveries Today</span>
+                <span
+                  className={`text-base font-bold ${
+                    schedDiag.todayCounts.failedDeliveriesCount > 0 ? 'text-[#C84B31]' : 'text-[#668064]'
+                  }`}
+                >
+                  {schedDiag.todayCounts.failedDeliveriesCount}
+                </span>
+              </div>
+            </div>
+
+            {schedDiag.lastError && (
+              <div className="p-3 bg-[#FFF4E5] border border-[#E6C59C] rounded-2xl text-xs text-[#6B4423] flex items-center justify-between gap-2">
+                <span>
+                  Last redacted scheduler notice: stage <strong>{schedDiag.lastError.stage || 'unknown'}</strong> · code{' '}
+                  <strong>{schedDiag.lastError.code || 'UNKNOWN'}</strong>
+                </span>
+              </div>
+            )}
+
+            {/* Next upcoming reminder times */}
+            <div className="space-y-2">
+              <div className="font-bold text-[#38271C] flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-[#493222]" />
+                <span>Next Upcoming Reminder Windows (Today · Asia/Karachi)</span>
+              </div>
+              {schedDiag.upcomingReminders.length === 0 ? (
+                <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl text-[#806A56]">
+                  No remaining morning or T-30 reminder slots pending for today.
+                </div>
+              ) : (
+                <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                  {schedDiag.upcomingReminders.map((slot, idx) => (
+                    <div
+                      key={`${slot.classId}_${slot.reminderType}_${idx}`}
+                      className="p-2.5 bg-white border border-[#E6D8C7] rounded-2xl flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div>
+                        <span className="font-bold text-[#38271C]">{slot.classId}</span>
+                        <span className="text-[#806A56] ml-2">
+                          {slot.reminderType === 'morning_summary'
+                            ? 'Morning Summary'
+                            : `T-30m First Class (${slot.subjectName} · ${slot.classStartTime12h})`}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-bold text-[#493222]">
+                          {slot.triggerTime12h} PKT
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            slot.status === 'due_now'
+                              ? 'bg-[#EAF2E9] text-[#668064]'
+                              : 'bg-[#F8F0E5] text-[#806A56]'
+                          }`}
+                        >
+                          {slot.status === 'due_now' ? 'DUE NOW' : 'UPCOMING'}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 3c. Admin-Only Scheduler Dry Run / Simulation */}
+      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 shadow-2xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E6D8C7]">
+          <div>
+            <h2 className="text-sm font-bold text-[#38271C]">
+              Scheduler Dry-Run Simulator (PKT Preview)
+            </h2>
+            <p className="text-xs text-[#806A56] mt-0.5">
+              Simulates which sections would trigger 7:30 AM or T-30m alerts at a chosen Asia/Karachi date &amp; time. Sends 0 pushes and writes 0 database records.
+            </p>
+          </div>
+          <span className="px-2.5 py-1 bg-[#EAF2E9] text-[#668064] text-[10px] font-bold rounded-full">
+            READ-ONLY DRY RUN
+          </span>
+        </div>
+
+        <form onSubmit={handleRunSimulation} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end text-xs">
+          <div>
+            <label className="block font-bold text-[#38271C] mb-1">PKT Date</label>
+            <input
+              type="date"
+              value={simDate}
+              onChange={(e) => setSimDate(e.target.value)}
+              className="w-full px-3 py-2 bg-white border border-[#E6D8C7] rounded-xl text-[#38271C] focus:outline-none focus:border-[#493222]"
+            />
+          </div>
+          <div>
+            <label className="block font-bold text-[#38271C] mb-1">PKT Time (24h)</label>
+            <input
+              type="time"
+              value={simTime}
+              onChange={(e) => setSimTime(e.target.value)}
+              className="w-full px-3 py-2 bg-white border border-[#E6D8C7] rounded-xl text-[#38271C] focus:outline-none focus:border-[#493222]"
+            />
+          </div>
+          <div>
+            <label className="block font-bold text-[#38271C] mb-1">Section Filter (Optional)</label>
+            <input
+              type="text"
+              placeholder="e.g. BSCS 5th Semester — Section A"
+              value={simSectionFilter}
+              onChange={(e) => setSimSectionFilter(e.target.value)}
+              className="w-full px-3 py-2 bg-white border border-[#E6D8C7] rounded-xl text-[#38271C] placeholder:text-[#B5A391] focus:outline-none focus:border-[#493222]"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={isSimulating}
+            className="px-4 py-2 bg-[#493222] hover:bg-[#38271C] text-xs font-bold text-[#FFF9F1] rounded-xl flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 h-[34px]"
+          >
+            <Play className="w-3.5 h-3.5" />
+            <span>{isSimulating ? 'Simulating...' : 'Run Dry-Run Simulation'}</span>
+          </button>
+        </form>
+
+        {simError && (
+          <div className="p-3 bg-[#FDECEA] border border-[#E6B8B3] rounded-2xl text-xs text-[#9E2A2B]">
+            {simError}
+          </div>
+        )}
+
+        {simResult && (
+          <div className="space-y-3 text-xs">
+            <div className="p-3 bg-[#F8F0E5] border border-[#E6D8C7] rounded-2xl flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[#38271C] font-bold">
+                Simulated: {simResult.simulatedDateString} ({simResult.weekday}) at{' '}
+                {simResult.simulatedKarachiTime12h} PKT
+              </div>
+              <div className="text-[#806A56]">
+                Sections: <strong>{simResult.summary.totalSectionsEvaluated}</strong> · Due now:{' '}
+                <strong className="text-[#668064]">{simResult.summary.sectionsDueNowCount}</strong> · Skipped:{' '}
+                <strong>{simResult.summary.sectionsSkippedCount}</strong> · Eligible recipients (due):{' '}
+                <strong>{simResult.summary.totalEligibleRecipientsAcrossDueSections}</strong> · Subscribed devices:{' '}
+                <strong>{simResult.summary.totalSubscribedDevicesAcrossDueSections}</strong>
+              </div>
+            </div>
+
+            {simResult.sections.length === 0 ? (
+              <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl text-[#806A56]">
+                No matching schedules found for this simulation filter.
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                {simResult.sections.map((sec) => (
+                  <div
+                    key={`${sec.classKey}_${sec.scheduleStatus}`}
+                    className="p-3.5 bg-white border border-[#E6D8C7] rounded-2xl space-y-1.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-bold text-[#38271C]">{sec.classId}</div>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                          sec.decision === 'would_dispatch'
+                            ? 'bg-[#EAF2E9] text-[#668064]'
+                            : 'bg-[#F8F0E5] text-[#806A56]'
+                        }`}
+                      >
+                        {sec.decision === 'would_dispatch'
+                          ? `WOULD DISPATCH (${sec.dueJobTypes.join(', ')})`
+                          : formatSkipReasonLabel(sec.skipReason)}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[#806A56] flex flex-wrap gap-x-4 gap-y-1">
+                      <span>
+                        Status: <strong className="text-[#38271C]">{sec.scheduleStatus}</strong>
+                      </span>
+                      <span>
+                        First Valid Class:{' '}
+                        <strong className="text-[#38271C]">
+                          {sec.firstValidClass
+                            ? `${sec.firstValidClass.subjectName} (${sec.firstValidClass.startTime12h}, ${sec.firstValidClass.room})`
+                            : 'None'}
+                        </strong>
+                      </span>
+                      <span>
+                        Calculated T-30m:{' '}
+                        <strong className="text-[#38271C]">{sec.calculatedPre30Time12h || '—'}</strong>
+                      </span>
+                      <span>
+                        Recipients / Subscribed Devices:{' '}
+                        <strong className="text-[#38271C]">
+                          {sec.eligibleRecipientCount} / {sec.subscribedDeviceCount}
+                        </strong>
+                      </span>
+                    </div>
+                    {sec.suppressedByCalendar && sec.calendarMessage && (
+                      <div className="text-[11px] text-[#9E2A2B]">
+                        Calendar reason: {sec.calendarMessage}
+                      </div>
+                    )}
+                    {sec.scheduleStatus === 'published' && sec.hasClassesToday && (
+                      <div className="text-[10px] text-[#806A56]">
+                        Idempotency logs — Morning: <strong>{sec.morningLogStatus}</strong> · T-30:{' '}
+                        <strong>{sec.pre30LogStatus}</strong> · Combined: <strong>{sec.combinedLogStatus}</strong>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>

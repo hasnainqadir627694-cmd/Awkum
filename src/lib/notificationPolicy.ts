@@ -269,6 +269,7 @@ export interface SectionScheduleAlertEvaluation {
   cancelledCount: number;
   firstActiveClass: ScheduledClassOccurrence | null;
   morningWindowActive: boolean;
+  morningEndCutoffMinutes?: number;
   morningJobKey: string | null;
   morningPayload: MinimalNotificationPayload | null;
   pre30WindowActive: boolean;
@@ -297,7 +298,8 @@ function isValidScheduledOccurrenceForAlerts(occ: ScheduledClassOccurrence): boo
  * Deterministically evaluates today's Asia/Karachi schedule reminders for a single section:
  * 1) 7:30 AM PKT Morning Summary (ONLY if >=1 valid non-cancelled class exists today)
  * 2) 30-Minute First-Class Reminder (ONLY for the section's first valid non-cancelled class today)
- * 3) Combined alert when both windows coincide (e.g., 08:00 AM first class at 07:30 AM PKT)
+ * 3) Combined alert when both windows coincide (e.g., <= 08:00 AM first class at 07:30 AM PKT,
+ *    or catch-up tick when the 07:30 AM morning alert was missed and both windows are active)
  *
  * Combines SOURCE A (CR-published schedule + date overrides) with SOURCE B (Admin Academic Calendar).
  */
@@ -451,8 +453,7 @@ export function evaluateSectionScheduleAlertWindows(params: {
     teacherName: firstActiveClass.teacherName,
   });
 
-  const combinedWindowActive =
-    morningWindowActive && pre30WindowActive && triggerAtMin <= SCHEDULE_MORNING_SUMMARY_MINUTES_PKT;
+  const combinedWindowActive = morningWindowActive && pre30WindowActive;
   const combinedJobKey = `combined_${classKey}_${dateString}_${safePolicyIdSegment(firstActiveClass.entryId)}`;
   const combinedPayload = formatScheduleMorningAndPre30CombinedNotification({
     sectionLabel,
@@ -475,6 +476,7 @@ export function evaluateSectionScheduleAlertWindows(params: {
     cancelledCount,
     firstActiveClass,
     morningWindowActive,
+    morningEndCutoffMinutes: morningEndCutoff,
     morningJobKey,
     morningPayload,
     pre30WindowActive,
@@ -613,6 +615,7 @@ export interface TeacherScheduleAlertEvaluation {
   classes: TeacherScheduledAlertOccurrence[];
   firstActiveClass: TeacherScheduledAlertOccurrence | null;
   morningWindowActive: boolean;
+  morningEndCutoffMinutes?: number;
   morningJobKey: string | null;
   morningPayload: MinimalNotificationPayload | null;
   pre30WindowActive: boolean;
@@ -634,7 +637,8 @@ function safePolicyIdSegment(val: string): string {
  * 1) 7:30 AM PKT Morning Summary (ONLY on days with >= 1 valid non-cancelled class)
  * 2) 30-Minute Pre-Class Reminder ONLY before the teacher's FIRST valid non-cancelled class that day
  *    (recalculates dynamically if the earliest class is cancelled)
- * 3) Combined alert when both 7:30 AM summary and first-class T-30m coincide (e.g., 08:00 AM class)
+ * 3) Combined alert when both 7:30 AM summary and first-class T-30m coincide (e.g., <= 08:00 AM class
+ *    or catch-up tick after a missed 07:30 AM window)
  */
 export function evaluateTeacherScheduleAlertWindows(params: {
   teacherUid: string;
@@ -850,10 +854,7 @@ export function evaluateTeacherScheduleAlertWindows(params: {
 
   const pre30WindowActive = firstActiveClass.pre30WindowActive;
   const duePre30Classes = pre30WindowActive ? [firstActiveClass] : [];
-  const combinedWindowActive =
-    morningWindowActive &&
-    pre30WindowActive &&
-    firstActiveClass.pre30TriggerMinutes <= TEACHER_MORNING_SUMMARY_MINUTES_PKT;
+  const combinedWindowActive = morningWindowActive && pre30WindowActive;
   const combinedJobKey = `teacher_combined_${safeUid}_${dateString}_${safePolicyIdSegment(firstActiveClass.occurrence.entryId)}`;
   const combinedPayload = formatTeacherMorningAndPre30CombinedNotification({
     activeCount: classes.length,
@@ -876,6 +877,7 @@ export function evaluateTeacherScheduleAlertWindows(params: {
     classes,
     firstActiveClass,
     morningWindowActive,
+    morningEndCutoffMinutes: morningEndCutoff,
     morningJobKey,
     morningPayload,
     pre30WindowActive,

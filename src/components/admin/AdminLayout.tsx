@@ -756,7 +756,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
 
           {activeView === 'logs' && <SystemActivityLogsView logs={auditLogs} />}
 
-          {activeView === 'settings' && <SettingsSecurityView />}
+          {activeView === 'settings' && <SettingsSecurityView currentUser={currentUser} />}
 
           {activeView === 'danger-zone' && canAccessDangerZone && (
             <DangerZoneResetView

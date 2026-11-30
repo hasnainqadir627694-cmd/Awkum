@@ -361,7 +361,10 @@ test('Task 5: Single root-scoped service worker public/sw.js is preserved withou
   assert.equal(publicFiles.includes('firebase-messaging-sw.js'), false, 'No FCM service worker should be added');
 
   const mainSrc = fs.readFileSync(path.join(ROOT, 'src/main.tsx'), 'utf8');
-  assert.ok(mainSrc.includes("navigator.serviceWorker.register('/sw.js')"));
+  assert.match(
+    mainSrc,
+    /navigator\.serviceWorker\s*\.register\(\s*['"]\/sw\.js['"]\s*,\s*\{\s*scope:\s*['"]\/['"]\s*\}\s*\)/
+  );
 
   const swSrc = fs.readFileSync(path.join(ROOT, 'public/sw.js'), 'utf8');
   assert.ok(swSrc.includes("self.addEventListener('push'"));

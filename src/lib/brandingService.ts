@@ -159,7 +159,15 @@ export function subscribeToBranding(
       if (snapshot.exists()) {
         const data = snapshot.data();
         const updatedConfig: BrandingConfig = {
-          logoUrl: data.logoUrl || '',
+          logoUrl: data.logoUrl || data.logoDataUrl || '',
+          pwaIconUrl: data.pwaIconUrl || data.pwaIconDataUrl || data.logoUrl || data.logoDataUrl || '',
+          pwaIcon192Url: data.pwaIcon192Url || '',
+          pwaIcon512Url: data.pwaIcon512Url || '',
+          pwaIconMaskable512Url: data.pwaIconMaskable512Url || '',
+          pwaAppleTouchIconUrl: data.pwaAppleTouchIconUrl || '',
+          pwaIconBackground: data.pwaIconBackground || 'auto',
+          pwaIconSafeScale:
+            typeof data.pwaIconSafeScale === 'number' ? data.pwaIconSafeScale : DEFAULT_BRANDING.pwaIconSafeScale,
           bottomImageUrl: data.bottomImageUrl || DEFAULT_BRANDING.bottomImageUrl,
           bottomImageEnabled: data.bottomImageEnabled !== undefined ? data.bottomImageEnabled : true,
           bottomImageScale: data.bottomImageScale !== undefined ? data.bottomImageScale : 100,
@@ -170,6 +178,13 @@ export function subscribeToBranding(
           updatedBy: data.updatedBy || 'Master Admin',
           version: data.version || 1,
           previousLogoUrl: data.previousLogoUrl,
+          previousPwaIconUrl: data.previousPwaIconUrl,
+          previousPwaIcon192Url: data.previousPwaIcon192Url,
+          previousPwaIcon512Url: data.previousPwaIcon512Url,
+          previousPwaIconMaskable512Url: data.previousPwaIconMaskable512Url,
+          previousPwaAppleTouchIconUrl: data.previousPwaAppleTouchIconUrl,
+          previousPwaIconBackground: data.previousPwaIconBackground,
+          previousPwaIconSafeScale: data.previousPwaIconSafeScale,
           previousBottomImageUrl: data.previousBottomImageUrl,
           previousBottomImageEnabled: data.previousBottomImageEnabled,
           previousBottomImageScale: data.previousBottomImageScale,
@@ -211,7 +226,15 @@ export async function getPublishedBranding(): Promise<BrandingConfig> {
     if (snap && snap.exists()) {
       const data = snap.data();
       const config: BrandingConfig = {
-        logoUrl: data.logoUrl || '',
+        logoUrl: data.logoUrl || data.logoDataUrl || '',
+        pwaIconUrl: data.pwaIconUrl || data.pwaIconDataUrl || data.logoUrl || data.logoDataUrl || '',
+        pwaIcon192Url: data.pwaIcon192Url || '',
+        pwaIcon512Url: data.pwaIcon512Url || '',
+        pwaIconMaskable512Url: data.pwaIconMaskable512Url || '',
+        pwaAppleTouchIconUrl: data.pwaAppleTouchIconUrl || '',
+        pwaIconBackground: data.pwaIconBackground || 'auto',
+        pwaIconSafeScale:
+          typeof data.pwaIconSafeScale === 'number' ? data.pwaIconSafeScale : DEFAULT_BRANDING.pwaIconSafeScale,
         bottomImageUrl: data.bottomImageUrl || DEFAULT_BRANDING.bottomImageUrl,
         bottomImageEnabled: data.bottomImageEnabled !== undefined ? data.bottomImageEnabled : true,
         bottomImageScale: data.bottomImageScale !== undefined ? data.bottomImageScale : 100,
@@ -222,6 +245,13 @@ export async function getPublishedBranding(): Promise<BrandingConfig> {
         updatedBy: data.updatedBy || 'Master Admin',
         version: data.version || 1,
         previousLogoUrl: data.previousLogoUrl,
+        previousPwaIconUrl: data.previousPwaIconUrl,
+        previousPwaIcon192Url: data.previousPwaIcon192Url,
+        previousPwaIcon512Url: data.previousPwaIcon512Url,
+        previousPwaIconMaskable512Url: data.previousPwaIconMaskable512Url,
+        previousPwaAppleTouchIconUrl: data.previousPwaAppleTouchIconUrl,
+        previousPwaIconBackground: data.previousPwaIconBackground,
+        previousPwaIconSafeScale: data.previousPwaIconSafeScale,
         previousBottomImageUrl: data.previousBottomImageUrl,
         previousBottomImageEnabled: data.previousBottomImageEnabled,
         previousBottomImageScale: data.previousBottomImageScale,
@@ -320,6 +350,26 @@ export async function publishBranding(
       newConfig.pwaIconUrl !== undefined
         ? newConfig.pwaIconUrl
         : (current.pwaIconUrl || current.logoUrl),
+    pwaIcon192Url:
+      newConfig.pwaIcon192Url !== undefined ? newConfig.pwaIcon192Url : (current.pwaIcon192Url || ''),
+    pwaIcon512Url:
+      newConfig.pwaIcon512Url !== undefined ? newConfig.pwaIcon512Url : (current.pwaIcon512Url || ''),
+    pwaIconMaskable512Url:
+      newConfig.pwaIconMaskable512Url !== undefined
+        ? newConfig.pwaIconMaskable512Url
+        : (current.pwaIconMaskable512Url || ''),
+    pwaAppleTouchIconUrl:
+      newConfig.pwaAppleTouchIconUrl !== undefined
+        ? newConfig.pwaAppleTouchIconUrl
+        : (current.pwaAppleTouchIconUrl || ''),
+    pwaIconBackground:
+      newConfig.pwaIconBackground !== undefined
+        ? newConfig.pwaIconBackground
+        : (current.pwaIconBackground || 'auto'),
+    pwaIconSafeScale:
+      newConfig.pwaIconSafeScale !== undefined
+        ? newConfig.pwaIconSafeScale
+        : (current.pwaIconSafeScale ?? DEFAULT_BRANDING.pwaIconSafeScale),
     bottomImageUrl:
       newConfig.bottomImageUrl !== undefined
         ? newConfig.bottomImageUrl
@@ -348,35 +398,59 @@ export async function publishBranding(
     }),
     updatedBy: adminEmail,
     version: (current.version || 1) + 1,
-    previousLogoUrl: current.logoUrl,
-    previousPwaIconUrl: current.pwaIconUrl || current.logoUrl,
-    previousBottomImageUrl: current.bottomImageUrl,
+    // Keep rollback history lightweight (avoid duplicating large base64 data URLs past Firestore's 1 MiB limit)
+    previousLogoUrl: current.logoUrl?.startsWith('data:') ? '' : current.logoUrl,
+    previousPwaIconUrl: (current.pwaIconUrl || current.logoUrl)?.startsWith('data:')
+      ? ''
+      : (current.pwaIconUrl || current.logoUrl),
+    previousPwaIcon192Url: current.pwaIcon192Url?.startsWith('data:') ? '' : (current.pwaIcon192Url || ''),
+    previousPwaIcon512Url: current.pwaIcon512Url?.startsWith('data:') ? '' : (current.pwaIcon512Url || ''),
+    previousPwaIconMaskable512Url: current.pwaIconMaskable512Url?.startsWith('data:')
+      ? ''
+      : (current.pwaIconMaskable512Url || ''),
+    previousPwaAppleTouchIconUrl: current.pwaAppleTouchIconUrl?.startsWith('data:')
+      ? ''
+      : (current.pwaAppleTouchIconUrl || ''),
+    previousPwaIconBackground: current.pwaIconBackground || 'auto',
+    previousPwaIconSafeScale: current.pwaIconSafeScale ?? DEFAULT_BRANDING.pwaIconSafeScale,
+    previousBottomImageUrl: current.bottomImageUrl?.startsWith('data:') ? '' : current.bottomImageUrl,
     previousBottomImageEnabled: current.bottomImageEnabled,
     previousBottomImageScale: current.bottomImageScale,
-    previousBgImageUrl: current.bgImageUrl,
+    previousBgImageUrl: current.bgImageUrl?.startsWith('data:') ? '' : current.bgImageUrl,
     previousBgImageEnabled: current.bgImageEnabled,
     previousBgImageScale: current.bgImageScale,
   };
 
   if (db) {
-    try {
-      const docRefConfig = doc(db, 'config', 'branding');
-      const docRefPages = doc(db, 'pages', 'branding_settings');
-      const docRefSettings = doc(db, 'branding', 'settings');
-      const payload = {
-        ...updated,
-        logoDataUrl: updated.logoUrl,
-        pwaIconDataUrl: updated.pwaIconUrl || updated.logoUrl,
-        publishedAt: serverTimestamp(),
-      };
-      await Promise.allSettled([
-        setDoc(docRefConfig, payload, { merge: true }),
-        setDoc(docRefPages, payload, { merge: true }),
-        setDoc(docRefSettings, payload, { merge: true }),
-      ]);
-    } catch (err) {
-      console.info('[Branding Service] Firestore write notice:', err);
+    const docRefConfig = doc(db, 'config', 'branding');
+    const docRefPages = doc(db, 'pages', 'branding_settings');
+    const docRefSettings = doc(db, 'branding', 'settings');
+    const payload = {
+      ...updated,
+      logoDataUrl: updated.logoUrl,
+      pwaIconDataUrl: updated.pwaIconUrl || updated.logoUrl,
+      publishedAt: serverTimestamp(),
+    };
+
+    // Guard against Firestore's 1 MiB document size ceiling before writing
+    const approxBytes = JSON.stringify({
+      ...payload,
+      publishedAt: null,
+    }).length;
+    if (approxBytes > 950_000) {
+      throw new Error(
+        'Branding image payload is too large to save directly (Cloudinary upload did not return a hosted URL). Please upload a smaller PNG/WebP icon or check Cloudinary credentials.'
+      );
     }
+
+    // Authoritative write to config/branding MUST succeed; never silently swallow failures
+    await setDoc(docRefConfig, payload, { merge: true });
+
+    // Best-effort mirrors for legacy listeners
+    await Promise.allSettled([
+      setDoc(docRefPages, payload, { merge: true }),
+      setDoc(docRefSettings, payload, { merge: true }),
+    ]);
   }
 
   // Save synchronously to client local storage cache and force instant visual asset re-render across DOM & PWA
@@ -411,6 +485,12 @@ export async function rollbackBranding(adminEmail: string): Promise<BrandingConf
     {
       logoUrl: current.previousLogoUrl || '',
       pwaIconUrl: current.previousPwaIconUrl || current.previousLogoUrl || '',
+      pwaIcon192Url: current.previousPwaIcon192Url || '',
+      pwaIcon512Url: current.previousPwaIcon512Url || '',
+      pwaIconMaskable512Url: current.previousPwaIconMaskable512Url || '',
+      pwaAppleTouchIconUrl: current.previousPwaAppleTouchIconUrl || '',
+      pwaIconBackground: current.previousPwaIconBackground || 'auto',
+      pwaIconSafeScale: current.previousPwaIconSafeScale ?? DEFAULT_BRANDING.pwaIconSafeScale,
       bottomImageUrl: current.previousBottomImageUrl || DEFAULT_BRANDING.bottomImageUrl,
       bgImageUrl: current.previousBgImageUrl || '',
       bgImageEnabled: current.previousBgImageEnabled !== undefined ? current.previousBgImageEnabled : false,

@@ -89,6 +89,13 @@ import {
   getCachedOfflineStudentSessionFromSW,
   clearOfflineCacheInSW,
 } from './lib/offlineCacheService';
+import {
+  readInstantSessionSnapshot,
+  saveInstantSessionSnapshot,
+  readInstantStudentPortalSnapshot,
+  saveInstantStudentPortalSnapshot,
+  clearAllInstantHydrationCaches,
+} from './lib/instantHydrationCache';
 import { motion, AnimatePresence } from 'motion/react';
 
 // Screens & Layouts
@@ -121,16 +128,73 @@ import {
   PendingVerificationContext,
 } from './components/screens/EmailVerificationPendingScreen';
 
-// Lazy-loaded portals & secondary screens so students on mobile don't download Admin/Teacher/CR bundles upfront
-const AdminLayout = lazy(() =>
-  import('./components/admin/AdminLayout').then((m) => ({ default: m.AdminLayout }))
-);
-const TeacherLayout = lazy(() =>
-  import('./components/teacher/TeacherLayout').then((m) => ({ default: m.TeacherLayout }))
-);
-const CRLayout = lazy(() =>
-  import('./components/cr/CRLayout').then((m) => ({ default: m.CRLayout }))
-);
+// Portal Layouts (statically imported so portal entry never fails with a dynamic chunk/proxy fetch error)
+import { AdminLayout } from './components/admin/AdminLayout';
+import { TeacherLayout } from './components/teacher/TeacherLayout';
+import { CRLayout } from './components/cr/CRLayout';
+
+function preloadPortalBundleForRole(_role: UserRole | null | undefined, _mode: 'student' | 'cr' = 'student'): void {
+  // No-op: portal layouts are statically bundled for instant, fault-tolerant rendering
+}
+
+function buildStudentProfileFromUser(user: AdminUser, prev?: StudentProfile): StudentProfile {
+  const cleanStudentName =
+    user.name && !user.name.includes('@')
+      ? user.name
+      : user.email
+      ? user.email
+          .split('@')[0]
+          .replace(/[._-]/g, ' ')
+          .replace(/\d+/g, '')
+          .trim()
+          .replace(/\b\w/g, (c) => c.toUpperCase())
+      : 'Student';
+
+  const sameUser = Boolean(prev && prev.uid && prev.uid === user.uid);
+  return {
+    id: user.studentId || user.id || (sameUser ? prev!.id : INITIAL_STUDENT.id),
+    uid: user.uid,
+    name: cleanStudentName,
+    fatherName: user.fatherName || (sameUser ? prev!.fatherName : 'Not Provided'),
+    email: user.email,
+    department: user.department || (sameUser ? prev!.department : 'Software Engineering'),
+    program: `BS ${user.department || (sameUser ? prev!.department : 'Software Engineering')}`,
+    university: 'Abdul Wali Khan University Mardan',
+    session:
+      user.academicSession ||
+      (sameUser && prev!.session ? prev!.session : user.semester?.includes('3rd') ? '2023 – 2027' : '2026 – 2030'),
+    semester: user.semester || (sameUser ? prev!.semester : '1st Semester'),
+    section:
+      user.sectionName ||
+      (user.assignedClass ? user.assignedClass.split(' ').pop() || '1A' : sameUser ? prev!.section : '1A'),
+    cgpa: sameUser ? prev!.cgpa : 0.0,
+    phone: user.phone || (sameUser ? prev!.phone : ''),
+    emergencyContact: sameUser ? prev!.emergencyContact : '',
+    address: sameUser && prev!.address ? prev!.address : 'Garden Campus, Mardan, Khyber Pakhtunkhwa',
+    avatarUrl:
+      user.avatarUrl && !user.avatarUrl.includes('images.unsplash.com')
+        ? user.avatarUrl
+        : sameUser
+        ? prev!.avatarUrl
+        : '',
+    profileImage: user.profileImage !== undefined ? user.profileImage : sameUser ? prev!.profileImage : null,
+  };
+}
+
+// Synchronous frame-0 snapshot read at module bootstrap so repeat visits open instantly with zero loading screen
+const INITIAL_INSTANT_SESSION =
+  typeof window !== 'undefined' ? readInstantSessionSnapshot() : null;
+const INITIAL_STUDENT_SNAPSHOT =
+  INITIAL_INSTANT_SESSION &&
+  (INITIAL_INSTANT_SESSION.userRole === 'student' ||
+    INITIAL_INSTANT_SESSION.userRole === 'cr' ||
+    INITIAL_INSTANT_SESSION.userRole === 'gr')
+    ? readInstantStudentPortalSnapshot(INITIAL_INSTANT_SESSION.user.uid)
+    : null;
+
+if (INITIAL_INSTANT_SESSION) {
+  preloadPortalBundleForRole(INITIAL_INSTANT_SESSION.userRole, INITIAL_INSTANT_SESSION.portalMode);
+}
 const AllAnnouncementsScreen = lazy(() =>
   import('./components/screens/AllAnnouncementsScreen').then((m) => ({
     default: m.AllAnnouncementsScreen,
@@ -183,15 +247,19 @@ import {
 } from './lib/routeService';
 
 export default function App() {
-  // Authentication & Role-Based Access State
-  const [currentUser, setCurrentUser] = useState<AdminUser | null>(null);
-  const [userRole, setUserRole] = useState<UserRole | null>(null);
+  // Authentication & Role-Based Access State (Hydrated synchronously on repeat visits for zero-splash instant boot)
+  const [currentUser, setCurrentUser] = useState<AdminUser | null>(
+    () => INITIAL_INSTANT_SESSION?.user ?? null
+  );
+  const [userRole, setUserRole] = useState<UserRole | null>(
+    () => INITIAL_INSTANT_SESSION?.userRole ?? null
+  );
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
   const [pendingVerificationContext, setPendingVerificationContext] = useState<PendingVerificationContext | null>(null);
   const [authResolutionError, setAuthResolutionError] = useState<string | null>(null);
 
-  // Centralized Authentication Lifecycle State (Prevents portal flashing on initial load)
-  const [isAuthResolving, setIsAuthResolving] = useState<boolean>(true);
+  // Centralized Authentication Lifecycle State (Skips full-screen splash on repeat visits while revalidating silently in background)
+  const [isAuthResolving, setIsAuthResolving] = useState<boolean>(() => !INITIAL_INSTANT_SESSION);
   const [isRevokedTeacher, setIsRevokedTeacher] = useState<boolean>(false);
   const [revocationDetails, setRevocationDetails] = useState<{
     revokedAt?: string;
@@ -205,6 +273,13 @@ export default function App() {
     if (typeof window !== 'undefined') {
       const h = window.location.hash.toLowerCase();
       if (h === '#cr' || h === '#gr') return 'cr';
+      if (h === '#student') return 'student';
+    }
+    if (
+      INITIAL_INSTANT_SESSION?.portalMode === 'cr' &&
+      isUserRepresentative(INITIAL_INSTANT_SESSION.user)
+    ) {
+      return 'cr';
     }
     return 'student';
   });
@@ -257,23 +332,62 @@ export default function App() {
   const [previewDocument, setPreviewDocument] = useState<DocumentItem | null>(null);
   const [activeAssignment, setActiveAssignment] = useState<AssignmentItem | null>(null);
 
-  // Centralized Dynamic Application State (Clean from initial stage, no fake dummy data)
-  const [student, setStudent] = useState<StudentProfile>(INITIAL_STUDENT);
-  const [activeEnrollment, setActiveEnrollment] = useState<StudentEnrollment | null>(null);
-  const [curriculumSubjects, setCurriculumSubjects] = useState<SubjectInfo[]>(SUBJECTS);
-  const [assignments, setAssignments] = useState<AssignmentItem[]>([]);
-  const [documents, setDocuments] = useState<DocumentItem[]>([]);
-  const [notices, setNotices] = useState<NoticeItem[]>([]);
+  // Centralized Dynamic Application State (Hydrated from last verified per-UID snapshot on repeat opens; never fabricated)
+  const [student, setStudent] = useState<StudentProfile>(() => {
+    if (INITIAL_STUDENT_SNAPSHOT?.student) return INITIAL_STUDENT_SNAPSHOT.student;
+    if (
+      INITIAL_INSTANT_SESSION &&
+      (INITIAL_INSTANT_SESSION.userRole === 'student' ||
+        INITIAL_INSTANT_SESSION.userRole === 'cr' ||
+        INITIAL_INSTANT_SESSION.userRole === 'gr')
+    ) {
+      return buildStudentProfileFromUser(INITIAL_INSTANT_SESSION.user);
+    }
+    return INITIAL_STUDENT;
+  });
+  const [activeEnrollment, setActiveEnrollment] = useState<StudentEnrollment | null>(
+    () => INITIAL_STUDENT_SNAPSHOT?.activeEnrollment ?? null
+  );
+  const [curriculumSubjects, setCurriculumSubjects] = useState<SubjectInfo[]>(
+    () =>
+      INITIAL_STUDENT_SNAPSHOT && INITIAL_STUDENT_SNAPSHOT.curriculumSubjects.length > 0
+        ? INITIAL_STUDENT_SNAPSHOT.curriculumSubjects
+        : SUBJECTS
+  );
+  const [assignments, setAssignments] = useState<AssignmentItem[]>(
+    () => INITIAL_STUDENT_SNAPSHOT?.assignments ?? []
+  );
+  const [documents, setDocuments] = useState<DocumentItem[]>(
+    () => INITIAL_STUDENT_SNAPSHOT?.documents ?? []
+  );
+  const [notices, setNotices] = useState<NoticeItem[]>(
+    () => INITIAL_STUDENT_SNAPSHOT?.notices ?? []
+  );
   const [scopedAnnouncements, setScopedAnnouncements] = useState<AnnouncementItem[]>([]);
   const [acknowledgedAnnouncementIds, setAcknowledgedAnnouncementIds] = useState<Set<string>>(new Set());
-  const [attendanceRecords, setAttendanceRecords] = useState<DailyAttendanceRecord[]>([]);
-  const [subjectAttendanceSummary, setSubjectAttendanceSummary] = useState<StudentSubjectAttendanceSummary | null>(null);
+  const [attendanceRecords, setAttendanceRecords] = useState<DailyAttendanceRecord[]>(
+    () => INITIAL_STUDENT_SNAPSHOT?.attendanceRecords ?? []
+  );
+  const [subjectAttendanceSummary, setSubjectAttendanceSummary] = useState<StudentSubjectAttendanceSummary | null>(
+    () => INITIAL_STUDENT_SNAPSHOT?.subjectAttendanceSummary ?? null
+  );
   const [reminders, setReminders] = useState<Record<string, { enabled: boolean; minutes: number }>>({});
-  const [studentSubmissions, setStudentSubmissions] = useState<TeacherSubmissionItem[]>([]);
+  const [studentSubmissions, setStudentSubmissions] = useState<TeacherSubmissionItem[]>(
+    () => INITIAL_STUDENT_SNAPSHOT?.studentSubmissions ?? []
+  );
 
-  const [publishedScheduleItems, setPublishedScheduleItems] = useState<ScheduleItem[]>(SCHEDULE_ITEMS);
-  const [publishedSchedule, setPublishedSchedule] = useState<RecurringSchedule | null>(null);
-  const [scheduleOverrides, setScheduleOverrides] = useState<ScheduleOverrideItem[]>([]);
+  const [publishedScheduleItems, setPublishedScheduleItems] = useState<ScheduleItem[]>(
+    () =>
+      INITIAL_STUDENT_SNAPSHOT && INITIAL_STUDENT_SNAPSHOT.publishedScheduleItems.length > 0
+        ? INITIAL_STUDENT_SNAPSHOT.publishedScheduleItems
+        : SCHEDULE_ITEMS
+  );
+  const [publishedSchedule, setPublishedSchedule] = useState<RecurringSchedule | null>(
+    () => INITIAL_STUDENT_SNAPSHOT?.publishedSchedule ?? null
+  );
+  const [scheduleOverrides, setScheduleOverrides] = useState<ScheduleOverrideItem[]>(
+    () => INITIAL_STUDENT_SNAPSHOT?.scheduleOverrides ?? []
+  );
   const [academicCalendarSettings, setAcademicCalendarSettings] =
     useState<AcademicCalendarSettings | null>(null);
   const [academicCalendarEntries, setAcademicCalendarEntries] = useState<AcademicCalendarEntry[]>([]);
@@ -281,8 +395,12 @@ export default function App() {
 
   // Offline Connectivity & Service Worker IndexedDB Cache Metadata
   const isOnline = useOnlineStatus();
-  const [scheduleCachedAt, setScheduleCachedAt] = useState<number | null>(null);
-  const [announcementsCachedAt, setAnnouncementsCachedAt] = useState<number | null>(null);
+  const [scheduleCachedAt, setScheduleCachedAt] = useState<number | null>(
+    () => INITIAL_STUDENT_SNAPSHOT?.savedAt ?? null
+  );
+  const [announcementsCachedAt, setAnnouncementsCachedAt] = useState<number | null>(
+    () => INITIAL_STUDENT_SNAPSHOT?.savedAt ?? null
+  );
   const [isOfflineSessionFallback, setIsOfflineSessionFallback] = useState<boolean>(false);
 
   const mapRecurringToScheduleItems = React.useCallback((weeklySchedule: RecurringSchedule): ScheduleItem[] => {
@@ -635,9 +753,11 @@ export default function App() {
         // Check if email is verified in Firebase Auth
         if (!isMasterAdmin && !firebaseUser.emailVerified) {
           console.info('[App Auth] User email pending verification:', cleanEmail);
+          clearAllInstantHydrationCaches();
           setPendingVerificationEmail(cleanEmail);
           setCurrentUser(null);
           setUserRole(null);
+          setIsOfflineSessionFallback(false);
           setIsAuthResolving(false);
           return;
         }
@@ -655,9 +775,11 @@ export default function App() {
           });
 
           if (resolution.requiresVerification) {
+            clearAllInstantHydrationCaches();
             setPendingVerificationEmail(resolution.unverifiedEmail || cleanEmail);
             setCurrentUser(null);
             setUserRole(null);
+            setIsOfflineSessionFallback(false);
             setIsAuthResolving(false);
             return;
           }
@@ -670,6 +792,7 @@ export default function App() {
               });
             }
           } else if (resolution.success && resolution.user && resolution.role) {
+            setIsOfflineSessionFallback(false);
             setAuthResolutionError(null);
             if (!isMasterAdmin && firebaseUser.emailVerified && resolution.user.emailVerified === false) {
               recordAuditLog({
@@ -683,8 +806,17 @@ export default function App() {
             recordUserLoginEvent(resolution.user, 'session').catch(() => {});
             handleLoginSuccess(resolution.user, resolution.role);
           } else {
-            // If offline on campus after a page refresh, safely restore read-only Student display session from SW IndexedDB
+            // If offline on campus after a page refresh, safely keep the verified instant snapshot or restore Student session from SW IndexedDB
             if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+              const instantSnapshot = readInstantSessionSnapshot();
+              if (instantSnapshot && instantSnapshot.user.uid === firebaseUser.uid) {
+                setIsOfflineSessionFallback(true);
+                setAuthResolutionError(null);
+                setCurrentUser(instantSnapshot.user);
+                setUserRole(instantSnapshot.userRole);
+                setIsAuthResolving(false);
+                return;
+              }
               const cachedSession = await getCachedOfflineStudentSessionFromSW(firebaseUser.uid);
               if (cachedSession && cachedSession.uid === firebaseUser.uid) {
                 const offlineStudentUser: AdminUser = {
@@ -716,6 +848,7 @@ export default function App() {
               }
             }
             console.error('[App Auth] Role resolution failed for user:', cleanEmail, resolution.error);
+            clearAllInstantHydrationCaches();
             setCurrentUser(null);
             setUserRole(null);
             setAuthResolutionError(
@@ -726,6 +859,15 @@ export default function App() {
           }
         } catch (e) {
           if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            const instantSnapshot = readInstantSessionSnapshot();
+            if (instantSnapshot && instantSnapshot.user.uid === firebaseUser.uid) {
+              setIsOfflineSessionFallback(true);
+              setAuthResolutionError(null);
+              setCurrentUser(instantSnapshot.user);
+              setUserRole(instantSnapshot.userRole);
+              setIsAuthResolving(false);
+              return;
+            }
             const cachedSession = await getCachedOfflineStudentSessionFromSW(firebaseUser.uid);
             if (cachedSession && cachedSession.uid === firebaseUser.uid) {
               const offlineStudentUser: AdminUser = {
@@ -762,57 +904,66 @@ export default function App() {
         }
       } else {
         console.info('[App Auth] No active Firebase user in onAuthStateChanged');
-        // Strictly allow read-only offline Student restoration ONLY when offline; never route online unauthenticated localStorage into privileged portals.
+        // Strictly allow read-only offline snapshot restoration ONLY when offline; online unauthenticated sessions MUST immediately purge cached snapshots and return to Login.
         if (typeof window !== 'undefined') {
-          try {
-            const savedSession = localStorage.getItem('awkum_active_session');
-            if (savedSession) {
-              const parsed = JSON.parse(savedSession);
-              if (
-                parsed?.email &&
-                parsed?.uid &&
-                typeof navigator !== 'undefined' &&
-                navigator.onLine === false
-              ) {
-                const cachedSession = await getCachedOfflineStudentSessionFromSW(parsed.uid);
-                if (cachedSession && cachedSession.uid === parsed.uid) {
-                  const offlineStudentUser: AdminUser = {
-                    id: cachedSession.uid,
-                    uid: cachedSession.uid,
-                    name: cachedSession.name || parsed.email.split('@')[0],
-                    email: cachedSession.email || parsed.email,
-                    studentId: cachedSession.studentId || undefined,
-                    role: 'student',
-                    roles: ['student'],
-                    isCR: false,
-                    crStatus: 'none',
-                    status: 'active',
-                    emailVerified: true,
-                    registeredDate: '',
-                    department: cachedSession.department || undefined,
-                    semester: cachedSession.semester || undefined,
-                    assignedClass: cachedSession.assignedClass || undefined,
-                    classId: cachedSession.classId || undefined,
-                    className: cachedSession.className || undefined,
-                    sectionId: cachedSession.sectionId || undefined,
-                    sectionName: cachedSession.sectionName || undefined,
-                    academicSession: cachedSession.academicSession || undefined,
-                  };
-                  setIsOfflineSessionFallback(true);
-                  setAuthResolutionError(null);
-                  handleLoginSuccess(offlineStudentUser, 'student');
-                  return;
-                }
-              } else if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-                // Online with no authenticated Firebase session -> discard stale local cache and require real sign-in.
-                localStorage.removeItem('awkum_active_session');
-              }
+          const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+          if (isOffline) {
+            const instantSnapshot = readInstantSessionSnapshot();
+            if (instantSnapshot) {
+              setIsOfflineSessionFallback(true);
+              setAuthResolutionError(null);
+              setCurrentUser(instantSnapshot.user);
+              setUserRole(instantSnapshot.userRole);
+              setIsAuthResolving(false);
+              return;
             }
-          } catch (e) {
-            console.error('[App Auth] Local storage session parse error:', e);
             try {
-              localStorage.removeItem('awkum_active_session');
-            } catch {}
+              const savedSession = localStorage.getItem('awkum_active_session');
+              if (savedSession) {
+                const parsed = JSON.parse(savedSession);
+                if (parsed?.email && parsed?.uid) {
+                  const cachedSession = await getCachedOfflineStudentSessionFromSW(parsed.uid);
+                  if (cachedSession && cachedSession.uid === parsed.uid) {
+                    const offlineStudentUser: AdminUser = {
+                      id: cachedSession.uid,
+                      uid: cachedSession.uid,
+                      name: cachedSession.name || parsed.email.split('@')[0],
+                      email: cachedSession.email || parsed.email,
+                      studentId: cachedSession.studentId || undefined,
+                      role: 'student',
+                      roles: ['student'],
+                      isCR: false,
+                      crStatus: 'none',
+                      status: 'active',
+                      emailVerified: true,
+                      registeredDate: '',
+                      department: cachedSession.department || undefined,
+                      semester: cachedSession.semester || undefined,
+                      assignedClass: cachedSession.assignedClass || undefined,
+                      classId: cachedSession.classId || undefined,
+                      className: cachedSession.className || undefined,
+                      sectionId: cachedSession.sectionId || undefined,
+                      sectionName: cachedSession.sectionName || undefined,
+                      academicSession: cachedSession.academicSession || undefined,
+                    };
+                    setIsOfflineSessionFallback(true);
+                    setAuthResolutionError(null);
+                    handleLoginSuccess(offlineStudentUser, 'student');
+                    return;
+                  }
+                }
+              }
+            } catch (e) {
+              console.error('[App Auth] Local storage session parse error:', e);
+            }
+          } else {
+            // Online with no authenticated Firebase session -> immediately discard any cached instant snapshot and require real sign-in.
+            clearAllInstantHydrationCaches();
+            setCurrentUser(null);
+            setUserRole(null);
+            setIsRevokedTeacher(false);
+            setRevocationDetails(null);
+            setIsOfflineSessionFallback(false);
           }
         }
         setIsAuthResolving(false);
@@ -829,12 +980,10 @@ export default function App() {
 
     const liveAuthUser = auth?.currentUser;
     if (!liveAuthUser) {
+      clearAllInstantHydrationCaches();
       setIsOfflineSessionFallback(false);
       setCurrentUser(null);
       setUserRole(null);
-      try {
-        localStorage.removeItem('awkum_active_session');
-      } catch {}
       return;
     }
 
@@ -852,6 +1001,7 @@ export default function App() {
         } else if (resolution.success && resolution.user && resolution.role) {
           handleLoginSuccess(resolution.user, resolution.role);
         } else {
+          clearAllInstantHydrationCaches();
           setCurrentUser(null);
           setUserRole(null);
         }
@@ -912,6 +1062,79 @@ export default function App() {
     userRole,
   ]);
 
+  // 1d. Persist debounced full Student portal snapshot per UID for instant zero-loading-screen repeat launches
+  useEffect(() => {
+    if (
+      !isOnline ||
+      isOfflineSessionFallback ||
+      isRevokedTeacher ||
+      !currentUser?.uid ||
+      student.uid !== currentUser.uid ||
+      (userRole !== 'student' && userRole !== 'cr' && userRole !== 'gr')
+    ) {
+      return;
+    }
+
+    const activeUid = currentUser.uid;
+    const timer = window.setTimeout(() => {
+      saveInstantStudentPortalSnapshot({
+        uid: activeUid,
+        student,
+        activeEnrollment,
+        curriculumSubjects,
+        publishedSchedule,
+        publishedScheduleItems,
+        scheduleOverrides,
+        notices,
+        assignments,
+        documents,
+        attendanceRecords,
+        subjectAttendanceSummary,
+        studentSubmissions,
+      });
+    }, 250);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    isOnline,
+    isOfflineSessionFallback,
+    isRevokedTeacher,
+    currentUser?.uid,
+    userRole,
+    student,
+    activeEnrollment,
+    curriculumSubjects,
+    publishedSchedule,
+    publishedScheduleItems,
+    scheduleOverrides,
+    notices,
+    assignments,
+    documents,
+    attendanceRecords,
+    subjectAttendanceSummary,
+    studentSubmissions,
+  ]);
+
+  // 1e. Keep instant session snapshot's active portalMode synced and pre-warm CR chunk when switching workspaces
+  useEffect(() => {
+    if (
+      !currentUser?.uid ||
+      !userRole ||
+      isRevokedTeacher ||
+      isOfflineSessionFallback ||
+      currentUser.teacherStatus === 'revoked' ||
+      currentUser.status === 'suspended'
+    ) {
+      return;
+    }
+    preloadPortalBundleForRole(userRole, portalMode);
+    saveInstantSessionSnapshot({
+      user: currentUser,
+      userRole,
+      portalMode,
+    });
+  }, [currentUser, userRole, portalMode, isRevokedTeacher, isOfflineSessionFallback]);
+
   // 2. Real-time listener for current user permissions and role updates
   useEffect(() => {
     if (!currentUser?.email) return;
@@ -931,7 +1154,10 @@ export default function App() {
               : '',
         }));
 
-        // Immediate real-time response to Teacher Revocation
+        // Immediate real-time response to Teacher Revocation or account suspension
+        if (updatedUser.teacherStatus === 'revoked' || updatedUser.status === 'suspended') {
+          clearAllInstantHydrationCaches();
+        }
         if (updatedUser.teacherStatus === 'revoked') {
           setIsRevokedTeacher(true);
           setUserRole('teacher');
@@ -1328,11 +1554,10 @@ export default function App() {
     currentUser?.assignedClass,
   ]);
 
-  // 2g. Verify & heal Web Push subscription silently on authenticated Student/CR/GR portal or PWA boot
+  // 2g. Verify & heal Web Push subscription silently on authenticated Student/CR/GR/Master Admin portal or PWA boot
   useEffect(() => {
     if (
       !currentUser?.uid ||
-      userRole === 'master_admin' ||
       userRole === 'teacher' ||
       isRevokedTeacher ||
       currentUser.teacherStatus === 'revoked'
@@ -1340,28 +1565,45 @@ export default function App() {
       return;
     }
 
-    const repRole =
-      isUserGR(currentUser) && !isUserCR(currentUser)
-        ? 'gr'
-        : isUserCR(currentUser)
-          ? 'cr'
-          : 'student';
+    const effectiveRole =
+      userRole === 'master_admin'
+        ? 'admin'
+        : isUserGR(currentUser) && !isUserCR(currentUser)
+          ? 'gr'
+          : isUserCR(currentUser)
+            ? 'cr'
+            : 'student';
 
-    void syncExistingPushSubscription({
-      uid: currentUser.uid,
-      email: currentUser.email,
-      role: repRole,
-      roles:
-        currentUser.roles ||
-        (repRole === 'student' ? ['student'] : ['student', repRole]),
-      gender: normalizeStudentGender(currentUser.gender, 'male'),
-      isCR: isUserCR(currentUser),
-      isGR: isUserGR(currentUser),
-      classId: activeEnrollment?.classId || currentUser.classId || null,
-      sectionId: activeEnrollment?.sectionId || currentUser.sectionId || null,
-      assignedClass:
-        activeEnrollment?.assignedClass || currentUser.assignedClass || null,
-    });
+    const activeUid = currentUser.uid;
+    const runPushSync = () => {
+      void syncExistingPushSubscription({
+        uid: activeUid,
+        email: currentUser.email,
+        role: effectiveRole,
+        roles:
+          currentUser.roles ||
+          (effectiveRole === 'admin'
+            ? ['master_admin']
+            : effectiveRole === 'student'
+              ? ['student']
+              : ['student', effectiveRole]),
+        gender: normalizeStudentGender(currentUser.gender, 'male'),
+        isCR: isUserCR(currentUser),
+        isGR: isUserGR(currentUser),
+        classId: activeEnrollment?.classId || currentUser.classId || null,
+        sectionId: activeEnrollment?.sectionId || currentUser.sectionId || null,
+        assignedClass:
+          activeEnrollment?.assignedClass || currentUser.assignedClass || null,
+      });
+    };
+
+    runPushSync();
+    window.addEventListener('classhub_pwa_installed', runPushSync);
+    window.addEventListener('appinstalled', runPushSync);
+    return () => {
+      window.removeEventListener('classhub_pwa_installed', runPushSync);
+      window.removeEventListener('appinstalled', runPushSync);
+    };
   }, [
     currentUser?.uid,
     currentUser?.email,
@@ -1756,8 +1998,9 @@ export default function App() {
   ) => {
     setIsAuthResolving(false);
 
-    // Strict Revocation Gate: If teacher access is revoked, lock to dedicated Revocation Screen
+    // Strict Revocation Gate: If teacher access is revoked, lock to dedicated Revocation Screen & wipe instant caches
     if (user.teacherStatus === 'revoked' || resolutionMeta?.isRevokedTeacher) {
+      clearAllInstantHydrationCaches();
       setCurrentUser(user);
       setUserRole('teacher');
       setIsRevokedTeacher(true);
@@ -1767,12 +2010,41 @@ export default function App() {
       return;
     }
 
+    // If a different account is signing in on this device, clear prior account's cached operational state
+    if (student.uid && student.uid !== user.uid) {
+      clearAllInstantHydrationCaches();
+      setActiveEnrollment(null);
+      setCurriculumSubjects(SUBJECTS);
+      setPublishedSchedule(null);
+      setPublishedScheduleItems(SCHEDULE_ITEMS);
+      setScheduleOverrides([]);
+      setNotices([]);
+      setAssignments([]);
+      setDocuments([]);
+      setAttendanceRecords([]);
+      setSubjectAttendanceSummary(null);
+      setStudentSubmissions([]);
+    }
+
     setIsRevokedTeacher(false);
     setRevocationDetails(null);
     setCurrentUser(user);
     setUserRole(role);
 
-    // Save active session for instant restoration on reload/deployment
+    const effectivePortalMode: 'student' | 'cr' =
+      role !== 'teacher' && role !== 'master_admin' && isUserRepresentative(user) && portalMode === 'cr'
+        ? 'cr'
+        : 'student';
+
+    // Pre-warm the active portal chunk and persist verified instant-hydration snapshot for next launch
+    preloadPortalBundleForRole(role, effectivePortalMode);
+    saveInstantSessionSnapshot({
+      user,
+      userRole: role,
+      portalMode: effectivePortalMode,
+    });
+
+    // Preserve legacy active session marker for backward compatibility with SW offline fallback
     if (typeof window !== 'undefined') {
       try {
         localStorage.setItem(
@@ -1821,32 +2093,7 @@ export default function App() {
         }
       }
 
-      const cleanStudentName = user.name && !user.name.includes('@')
-        ? user.name
-        : (user.email ? user.email.split('@')[0].replace(/[._-]/g, ' ').replace(/\d+/g, '').trim().replace(/\b\w/g, (c) => c.toUpperCase()) : 'Student');
-
-      setStudent({
-        id: user.studentId || user.id,
-        uid: user.uid,
-        name: cleanStudentName,
-        fatherName: user.fatherName || 'Not Provided',
-        email: user.email,
-        department: user.department || 'Software Engineering',
-        program: `BS ${user.department || 'Software Engineering'}`,
-        university: 'Abdul Wali Khan University Mardan',
-        session: user.semester?.includes('3rd') ? '2023 – 2027' : '2026 – 2030',
-        semester: user.semester || '1st Semester',
-        section: user.assignedClass ? user.assignedClass.split(' ').pop() || '1A' : '1A',
-        cgpa: 0.0,
-        phone: user.phone || '',
-        emergencyContact: '',
-        address: 'Garden Campus, Mardan, Khyber Pakhtunkhwa',
-        avatarUrl:
-          user.avatarUrl && !user.avatarUrl.includes('images.unsplash.com')
-            ? user.avatarUrl
-            : '',
-        profileImage: user.profileImage ?? null,
-      });
+      setStudent((prev) => buildStudentProfileFromUser(user, prev));
     }
 
     // Check if newly granted CR or GR requires the official access granted confirmation
@@ -1874,10 +2121,10 @@ export default function App() {
 
   const handleLogout = () => {
     clearProfileImageCache();
+    clearAllInstantHydrationCaches();
     clearOfflineCacheInSW().catch(() => {});
     if (typeof window !== 'undefined') {
       try {
-        localStorage.removeItem('awkum_active_session');
         if (window.location.hash) {
           history.replaceState(null, '', window.location.pathname);
         }
@@ -1897,6 +2144,9 @@ export default function App() {
     setIsOfflineSessionFallback(false);
     setScheduleCachedAt(null);
     setAnnouncementsCachedAt(null);
+    setStudent(INITIAL_STUDENT);
+    setActiveEnrollment(null);
+    setCurriculumSubjects(SUBJECTS);
     setPublishedSchedule(null);
     setPublishedScheduleItems(SCHEDULE_ITEMS);
     setScheduleOverrides([]);
@@ -1911,6 +2161,8 @@ export default function App() {
     setOpenedAttendanceTask(null);
     setSelectedSubjectId(null);
     setAttendanceRecords([]);
+    setSubjectAttendanceSummary(null);
+    setStudentSubmissions([]);
     setAssignments([]);
     setDocuments([]);
   };

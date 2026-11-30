@@ -2,11 +2,12 @@
  * PWA Installation & App Notification Controls Card
  *
  * Placement policy (strictly enforced):
- * Mounted ONLY inside Profile Settings (`ProfileScreen.tsx`, `TeacherProfileView.tsx`, `CRProfileView.tsx`).
+ * Mounted inside Profile Settings (`ProfileScreen.tsx`, `TeacherProfileView.tsx`, `CRProfileView.tsx`)
+ * and Master Admin `SettingsSecurityView.tsx`.
  * Never rendered on login screens, headers, or unrelated drawers.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Bell,
   BellOff,
@@ -23,17 +24,30 @@ import {
   MoreVertical,
   AlertCircle,
   Smartphone,
+  Send,
+  RefreshCw,
+  ChevronDown,
+  ChevronUp,
+  HelpCircle,
 } from 'lucide-react';
 import type { PwaNotificationPreferences } from '../../data/adminData';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
 import {
+  canTriggerSelfTestPush,
   DEFAULT_PWA_NOTIFICATION_PREFS,
   disablePwaDeviceNotifications,
   enablePwaDeviceNotifications,
   getBrowserNotificationPermission,
+  getPushSubscriptionStatusLabel,
+  inspectPushSubscriptionLifecycle,
+  isPushMessagingSupported,
   loadPwaNotificationPreferences,
   PwaNotificationCategory,
+  PushSubscriptionDiagnostics,
+  PushSubscriptionStatus,
   savePwaNotificationPreferences,
+  SelfTestPushResult,
+  sendSelfTestPushNotification,
 } from '../../lib/pwaNotificationService';
 
 interface PwaNotificationSetupCardProps {
@@ -94,6 +108,30 @@ const CATEGORY_OPTIONS: Array<{
   },
 ];
 
+function getInitialDiagnostics(): PushSubscriptionDiagnostics {
+  const supported = isPushMessagingSupported();
+  const permission = getBrowserNotificationPermission();
+  const status: PushSubscriptionStatus =
+    !supported || permission === 'unsupported'
+      ? 'unsupported'
+      : permission === 'denied'
+        ? 'permission_denied'
+        : permission === 'granted'
+          ? 'granted_no_subscription'
+          : 'permission_default';
+  return {
+    status,
+    statusLabel: getPushSubscriptionStatusLabel(status),
+    supported,
+    permission,
+    swReady: false,
+    hasBrowserSubscription: false,
+    serverSynced: false,
+    vapidConfigured: null,
+    activeDeviceCount: 0,
+  };
+}
+
 export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> = ({
   uid,
   email,
@@ -110,13 +148,31 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
   const { isInstallable, isInstalled, isIOS, isAndroid, install } = usePWAInstall();
   const [isInstalling, setIsInstalling] = useState(false);
   const [showManualInstallGuide, setShowManualInstallGuide] = useState(false);
+  const [showTroubleshooting, setShowTroubleshooting] = useState(false);
 
   const [permission, setPermission] = useState<NotificationPermission | 'unsupported'>(() =>
     getBrowserNotificationPermission()
   );
   const [prefs, setPrefs] = useState<PwaNotificationPreferences>(DEFAULT_PWA_NOTIFICATION_PREFS);
+  const [diagnostics, setDiagnostics] = useState<PushSubscriptionDiagnostics>(() =>
+    getInitialDiagnostics()
+  );
+  const [isCheckingStatus, setIsCheckingStatus] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
+  const [isSendingTest, setIsSendingTest] = useState(false);
+  const [testResult, setTestResult] = useState<SelfTestPushResult | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const refreshDiagnostics = useCallback(async () => {
+    setIsCheckingStatus(true);
+    try {
+      const next = await inspectPushSubscriptionLifecycle({ verifyWithServer: true });
+      setDiagnostics(next);
+      setPermission(next.permission);
+    } finally {
+      setIsCheckingStatus(false);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -124,20 +180,21 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
     loadPwaNotificationPreferences(uid).then((loaded) => {
       if (active) setPrefs(loaded);
     });
+    void refreshDiagnostics();
 
     const handleSync = (evt: Event) => {
       const custom = evt as CustomEvent<{ uid?: string; prefs?: PwaNotificationPreferences }>;
       if (custom.detail?.prefs && (!uid || custom.detail.uid === uid)) {
         setPrefs(custom.detail.prefs);
       }
-      setPermission(getBrowserNotificationPermission());
+      void refreshDiagnostics();
     };
     window.addEventListener('classhub_pwa_prefs_changed', handleSync);
     return () => {
       active = false;
       window.removeEventListener('classhub_pwa_prefs_changed', handleSync);
     };
-  }, [uid]);
+  }, [uid, refreshDiagnostics]);
 
   const handleInstallPwa = async () => {
     setFeedback(null);
@@ -159,47 +216,113 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
     }
   };
 
-  const handleToggleMasterNotifications = async () => {
+  const handleEnableOrSyncNotifications = async () => {
     setFeedback(null);
+    setTestResult(null);
     setIsBusy(true);
+    setDiagnostics((prev) => ({
+      ...prev,
+      error: undefined,
+      errorCode: undefined,
+      failureStage: undefined,
+      httpStatus: undefined,
+    }));
     try {
-      if (prefs.enabled && permission === 'granted') {
-        await disablePwaDeviceNotifications(uid, prefs);
-        setPrefs((prev) => ({ ...prev, enabled: false }));
+      const res = await enablePwaDeviceNotifications({
+        uid: uid || email || 'guest',
+        email,
+        role,
+        roles: roles || [role],
+        gender: gender ?? null,
+        isCR: Boolean(isCR || role === 'cr'),
+        isGR: Boolean(isGR || role === 'gr'),
+        classId: classId || null,
+        sectionId: sectionId || null,
+        assignedClass: assignedClass || null,
+        preferences: { ...prefs, enabled: true },
+      });
+      setPermission(res.permission);
+      if (res.success && res.pushSubscribed) {
+        setPrefs((prev) => ({ ...prev, enabled: true }));
+        setDiagnostics((prev) => ({
+          ...prev,
+          status: 'active_synced',
+          statusLabel: getPushSubscriptionStatusLabel('active_synced'),
+          supported: true,
+          permission: 'granted',
+          swReady: true,
+          hasBrowserSubscription: true,
+          serverSynced: true,
+          activeDeviceCount: Math.max(1, prev.activeDeviceCount),
+          error: undefined,
+          errorCode: undefined,
+          failureStage: undefined,
+          httpStatus: undefined,
+        }));
         setFeedback({
           type: 'success',
-          text: 'Device app notifications paused for this device.',
+          text: 'Operating-system push notifications are active and synchronized for this device.',
         });
-      } else {
-        const res = await enablePwaDeviceNotifications({
-          uid: uid || email || 'guest',
-          email,
-          role,
-          roles: roles || [role],
-          gender: gender ?? null,
-          isCR: Boolean(isCR || role === 'cr'),
-          isGR: Boolean(isGR || role === 'gr'),
-          classId: classId || null,
-          sectionId: sectionId || null,
-          assignedClass: assignedClass || null,
-          preferences: prefs,
-        });
-        setPermission(res.permission);
-        if (res.success) {
-          setPrefs((prev) => ({ ...prev, enabled: true }));
-          setFeedback({
-            type: 'success',
-            text: res.pushSubscribed
-              ? 'App notifications enabled and connected to push delivery.'
-              : 'App notifications enabled on this device.',
-          });
-        } else if (res.error) {
-          setFeedback({ type: 'error', text: res.error });
+        setIsCheckingStatus(true);
+        try {
+          const verified = await inspectPushSubscriptionLifecycle({ verifyWithServer: true });
+          if (verified.status === 'active_synced') {
+            setDiagnostics(verified);
+            setPermission(verified.permission);
+          }
+        } finally {
+          setIsCheckingStatus(false);
         }
+      } else {
+        const errDetail = [
+          res.errorCode,
+          typeof res.httpStatus === 'number' ? `HTTP ${res.httpStatus}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const baseMsg =
+          res.error ||
+          'Browser permission was granted, but push subscription synchronization failed. Please retry.';
+        setDiagnostics((prev) => ({
+          ...prev,
+          status: res.pushStatus,
+          statusLabel: getPushSubscriptionStatusLabel(res.pushStatus),
+          permission: res.permission,
+          serverSynced: false,
+          error: baseMsg,
+          errorCode: res.errorCode,
+          httpStatus: res.httpStatus,
+        }));
+        setFeedback({
+          type: 'error',
+          text: errDetail ? `${baseMsg} (${errDetail})` : baseMsg,
+        });
       }
     } finally {
       setIsBusy(false);
     }
+  };
+
+  const handleToggleMasterNotifications = async () => {
+    if (diagnostics.status === 'active_synced' && prefs.enabled) {
+      setFeedback(null);
+      setTestResult(null);
+      setIsBusy(true);
+      try {
+        await disablePwaDeviceNotifications(uid, prefs);
+        setPrefs((prev) => ({ ...prev, enabled: false }));
+        setFeedback({
+          type: 'success',
+          text: 'Device push notifications paused and unsubscribed on this device.',
+        });
+        await refreshDiagnostics();
+      } finally {
+        setIsBusy(false);
+      }
+      return;
+    }
+
+    await handleEnableOrSyncNotifications();
   };
 
   const handleToggleCategory = async (category: PwaNotificationCategory) => {
@@ -211,7 +334,35 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
     await savePwaNotificationPreferences(uid, nextPrefs);
   };
 
-  const notificationsActive = permission === 'granted' && prefs.enabled;
+  const handleSendTestPush = async () => {
+    if (isSendingTest) return;
+    setFeedback(null);
+    setTestResult(null);
+    setIsSendingTest(true);
+    try {
+      const result = await sendSelfTestPushNotification();
+      setTestResult(result);
+      if (result.status === 'no_subscription' || result.pushRemoved > 0) {
+        await refreshDiagnostics();
+      }
+    } finally {
+      setIsSendingTest(false);
+    }
+  };
+
+  const notificationsActive =
+    diagnostics.status === 'active_synced' && permission === 'granted' && prefs.enabled;
+  const needsSyncRepair =
+    permission === 'granted' &&
+    (diagnostics.status === 'granted_no_subscription' || diagnostics.status === 'sync_failed');
+  const canSendTestPush = canTriggerSelfTestPush(diagnostics, prefs);
+
+  const statusToneClass =
+    diagnostics.status === 'active_synced' && prefs.enabled
+      ? 'bg-[#EAF2E9] text-[#2F4F2E] border-[#C5DEC3]'
+      : diagnostics.status === 'permission_denied' || diagnostics.status === 'sync_failed'
+        ? 'bg-[#FDE8E4] text-[#C84B31] border-[#F5C2B8]'
+        : 'bg-[#F8F0E5] text-[#6A5645] border-[#E6D8C7]';
 
   return (
     <section
@@ -231,7 +382,7 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
               App Installation &amp; Phone Push Alerts
             </h3>
             <p className="text-xs text-[#7A6452] mt-0.5 leading-relaxed">
-              Install AWKUM ClassHub or use it in your browser—alerts are delivered directly as phone/OS notifications whenever you are online, even when the app is closed.
+              Standard Web Push delivers OS notifications on Android Chrome and desktop browsers whenever your device is online, even when the tab is closed.
             </p>
           </div>
         </div>
@@ -270,7 +421,7 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
               {isIOS
                 ? 'Install on iPhone / iPad (Safari)'
                 : isAndroid
-                  ? 'Install on Android (Chrome)'
+                  ? 'Optional: Add to Home Screen on Android (Chrome)'
                   : 'Install from Browser Menu'}
             </span>
           </div>
@@ -284,7 +435,7 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
             <ol className="list-decimal pl-4 space-y-1 text-[#6A5645]">
               <li>Open your browser menu (three dots or address bar install icon).</li>
               <li>Select <strong>Install app</strong> or <strong>Add to Home screen</strong>.</li>
-              <li>Return here to allow device alerts.</li>
+              <li>On Android Chrome, OS push notifications work in normal browser tabs too—installing is optional.</li>
             </ol>
           )}
         </div>
@@ -308,65 +459,173 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
         </div>
       )}
 
-      {/* Master Notification Permission Row */}
-      <div className="p-4 rounded-2xl bg-[#FFF9F1] border border-[#E6D8C7] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <div
-            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-              notificationsActive
-                ? 'bg-[#EAF2E9] text-[#2F4F2E]'
-                : 'bg-[#EFE3D3] text-[#6A5645]'
-            }`}
-          >
-            {notificationsActive ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
+      {/* Master Notification Permission & Subscription Status Row */}
+      <div className="p-4 rounded-2xl bg-[#FFF9F1] border border-[#E6D8C7] space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                notificationsActive
+                  ? 'bg-[#EAF2E9] text-[#2F4F2E]'
+                  : 'bg-[#EFE3D3] text-[#6A5645]'
+              }`}
+            >
+              {notificationsActive ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-xs font-bold text-[#38271C]">OS Push Subscription Status</p>
+                <span
+                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border text-[11px] font-bold ${statusToneClass}`}
+                >
+                  {isCheckingStatus && <Loader2 className="w-3 h-3 animate-spin" />}
+                  <span>
+                    {diagnostics.status === 'active_synced' && !prefs.enabled
+                      ? 'Paused on this device'
+                      : diagnostics.statusLabel}
+                  </span>
+                </span>
+              </div>
+              <p className="text-[11px] text-[#7A6452] mt-1 leading-relaxed">
+                {diagnostics.error ? (
+                  <>
+                    <span>{diagnostics.error}</span>
+                    {(diagnostics.errorCode || diagnostics.httpStatus) && (
+                      <span className="ml-1.5 font-mono text-[10px] font-bold text-[#9E3520]">
+                        [{[diagnostics.errorCode, diagnostics.httpStatus ? `HTTP ${diagnostics.httpStatus}` : null].filter(Boolean).join(' · ')}]
+                      </span>
+                    )}
+                  </>
+                ) : notificationsActive ? (
+                  `Active on this device${diagnostics.activeDeviceCount > 1 ? ` (${diagnostics.activeDeviceCount} registered devices on your account)` : ''}. Close the tab (do not force-stop Chrome) to receive background OS notifications.`
+                ) : (
+                  'Allow browser notifications to register this device for operating-system push alerts for schedules, 30m class reminders, cancellations, announcements, assignments, marks, and attendance.'
+                )}
+              </p>
+            </div>
           </div>
-          <div>
-            <p className="text-xs font-bold text-[#38271C]">
-              Device App Notifications{' '}
-              <span
-                className={`ml-1 text-[11px] font-bold ${
-                  notificationsActive
-                    ? 'text-[#668064]'
-                    : permission === 'denied'
-                      ? 'text-[#C84B31]'
-                      : 'text-[#806A56]'
-                }`}
-              >
-                ·{' '}
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isBusy || diagnostics.status === 'unsupported'}
+              onClick={handleToggleMasterNotifications}
+              className={`min-h-[44px] px-4 py-2 rounded-xl text-xs font-bold transition-colors shrink-0 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 ${
+                notificationsActive
+                  ? 'bg-[#EFE3D3] hover:bg-[#E5D3BE] text-[#38271C] border border-[#D8C7B4]'
+                  : 'bg-[#668064] hover:bg-[#526950] text-white'
+              }`}
+            >
+              {isBusy ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : notificationsActive ? (
+                <BellOff className="w-4 h-4" />
+              ) : needsSyncRepair ? (
+                <RefreshCw className="w-4 h-4" />
+              ) : (
+                <Bell className="w-4 h-4" />
+              )}
+              <span>
                 {notificationsActive
-                  ? 'Active'
-                  : permission === 'denied'
-                    ? 'Blocked in Browser'
-                    : permission === 'unsupported'
-                      ? 'Unsupported Browser'
-                      : 'Off'}
+                  ? 'Pause Alerts'
+                  : needsSyncRepair
+                    ? 'Sync Subscription'
+                    : 'Allow Notifications'}
               </span>
-            </p>
-            <p className="text-[11px] text-[#7A6452] mt-0.5">
-              Receive real OS/phone push alerts (when installed or in browser, even when closed) for schedules, 30m class reminders, cancellations, assignments, marks, and attendance.
-            </p>
+            </button>
           </div>
         </div>
 
-        <button
-          type="button"
-          disabled={isBusy || permission === 'unsupported'}
-          onClick={handleToggleMasterNotifications}
-          className={`min-h-[44px] px-4 py-2 rounded-xl text-xs font-bold transition-colors shrink-0 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 ${
-            notificationsActive
-              ? 'bg-[#EFE3D3] hover:bg-[#E5D3BE] text-[#38271C] border border-[#D8C7B4]'
-              : 'bg-[#668064] hover:bg-[#526950] text-white'
-          }`}
-        >
-          {isBusy ? (
-            <Loader2 className="w-4 h-4 animate-spin" />
-          ) : notificationsActive ? (
-            <BellOff className="w-4 h-4" />
-          ) : (
-            <Bell className="w-4 h-4" />
-          )}
-          <span>{notificationsActive ? 'Pause Alerts' : 'Allow Notifications'}</span>
-        </button>
+        {/* Self-Test Push Action Bar */}
+        {diagnostics.supported && (
+          <div className="pt-3 border-t border-[#EFE3D3] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="text-[11px] text-[#7A6452]">
+              Verify that this phone receives operating-system notifications using your active push subscription.
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isCheckingStatus}
+                onClick={() => void refreshDiagnostics()}
+                className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#D8C7B4] bg-white hover:bg-[#F8F0E5] text-[#493222] text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingStatus ? 'animate-spin' : ''}`} />
+                <span>Refresh Status</span>
+              </button>
+              <button
+                type="button"
+                disabled={!canSendTestPush || isSendingTest}
+                onClick={handleSendTestPush}
+                className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                {isSendingTest ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Send className="w-3.5 h-3.5" />
+                )}
+                <span>Send Test Push to This Device</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Privacy-Safe Self-Test Push Diagnostics */}
+        {testResult && (
+          <div
+            role="status"
+            className={`p-3.5 rounded-2xl border text-xs space-y-2 ${
+              testResult.status === 'accepted_by_push_service'
+                ? 'bg-[#EAF2E9]/80 border-[#C5DEC3] text-[#2F4F2E]'
+                : 'bg-[#FDE8E4]/80 border-[#F5C2B8] text-[#9E3520]'
+            }`}
+          >
+            <div className="flex items-center gap-2 font-bold">
+              {testResult.status === 'accepted_by_push_service' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0" />
+              )}
+              <span>
+                {testResult.status === 'accepted_by_push_service'
+                  ? `Accepted by Push Service (${testResult.targetScope === 'current_device' ? 'This Device' : `All Registered Devices (${testResult.matchedDeviceCount})`})`
+                  : testResult.status === 'no_subscription'
+                    ? 'No Active Push Subscription Saved'
+                    : testResult.status === 'permission_not_granted'
+                      ? 'Notification Permission Not Granted'
+                      : 'Push Service Delivery Failed'}
+              </span>
+            </div>
+
+            <dl className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+              <div className="p-2 rounded-lg bg-white/80 border border-[#E6D8C7]">
+                <dt className="text-[#806A56]">Subscription Exists</dt>
+                <dd className="font-bold text-[#38271C]">{testResult.subscriptionExists ? 'Yes' : 'No'}</dd>
+              </div>
+              <div className="p-2 rounded-lg bg-white/80 border border-[#E6D8C7]">
+                <dt className="text-[#806A56]">VAPID Configured</dt>
+                <dd className="font-bold text-[#38271C]">{testResult.vapidConfigured ? 'Yes' : 'No'}</dd>
+              </div>
+              <div className="p-2 rounded-lg bg-white/80 border border-[#E6D8C7]">
+                <dt className="text-[#806A56]">Push Attempted</dt>
+                <dd className="font-bold text-[#38271C]">{testResult.pushAttempted ? 'Yes' : 'No'}</dd>
+              </div>
+              <div className="p-2 rounded-lg bg-white/80 border border-[#E6D8C7]">
+                <dt className="text-[#806A56]">Result Status</dt>
+                <dd className="font-mono font-bold text-[#38271C] break-all">{testResult.status}</dd>
+              </div>
+            </dl>
+
+            {testResult.failureReason && (
+              <p className="text-[11px] font-medium">{testResult.failureReason}</p>
+            )}
+
+            {testResult.status === 'accepted_by_push_service' && (
+              <p className="text-[11px] text-[#2F4F2E]/90 leading-relaxed">
+                <strong>Note:</strong> <code className="font-mono">accepted_by_push_service</code> confirms the browser push service accepted the message—it does not guarantee Android OS display. Lock your screen or minimize/close the tab (without force-stopping Chrome) to verify the OS notification banner appears.
+              </p>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Granular Category Toggles */}
@@ -409,6 +668,37 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
           })}
         </div>
       </div>
+
+      {/* Android & Browser Troubleshooting Guidance (visible only to supported browsers) */}
+      {diagnostics.supported && (
+        <div className="rounded-2xl border border-[#E6D8C7] bg-[#FFF9F1]/70 overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowTroubleshooting((prev) => !prev)}
+            className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left text-xs font-bold text-[#38271C] hover:bg-[#F8F0E5]/70 transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-2">
+              <HelpCircle className="w-4 h-4 text-[#493222]" />
+              <span>Android &amp; Browser Notification Checklist</span>
+            </span>
+            {showTroubleshooting ? (
+              <ChevronUp className="w-4 h-4 text-[#806A56]" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-[#806A56]" />
+            )}
+          </button>
+          {showTroubleshooting && (
+            <ul className="px-4 pb-4 pt-1 space-y-1.5 text-[11px] text-[#6A5645] list-disc pl-8 border-t border-[#EFE3D3]">
+              <li>Ensure your phone has an active internet connection and is opening the HTTPS origin (<code className="font-mono">https://awkumclass.ai.studio</code>).</li>
+              <li>Use Chrome or another Web Push–compatible mobile browser (not an in-app social media WebView).</li>
+              <li>Allow site notification permission in Chrome Site Settings and verify Chrome app notifications are enabled in Android Settings → Apps → Chrome → Notifications.</li>
+              <li>Confirm status above shows <strong>Subscription active and synchronized</strong> and your alert categories are not turned off.</li>
+              <li>Do not force-stop Chrome and check Android battery optimization / background data restrictions (especially on Samsung, Xiaomi/MIUI, Oppo, Vivo, or Realme devices) so background push wakes the service worker.</li>
+            </ul>
+          )}
+        </div>
+      )}
     </section>
   );
 };
+

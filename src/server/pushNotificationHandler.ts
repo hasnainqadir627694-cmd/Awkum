@@ -3,11 +3,13 @@
  *
  * Mounted at `/api/push` in `server.ts`.
  * Supports:
- * - GET  /api/push/vapid-public-key  (returns public VAPID key)
- * - POST /api/push/subscribe         (persists user's browser PushSubscription in `pushSubscriptions`)
- * - POST /api/push/unsubscribe       (removes user's PushSubscription)
- * - PUT  /api/push/preferences       (updates user's category preferences in `users` & `pushSubscriptions`)
- * - POST /api/push/dispatch          (RBAC-checked Admin/Teacher/CR push dispatch to subscribed devices)
+ * - GET  /api/push/vapid-public-key      (returns public VAPID key)
+ * - GET  /api/push/subscription-status   (privacy-safe status of caller's saved subscriptions)
+ * - POST /api/push/subscribe             (persists user's browser PushSubscription in `pushSubscriptions`)
+ * - POST /api/push/unsubscribe           (removes user's PushSubscription)
+ * - PUT  /api/push/preferences           (updates user's category preferences in `users` & `pushSubscriptions`)
+ * - POST /api/push/test-self             (rate-limited self-only OS push delivery test)
+ * - POST /api/push/dispatch              (RBAC-checked Admin/Teacher/CR push dispatch to subscribed devices)
  */
 
 import crypto from 'node:crypto';
@@ -49,6 +51,11 @@ export interface PushHandlerOptions {
   db: PushDbAdapter;
   now?: () => number;
   sendNotificationFn?: PushSendFn;
+  /** Optional per-user rate limit override for POST /api/push/test-self (defaults to 4 / 60s) */
+  testSelfRateLimitMax?: number;
+  testSelfRateLimitWindowMs?: number;
+  /** Optional hook invoked after a user's push subscription or preferences change */
+  onSubscriptionChanged?: (info: { uid: string; idToken: string }) => Promise<void> | void;
 }
 
 interface VapidKeyBundle {
@@ -107,7 +114,17 @@ function isPlaceholderEnvValue(val: string): boolean {
 function isPlausibleVapidKey(val: string, kind: 'public' | 'private'): boolean {
   if (!val || isPlaceholderEnvValue(val)) return false;
   if (!/^[A-Za-z0-9_-]+$/.test(val)) return false;
-  if (kind === 'public') return val.length >= 60 && val.length <= 140;
+  if (kind === 'public') {
+    if (val.length < 60 || val.length > 140) return false;
+    try {
+      const unpadded = val.replace(/=+$/, '');
+      const padded = unpadded + '='.repeat((4 - (unpadded.length % 4)) % 4);
+      const decoded = Buffer.from(padded.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+      return decoded.length === 65 && decoded[0] === 0x04;
+    } catch {
+      return false;
+    }
+  }
   return val.length >= 32 && val.length <= 80;
 }
 
@@ -759,6 +776,9 @@ export async function sendPushToMatchingSubscribers(params: {
 }): Promise<PushDispatchResult> {
   const vapidState = getVapidConfigurationState();
   if (!vapidState.ok && !params.sendNotificationFn) {
+    console.warn(
+      `[AWKUM Push] Skipping Web Push dispatch (eventType=${cleanStr(params.eventType) || params.category}, code=${vapidState.code})`
+    );
     return {
       sent: 0,
       pushAcceptedByService: 0,
@@ -824,6 +844,9 @@ export async function sendPushToMatchingSubscribers(params: {
   });
 
   if (devices.length === 0) {
+    console.info(
+      `[AWKUM Push] Web Push dispatch skipped: 0 active subscribed devices for ${eligibleUids.length} eligible recipient(s) (eventType=${cleanStr(params.eventType) || params.category}, category=${params.category}).`
+    );
     return {
       sent: 0,
       pushAcceptedByService: 0,
@@ -854,7 +877,7 @@ export async function sendPushToMatchingSubscribers(params: {
     eventId,
     ...(announcementId ? { announcementId } : {}),
     icon: '/pwa-192x192.png',
-    badge: '/pwa-192x192.png',
+    badge: '/pwa-badge-96x96.png',
   });
 
   const sendFn: PushSendFn =
@@ -1054,6 +1077,10 @@ export async function sendPushToMatchingSubscribers(params: {
     }
   }
 
+  console.info(
+    `[AWKUM Push] Dispatch summary (eventType=${eventType}, category=${params.category}, eligibleRecipients=${eligibleUids.length}, matchedDevices=${devices.length}, attempted=${deviceAttemptedCount}, acceptedByService=${sent}, failed=${failed}, expiredRemoved=${removed}, skippedDuplicate=${skippedDuplicate}).`
+  );
+
   return {
     sent,
     pushAcceptedByService: sent,
@@ -1126,6 +1153,8 @@ export async function fanOutNotificationsAndPush(params: {
   deadlineMs?: number;
   concurrency?: number;
   sendNotificationFn?: PushSendFn;
+  /** Optional pre-filtered subset of eligible UIDs known to have active push subscriptions (saves pushSubscriptions queries) */
+  pushRecipientUids?: string[];
 }): Promise<{
   recipientCount: number;
   inAppSent: number;
@@ -1228,40 +1257,70 @@ export async function fanOutNotificationsAndPush(params: {
     );
   }
 
-  const pushRes = await sendPushToMatchingSubscribers({
-    db: params.db,
-    idToken: params.idToken,
-    category: params.category,
-    title: params.title,
-    body: params.body.slice(0, 180),
-    url: sanitizeNotificationTargetUrl(params.url),
-    eventId: params.eventId || params.docIdPrefix,
-    eventType: params.eventType,
-    announcementId,
-    senderUid,
-    recipientUids: recipientList.map((r) => r.uid),
-    usersByUid: params.usersByUid,
-    classId: params.classId || null,
-    sectionId: params.sectionId || null,
-    targetClass: params.assignedClass || null,
-    excludeUid: params.excludeUid,
-    nowMs,
-    maxDevices: params.maxDevices,
-    deadlineMs: params.deadlineMs,
-    concurrency: params.concurrency,
-    sendNotificationFn: params.sendNotificationFn,
-  }).catch(() => ({
-    sent: 0,
-    pushAcceptedByService: 0,
-    removed: 0,
-    failed: 0,
-    skippedDuplicate: 0,
-    recipientCount: recipientList.length,
-    deviceAttemptedCount: 0,
-    remainingDeviceCount: 0,
-    stoppedEarly: false,
-    deliveryNote: PUSH_DELIVERY_NOTE,
-  }));
+  const recipientUidSet = new Set(recipientList.map((r) => r.uid));
+  const targetPushUids = Array.isArray(params.pushRecipientUids)
+    ? Array.from(
+        new Set(
+          params.pushRecipientUids
+            .map((u) => cleanStr(u))
+            .filter((u) => Boolean(u) && recipientUidSet.has(u))
+        )
+      )
+    : recipientList.map((r) => r.uid);
+
+  const pushRes =
+    targetPushUids.length === 0
+      ? {
+          sent: 0,
+          pushAcceptedByService: 0,
+          removed: 0,
+          failed: 0,
+          skippedDuplicate: 0,
+          recipientCount: recipientList.length,
+          deviceAttemptedCount: 0,
+          remainingDeviceCount: 0,
+          stoppedEarly: false,
+          deliveryNote: PUSH_DELIVERY_NOTE,
+        }
+      : await sendPushToMatchingSubscribers({
+          db: params.db,
+          idToken: params.idToken,
+          category: params.category,
+          title: params.title,
+          body: params.body.slice(0, 180),
+          url: sanitizeNotificationTargetUrl(params.url),
+          eventId: params.eventId || params.docIdPrefix,
+          eventType: params.eventType,
+          announcementId,
+          senderUid,
+          recipientUids: targetPushUids,
+          usersByUid: params.usersByUid,
+          classId: params.classId || null,
+          sectionId: params.sectionId || null,
+          targetClass: params.assignedClass || null,
+          excludeUid: params.excludeUid,
+          nowMs,
+          maxDevices: params.maxDevices,
+          deadlineMs: params.deadlineMs,
+          concurrency: params.concurrency,
+          sendNotificationFn: params.sendNotificationFn,
+        }).catch((err: any) => {
+          console.warn(
+            `[AWKUM Push] Fan-out Web Push dispatch error (eventType=${params.eventType}, category=${params.category}, recipients=${recipientList.length}, reason=${cleanStr(err?.code || err?.message || 'PUSH_DISPATCH_ERROR').slice(0, 80)})`
+          );
+          return {
+            sent: 0,
+            pushAcceptedByService: 0,
+            removed: 0,
+            failed: 0,
+            skippedDuplicate: 0,
+            recipientCount: recipientList.length,
+            deviceAttemptedCount: 0,
+            remainingDeviceCount: 0,
+            stoppedEarly: false,
+            deliveryNote: PUSH_DELIVERY_NOTE,
+          };
+        });
 
   return {
     recipientCount: recipientList.length,
@@ -1284,6 +1343,180 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
   const router = express.Router();
   const { authenticate, db, sendNotificationFn } = options;
   const now = options.now || (() => Date.now());
+  const selfTestRateLimitMax =
+    typeof options.testSelfRateLimitMax === 'number' && options.testSelfRateLimitMax > 0
+      ? Math.floor(options.testSelfRateLimitMax)
+      : 4;
+  const selfTestRateLimitWindowMs =
+    typeof options.testSelfRateLimitWindowMs === 'number' && options.testSelfRateLimitWindowMs > 0
+      ? Math.floor(options.testSelfRateLimitWindowMs)
+      : 60_000;
+  const selfTestTimestampsByUid = new Map<string, number[]>();
+
+  function checkSelfTestRateLimit(uid: string, currentMs: number): { allowed: boolean; retryAfterSeconds: number } {
+    const windowStart = currentMs - selfTestRateLimitWindowMs;
+    const prev = (selfTestTimestampsByUid.get(uid) || []).filter((ts) => ts > windowStart);
+    if (prev.length >= selfTestRateLimitMax) {
+      const oldest = prev[0] ?? currentMs;
+      const retryAfterSeconds = Math.max(1, Math.ceil((oldest + selfTestRateLimitWindowMs - currentMs) / 1000));
+      selfTestTimestampsByUid.set(uid, prev);
+      return { allowed: false, retryAfterSeconds };
+    }
+    prev.push(currentMs);
+    selfTestTimestampsByUid.set(uid, prev);
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  async function loadCallerActiveSubscriptions(
+    caller: PushVerifiedCaller,
+    options?: { deviceKeyHash?: string }
+  ): Promise<ResolvedPushDevice[]> {
+    const deviceKeyHash = sanitizeOpaqueDeviceKeyHash(options?.deviceKeyHash);
+    const expectedDocId = deviceKeyHash ? `${caller.uid}_${deviceKeyHash}` : '';
+
+    let rawSubs: Array<{ id: string; data: Record<string, any> }> = [];
+    let primaryQueryFailed = false;
+    let primaryQueryError: unknown = null;
+
+    if (db.queryDocs) {
+      try {
+        rawSubs = await db.queryDocs(
+          'pushSubscriptions',
+          [{ field: 'uid', op: 'EQUAL', value: caller.uid }],
+          caller.idToken,
+          50
+        );
+      } catch (queryErr) {
+        primaryQueryFailed = true;
+        primaryQueryError = queryErr;
+      }
+    } else {
+      primaryQueryFailed = true;
+    }
+
+    if (primaryQueryFailed) {
+      try {
+        rawSubs = (await db.listDocs('pushSubscriptions', caller.idToken, 200)).filter(
+          (d) => cleanStr(d.data?.uid) === caller.uid
+        );
+      } catch (listErr) {
+        // Under firestore.rules, unfiltered listDocs on pushSubscriptions is forbidden (403)
+        // for non-admin users, whereas direct getDoc('pushSubscriptions', `${uid}_${deviceKeyHash}`)
+        // IS explicitly allowed by `allow get` even when resource == null!
+        if (expectedDocId) {
+          const directDoc = await db.getDoc('pushSubscriptions', expectedDocId, caller.idToken);
+          rawSubs = directDoc ? [{ id: expectedDocId, data: directDoc }] : [];
+        } else {
+          throw primaryQueryError || listErr;
+        }
+      }
+    } else if (expectedDocId && !rawSubs.some((r) => r?.id === expectedDocId)) {
+      // Read-after-write consistency: if the caller just saved `${uid}_${deviceKeyHash}` and
+      // the secondary `uid` index has not caught up yet, check the deterministic document ID directly.
+      try {
+        const directDoc = await db.getDoc('pushSubscriptions', expectedDocId, caller.idToken);
+        if (directDoc) {
+          rawSubs = [...rawSubs, { id: expectedDocId, data: directDoc }];
+        }
+      } catch {
+        // Non-fatal if primary queryDocs already succeeded
+      }
+    }
+
+    const devices: ResolvedPushDevice[] = [];
+    const seenEndpoints = new Set<string>();
+    for (const row of rawSubs) {
+      const data = row?.data;
+      if (!row?.id || !data) continue;
+      if (cleanStr(data.uid) !== caller.uid) continue;
+      if (data.expiredAt || data.unsubscribedAt) continue;
+      const endpoint = cleanStr(data.subscription?.endpoint || data.endpoint);
+      const p256dh = cleanStr(data.subscription?.keys?.p256dh);
+      const authKey = cleanStr(data.subscription?.keys?.auth);
+      if (!endpoint.startsWith('https://') || !p256dh || !authKey) continue;
+      if (seenEndpoints.has(endpoint)) continue;
+      seenEndpoints.add(endpoint);
+      devices.push({
+        subscriptionDocId: row.id,
+        uid: caller.uid,
+        subscription: {
+          endpoint,
+          expirationTime:
+            typeof data.subscription?.expirationTime === 'number' ||
+            data.subscription?.expirationTime === null
+              ? data.subscription.expirationTime
+              : null,
+          keys: { p256dh, auth: authKey },
+        },
+        preferences: normalizePrefs(data.preferences),
+      });
+    }
+    return devices;
+  }
+
+  function sanitizeOpaqueDeviceKeyHash(raw: unknown): string {
+    const cleaned = cleanStr(raw).toLowerCase();
+    return /^[a-f0-9]{12,40}$/.test(cleaned) ? cleaned : '';
+  }
+
+  function isFirestorePermissionDeniedError(err: unknown): boolean {
+    const msg = cleanStr((err as any)?.message || err).toLowerCase();
+    const code = cleanStr((err as any)?.code).toLowerCase();
+    return (
+      code === 'permission-denied' ||
+      code === 'permission_denied' ||
+      msg.includes('(403)') ||
+      msg.includes('permission_denied') ||
+      msg.includes('missing or insufficient permissions')
+    );
+  }
+
+  function sanitizePushRouteErrorTag(err: unknown): string {
+    const msg = cleanStr((err as any)?.message || (typeof err === 'string' ? err : '') || 'unknown');
+    const statusMatch = msg.match(/\((\d{3})\)/);
+    const statusTag = statusMatch ? `http_${statusMatch[1]}` : '';
+    const codeTag = cleanStr((err as any)?.code)
+      .replace(/[^a-zA-Z0-9_.-]/g, '_')
+      .slice(0, 40);
+    if (isFirestorePermissionDeniedError(err)) {
+      return statusTag ? `PERMISSION_DENIED_${statusTag}` : 'PERMISSION_DENIED';
+    }
+    return [codeTag, statusTag].filter(Boolean).join(':') || cleanStr((err as any)?.name || 'INTERNAL_ERROR').slice(0, 40);
+  }
+
+  async function loadCallerUserDoc(caller: PushVerifiedCaller): Promise<Record<string, any> | null> {
+    const byUid = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
+    if (byUid) return byUid;
+    const cleanEmail = cleanStr(caller.email).toLowerCase();
+    if (cleanEmail) {
+      const emailSlug = cleanEmail.replace(/[@.]/g, '_');
+      if (emailSlug) {
+        const byEmail = await db.getDoc('users', emailSlug, caller.idToken).catch(() => null);
+        if (byEmail) return byEmail;
+      }
+    }
+    return null;
+  }
+
+  function mapSafePushErrorReason(err: any): string {
+    const statusCode = Number(err?.statusCode || 0);
+    if (statusCode === 404 || statusCode === 410) {
+      return 'Push subscription expired or was unregistered by the browser push service. Re-enable notifications on this device.';
+    }
+    if (statusCode === 401 || statusCode === 403) {
+      return 'Push service rejected VAPID authentication. Verify server VAPID configuration and resubscribe this device.';
+    }
+    if (statusCode === 429) {
+      return 'Browser push service rate-limited the request. Please wait a moment and try again.';
+    }
+    if (statusCode >= 500) {
+      return 'Browser push service returned a temporary server error. Please retry shortly.';
+    }
+    if (statusCode >= 400) {
+      return `Browser push service rejected the push request (HTTP ${statusCode}).`;
+    }
+    return 'Unable to reach the browser push service. Please check server connectivity and try again.';
+  }
 
   // 1. Public VAPID Key endpoint (safe public key for browser PushManager; never exposes private key)
   router.get('/vapid-public-key', (_req: Request, res: Response) => {
@@ -1305,6 +1538,48 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
     });
   });
 
+  // 1b. Privacy-safe authenticated status check for caller's saved push subscriptions (never returns endpoints or keys)
+  router.get('/subscription-status', async (req: Request, res: Response) => {
+    const caller = await authenticate(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      return;
+    }
+
+    try {
+      const vapidState = getVapidConfigurationState();
+      const vapidConfigured = vapidState.ok && (!vapidState.bundle.ephemeral || Boolean(sendNotificationFn));
+      const deviceKeyHash = sanitizeOpaqueDeviceKeyHash(req.query?.deviceKeyHash);
+      const activeDevices = await loadCallerActiveSubscriptions(caller, { deviceKeyHash });
+      const expectedDocId = deviceKeyHash ? `${caller.uid}_${deviceKeyHash}` : '';
+      const currentDeviceMatched = expectedDocId
+        ? activeDevices.some((d) => d.subscriptionDocId === expectedDocId)
+        : false;
+
+      res.json({
+        subscriptionExists: activeDevices.length > 0,
+        activeDeviceCount: activeDevices.length,
+        currentDeviceMatched,
+        vapidConfigured,
+      });
+    } catch (err: any) {
+      const errorTag = sanitizePushRouteErrorTag(err);
+      console.error(`[AWKUM Push] GET /subscription-status failed (reason=${errorTag}).`);
+      if (isFirestorePermissionDeniedError(err)) {
+        res.status(403).json({
+          error:
+            'Firestore security rules denied push subscription access for this account. Deploy the updated firestore.rules to Firebase project awku-mardan.',
+          code: 'FIRESTORE_RULES_PERMISSION_DENIED',
+        });
+        return;
+      }
+      res.status(500).json({
+        error: 'Failed to check push subscription status.',
+        code: 'SUBSCRIPTION_STATUS_ERROR',
+      });
+    }
+  });
+
   // 2. Subscribe authenticated user's browser PushSubscription
   router.post('/subscribe', async (req: Request, res: Response) => {
     const caller = await authenticate(req);
@@ -1314,24 +1589,34 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
     }
 
     const subscription = req.body?.subscription;
+    const rawEndpoint = typeof subscription?.endpoint === 'string' ? subscription.endpoint.trim() : '';
     const p256dh = cleanStr(subscription?.keys?.p256dh);
     const authKey = cleanStr(subscription?.keys?.auth);
+    let parsedEndpoint: URL | null = null;
+    try {
+      parsedEndpoint = rawEndpoint ? new URL(rawEndpoint) : null;
+    } catch {
+      parsedEndpoint = null;
+    }
     if (
       !subscription ||
-      typeof subscription.endpoint !== 'string' ||
-      !subscription.endpoint.startsWith('https://') ||
-      subscription.endpoint.length > 2048 ||
+      !parsedEndpoint ||
+      parsedEndpoint.protocol !== 'https:' ||
+      rawEndpoint.length > 2048 ||
       !p256dh ||
       p256dh.length > 512 ||
       !authKey ||
       authKey.length > 512
     ) {
-      res.status(400).json({ error: 'Valid HTTPS push subscription with encryption keys is required.' });
+      res.status(422).json({
+        error: 'Valid HTTPS push subscription with encryption keys is required.',
+        code: 'INVALID_SUBSCRIPTION',
+      });
       return;
     }
 
     try {
-      const userDoc = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
+      const userDoc = await loadCallerUserDoc(caller);
       const userStatus = cleanStr(userDoc?.status || 'active').toLowerCase();
       if (userDoc && (userStatus === 'suspended' || userStatus === 'deleted' || userDoc.isDeleted === true)) {
         res.status(403).json({
@@ -1341,8 +1626,9 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
         return;
       }
 
-      // Authoritative RBAC & section attributes come strictly from Firestore `userDoc` (never req.body).
-      const docId = `${caller.uid}_${hashEndpoint(subscription.endpoint)}`;
+      const normalizedEndpoint = parsedEndpoint.toString();
+      const deviceKeyHash = hashEndpoint(normalizedEndpoint);
+      const docId = `${caller.uid}_${deviceKeyHash}`;
       const nowIso = new Date(now()).toISOString();
       const prefs = normalizePrefs(req.body?.preferences || userDoc?.notificationPreferences);
       const roles = normalizeRoleList(userDoc?.role || 'student', userDoc?.roles);
@@ -1359,7 +1645,7 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
       if (isActiveCR && !roles.includes('cr')) roles.push('cr');
 
       const sanitizedSubscription = {
-        endpoint: subscription.endpoint,
+        endpoint: normalizedEndpoint,
         expirationTime:
           typeof subscription.expirationTime === 'number' || subscription.expirationTime === null
             ? subscription.expirationTime
@@ -1397,9 +1683,34 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
         caller.idToken
       );
 
-      res.json({ success: true, id: docId, preferences: prefs });
+      if (options.onSubscriptionChanged) {
+        await Promise.resolve(
+          options.onSubscriptionChanged({ uid: caller.uid, idToken: caller.idToken })
+        ).catch(() => {});
+      }
+
+      res.json({
+        success: true,
+        saved: true,
+        id: docId,
+        deviceKeyHash,
+        preferences: prefs,
+      });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to save push subscription.' });
+      const errorTag = sanitizePushRouteErrorTag(err);
+      console.error(`[AWKUM Push] POST /subscribe failed (reason=${errorTag}).`);
+      if (isFirestorePermissionDeniedError(err)) {
+        res.status(403).json({
+          error:
+            'Firestore security rules denied saving push subscription for this account. Deploy the updated firestore.rules to Firebase project awku-mardan.',
+          code: 'FIRESTORE_RULES_PERMISSION_DENIED',
+        });
+        return;
+      }
+      res.status(500).json({
+        error: 'Failed to save push subscription.',
+        code: 'SUBSCRIPTION_SAVE_FAILED',
+      });
     }
   });
 
@@ -1411,10 +1722,17 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
       return;
     }
 
-    const endpoint = cleanStr(req.body?.endpoint);
-    if (!endpoint) {
+    const rawEndpoint = cleanStr(req.body?.endpoint);
+    if (!rawEndpoint) {
       res.status(400).json({ error: 'Endpoint is required.' });
       return;
+    }
+
+    let endpoint = rawEndpoint;
+    try {
+      endpoint = new URL(rawEndpoint).toString();
+    } catch {
+      endpoint = rawEndpoint;
     }
 
     try {
@@ -1438,6 +1756,12 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
             .catch(() => {});
         }
       }
+      if (options.onSubscriptionChanged) {
+        await Promise.resolve(
+          options.onSubscriptionChanged({ uid: caller.uid, idToken: caller.idToken })
+        ).catch(() => {});
+      }
+
       res.json({ success: true });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to remove push subscription.' });
@@ -1453,14 +1777,43 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
     }
 
     const prefs = normalizePrefs(req.body?.preferences);
+    const deviceKeyHash = sanitizeOpaqueDeviceKeyHash(req.body?.deviceKeyHash);
+    const expectedDocId = deviceKeyHash ? `${caller.uid}_${deviceKeyHash}` : '';
     const nowIso = new Date(now()).toISOString();
 
     try {
-      const existingSubs = db.queryDocs
-        ? await db.queryDocs('pushSubscriptions', [{ field: 'uid', value: caller.uid }], caller.idToken, 20).catch(() => [])
-        : (await db.listDocs('pushSubscriptions', caller.idToken, 100).catch(() => [])).filter(
-            (d) => d.data?.uid === caller.uid
+      let existingSubs: Array<{ id: string; data: Record<string, any> }> = [];
+      let queryError: unknown = null;
+      let listError: unknown = null;
+      if (db.queryDocs) {
+        try {
+          existingSubs = await db.queryDocs(
+            'pushSubscriptions',
+            [{ field: 'uid', op: 'EQUAL', value: caller.uid }],
+            caller.idToken,
+            20
           );
+        } catch (err) {
+          queryError = err;
+        }
+      }
+      if (existingSubs.length === 0) {
+        try {
+          existingSubs = (await db.listDocs('pushSubscriptions', caller.idToken, 100)).filter(
+            (d) => cleanStr(d.data?.uid) === caller.uid
+          );
+        } catch (err) {
+          listError = err;
+        }
+      }
+      if (expectedDocId && !existingSubs.some((sub) => sub?.id === expectedDocId)) {
+        const directDoc = await db.getDoc('pushSubscriptions', expectedDocId, caller.idToken);
+        if (directDoc && cleanStr(directDoc.uid) === caller.uid) {
+          existingSubs = [...existingSubs, { id: expectedDocId, data: directDoc }];
+        }
+      } else if (!expectedDocId && existingSubs.length === 0 && (queryError || listError)) {
+        throw queryError || listError;
+      }
 
       await Promise.all(
         existingSubs.map((sub) =>
@@ -1477,9 +1830,251 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
         )
       );
 
+      if (options.onSubscriptionChanged) {
+        await Promise.resolve(
+          options.onSubscriptionChanged({ uid: caller.uid, idToken: caller.idToken })
+        ).catch(() => {});
+      }
+
       res.json({ success: true, preferences: prefs });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to sync notification preferences.' });
+      const errorTag = sanitizePushRouteErrorTag(err);
+      console.error(`[AWKUM Push] PUT /preferences failed (reason=${errorTag}).`);
+      if (isFirestorePermissionDeniedError(err)) {
+        res.status(403).json({
+          error:
+            'Firestore security rules denied updating push notification preferences. Deploy the updated firestore.rules to Firebase project awku-mardan.',
+          code: 'FIRESTORE_RULES_PERMISSION_DENIED',
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to sync notification preferences.' });
+    }
+  });
+
+  // 4b. Safe Self-Test Push Notification (strictly caller's own UID from verified Firebase ID token)
+  router.post('/test-self', async (req: Request, res: Response) => {
+    const caller = await authenticate(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      return;
+    }
+
+    // Security invariant: never accept arbitrary recipient UIDs, emails, or raw push endpoints from the client
+    const bodyObj = req.body && typeof req.body === 'object' ? req.body : {};
+    const forbiddenTargetingKeys = [
+      'targetUid',
+      'uid',
+      'recipientUid',
+      'recipientUids',
+      'targetEmail',
+      'endpoint',
+      'subscription',
+    ];
+    for (const forbiddenKey of forbiddenTargetingKeys) {
+      if (bodyObj[forbiddenKey] !== undefined && bodyObj[forbiddenKey] !== null && bodyObj[forbiddenKey] !== '') {
+        res.status(400).json({
+          error: 'Self-test push notifications can only target your own signed-in account.',
+          code: 'SELF_TEST_TARGET_FORBIDDEN',
+        });
+        return;
+      }
+    }
+
+    const currentMs = now();
+    const rateCheck = checkSelfTestRateLimit(caller.uid, currentMs);
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+      res.status(429).json({
+        success: false,
+        status: 'delivery_failed',
+        error: `Too many test push requests. Please wait ${rateCheck.retryAfterSeconds}s and try again.`,
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: rateCheck.retryAfterSeconds,
+      });
+      return;
+    }
+
+    try {
+      const userDoc = await loadCallerUserDoc(caller);
+      const userStatus = cleanStr(userDoc?.status || 'active').toLowerCase();
+      if (userDoc && (userStatus === 'suspended' || userStatus === 'deleted' || userDoc.isDeleted === true)) {
+        res.status(403).json({
+          success: false,
+          status: 'delivery_failed',
+          error: 'Suspended or inactive accounts cannot send test push notifications.',
+          code: 'ACCOUNT_SUSPENDED',
+        });
+        return;
+      }
+
+      const vapidState = getVapidConfigurationState();
+      const vapidConfigured = vapidState.ok && (!vapidState.bundle.ephemeral || Boolean(sendNotificationFn));
+      const deviceKeyHash = sanitizeOpaqueDeviceKeyHash(bodyObj.deviceKeyHash);
+      const activeDevices = await loadCallerActiveSubscriptions(caller, { deviceKeyHash });
+
+      if (activeDevices.length === 0) {
+        res.json({
+          success: false,
+          status: 'no_subscription',
+          targetScope: 'all_user_devices',
+          subscriptionExists: false,
+          matchedDeviceCount: 0,
+          vapidConfigured,
+          pushAttempted: false,
+          pushAcceptedByService: 0,
+          pushFailed: 0,
+          pushRemoved: 0,
+          failureReason: 'No active push subscription is saved on the server for your account.',
+          deliveryNote: PUSH_DELIVERY_NOTE,
+        });
+        return;
+      }
+
+      if (!vapidState.ok && !sendNotificationFn) {
+        res.status(503).json({
+          success: false,
+          status: 'delivery_failed',
+          targetScope: 'all_user_devices',
+          subscriptionExists: true,
+          matchedDeviceCount: activeDevices.length,
+          vapidConfigured: false,
+          pushAttempted: false,
+          pushAcceptedByService: 0,
+          pushFailed: 0,
+          pushRemoved: 0,
+          failureReason: 'Server Web Push VAPID keys are not configured.',
+          deliveryNote: PUSH_DELIVERY_NOTE,
+        });
+        return;
+      }
+
+      const expectedDocId = deviceKeyHash ? `${caller.uid}_${deviceKeyHash}` : '';
+      const matchedCurrentDevice = expectedDocId
+        ? activeDevices.filter((d) => d.subscriptionDocId === expectedDocId)
+        : [];
+      const targetDevices = matchedCurrentDevice.length > 0 ? matchedCurrentDevice : activeDevices;
+      const targetScope: 'current_device' | 'all_user_devices' =
+        matchedCurrentDevice.length > 0 ? 'current_device' : 'all_user_devices';
+
+      const eventId = `push_test_${currentMs}_${crypto.randomBytes(3).toString('hex')}`;
+      const payloadStr = JSON.stringify({
+        title: 'AWKUM ClassHub — Push Test',
+        body: 'Your phone is successfully receiving operating-system push notifications.',
+        url: '/',
+        category: 'announcements',
+        eventType: 'push_self_test',
+        eventId,
+        icon: '/pwa-192x192.png',
+        badge: '/pwa-badge-96x96.png',
+        tag: eventId,
+      });
+
+      const sendFn: PushSendFn =
+        sendNotificationFn ||
+        ((sub, body, opts) => webpush.sendNotification(sub as any, body, opts));
+
+      const nowIso = new Date(currentMs).toISOString();
+      let pushAcceptedByService = 0;
+      let pushFailed = 0;
+      let pushRemoved = 0;
+      let firstFailureReason: string | null = null;
+
+      await Promise.all(
+        targetDevices.map(async (device) => {
+          try {
+            await sendFn(device.subscription, payloadStr, { TTL: 60 * 5 });
+            pushAcceptedByService += 1;
+          } catch (err: any) {
+            const statusCode = Number(err?.statusCode || 0);
+            if (!firstFailureReason) {
+              firstFailureReason = mapSafePushErrorReason(err);
+            }
+            if (statusCode === 404 || statusCode === 410) {
+              pushRemoved += 1;
+              if (db.deleteDoc) {
+                await db.deleteDoc('pushSubscriptions', device.subscriptionDocId, caller.idToken).catch(() => {});
+              } else {
+                const subDoc = await db.getDoc('pushSubscriptions', device.subscriptionDocId, caller.idToken).catch(() => null);
+                if (subDoc) {
+                  await db
+                    .setDoc(
+                      'pushSubscriptions',
+                      device.subscriptionDocId,
+                      {
+                        ...subDoc,
+                        preferences: { ...normalizePrefs(subDoc.preferences), enabled: false },
+                        expiredAt: nowIso,
+                      },
+                      caller.idToken
+                    )
+                    .catch(() => {});
+                }
+              }
+            } else {
+              pushFailed += 1;
+            }
+          }
+        })
+      );
+
+      const status: 'accepted_by_push_service' | 'no_subscription' | 'delivery_failed' =
+        pushAcceptedByService > 0
+          ? 'accepted_by_push_service'
+          : pushRemoved > 0 && pushFailed === 0
+            ? 'no_subscription'
+            : 'delivery_failed';
+
+      console.info(
+        `[AWKUM Push] Self-test completed (targetScope=${targetScope}, matchedDevices=${targetDevices.length}, acceptedByService=${pushAcceptedByService}, failed=${pushFailed}, expiredRemoved=${pushRemoved}, status=${status}).`
+      );
+
+      res.json({
+        success: pushAcceptedByService > 0,
+        status,
+        targetScope,
+        subscriptionExists: !(pushRemoved > 0 && pushAcceptedByService === 0 && pushRemoved === activeDevices.length),
+        matchedDeviceCount: targetDevices.length,
+        vapidConfigured,
+        pushAttempted: true,
+        pushAcceptedByService,
+        pushFailed,
+        pushRemoved,
+        failureReason: pushAcceptedByService > 0 ? null : firstFailureReason,
+        deliveryNote: PUSH_DELIVERY_NOTE,
+      });
+    } catch (err: any) {
+      const errorTag = sanitizePushRouteErrorTag(err);
+      console.error(`[AWKUM Push] POST /test-self failed (reason=${errorTag}).`);
+      if (isFirestorePermissionDeniedError(err)) {
+        res.status(403).json({
+          success: false,
+          status: 'delivery_failed',
+          subscriptionExists: false,
+          vapidConfigured: getVapidConfigurationState().ok,
+          pushAttempted: false,
+          pushAcceptedByService: 0,
+          pushFailed: 0,
+          pushRemoved: 0,
+          code: 'FIRESTORE_RULES_PERMISSION_DENIED',
+          failureReason:
+            'Firestore security rules denied reading push subscription for this account. Deploy the updated firestore.rules to Firebase project awku-mardan.',
+          deliveryNote: PUSH_DELIVERY_NOTE,
+        });
+        return;
+      }
+      res.status(500).json({
+        success: false,
+        status: 'delivery_failed',
+        subscriptionExists: false,
+        vapidConfigured: getVapidConfigurationState().ok,
+        pushAttempted: false,
+        pushAcceptedByService: 0,
+        pushFailed: 0,
+        pushRemoved: 0,
+        failureReason: 'Temporary server error while testing push delivery.',
+        deliveryNote: PUSH_DELIVERY_NOTE,
+      });
     }
   });
 
@@ -1536,7 +2131,7 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
       const targetGender: AnnouncementGenderTarget =
         rawTargetGender === 'male' || rawTargetGender === 'female' ? rawTargetGender : 'all';
 
-      const userDoc = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
+      const userDoc = await loadCallerUserDoc(caller);
       const rawAudienceRoles = Array.isArray(req.body?.audienceRoles) ? req.body.audienceRoles : undefined;
       const rawRecipientUids = Array.isArray(req.body?.recipientUids) ? req.body.recipientUids : undefined;
 

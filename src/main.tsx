@@ -3,6 +3,7 @@ import App from './App.tsx';
 import './index.css';
 import { BrandingProvider } from './context/BrandingContext';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
+import { setRootServiceWorkerRegistrar } from './lib/pwaNotificationService';
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>
@@ -12,12 +13,31 @@ createRoot(document.getElementById('root')!).render(
   </ErrorBoundary>
 );
 
-// Register Service Worker for offline caching & instant speed rendering
+// Register single root-scoped Service Worker for offline caching & Web Push notifications
 if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch((err) => {
-      console.info('ServiceWorker registration notice:', err);
-    });
-  });
-}
+  let activeRegistrationPromise: Promise<ServiceWorkerRegistration | null> | null = null;
+  const registerRootSw = (): Promise<ServiceWorkerRegistration | null> => {
+    if (!activeRegistrationPromise) {
+      activeRegistrationPromise = navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch((err) => {
+          activeRegistrationPromise = null;
+          console.info('ServiceWorker registration notice:', err);
+          return null;
+        });
+    }
+    return activeRegistrationPromise;
+  };
 
+  setRootServiceWorkerRegistrar(registerRootSw);
+
+  if (document.readyState === 'complete') {
+    void registerRootSw();
+  } else {
+    window.addEventListener(
+      'load',
+      () => {
+        void registerRootSw();
+      },
+      { once: true }
+    );
+  }
+}

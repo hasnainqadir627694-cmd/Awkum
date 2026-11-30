@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { Request, Response, NextFunction } from 'express';
 import dotenv from 'dotenv';
 import { v2 as cloudinary } from 'cloudinary';
-import { initializeApp, getApps, applicationDefault, App as FirebaseAdminApp } from 'firebase-admin/app';
+import { initializeApp, getApps, applicationDefault, cert, App as FirebaseAdminApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { FieldPath, getFirestore, Firestore as FirebaseAdminFirestore } from 'firebase-admin/firestore';
 import {
@@ -25,6 +26,7 @@ import {
 } from './src/server/systemResetHandler';
 import {
   FirestoreFieldFilter,
+  FirestoreQueryOptions,
   TeacherInvitationDbAdapter,
   TeacherInvitationTxContext,
   createAdminSubjectAssignmentRouter,
@@ -60,18 +62,143 @@ import {
 } from './src/server/pushNotificationHandler';
 import { createScheduleNotificationController } from './src/server/scheduleNotificationHandler';
 import { createAcademicCalendarRouter } from './src/server/academicCalendarHandler';
+import {
+  BrandingDocumentRecord,
+  createPwaBrandingController,
+  injectBrandingIntoHtml,
+} from './src/server/pwaBrandingHandler';
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+export interface ParsedFirebaseServiceAccount {
+  projectId?: string;
+  clientEmail: string;
+  privateKey: string;
+}
+
+export type FirebaseServiceAccountEnvParseResult =
+  | { configured: false }
+  | { configured: true; ok: true; serviceAccount: ParsedFirebaseServiceAccount }
+  | { configured: true; ok: false; error: string };
+
+function isPlaceholderServiceAccountValue(val: string): boolean {
+  const trimmed = String(val || '').trim();
+  if (!trimmed) return true;
+  const upper = trimmed.toUpperCase();
+  return (
+    upper.startsWith('REPLACE_WITH') ||
+    upper.startsWith('YOUR_') ||
+    upper.startsWith('MY_') ||
+    upper === 'PLACEHOLDER' ||
+    upper === 'CHANGEME'
+  );
+}
+
+/**
+ * Safely parses optional server-side Firebase Admin service account credentials from environment
+ * variables (supports raw JSON or base64-encoded JSON in FIREBASE_SERVICE_ACCOUNT_JSON, or
+ * FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY). Never returns or logs raw secret values on error.
+ */
+export function parseFirebaseServiceAccountFromEnv(
+  env: NodeJS.ProcessEnv = process.env
+): FirebaseServiceAccountEnvParseResult {
+  const rawJson = String(env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (rawJson && !isPlaceholderServiceAccountValue(rawJson)) {
+    let candidateJson = rawJson;
+    if (!candidateJson.startsWith('{')) {
+      try {
+        const decoded = Buffer.from(candidateJson, 'base64').toString('utf8').trim();
+        if (decoded.startsWith('{')) {
+          candidateJson = decoded;
+        }
+      } catch {
+        // Fall through to JSON.parse validation error below
+      }
+    }
+
+    try {
+      const parsed = JSON.parse(candidateJson) as Record<string, unknown>;
+      const clientEmail = String(parsed?.client_email || parsed?.clientEmail || '').trim();
+      const rawKey = String(parsed?.private_key || parsed?.privateKey || '').trim();
+      const privateKey = rawKey.replace(/\\n/g, '\n');
+      const projectId = String(parsed?.project_id || parsed?.projectId || '').trim() || undefined;
+
+      if (
+        !clientEmail ||
+        !clientEmail.includes('@') ||
+        !privateKey.includes('BEGIN') ||
+        !privateKey.includes('PRIVATE KEY')
+      ) {
+        return {
+          configured: true,
+          ok: false,
+          error:
+            'FIREBASE_SERVICE_ACCOUNT_JSON is missing a valid client_email or private_key field.',
+        };
+      }
+
+      return {
+        configured: true,
+        ok: true,
+        serviceAccount: { projectId, clientEmail, privateKey },
+      };
+    } catch {
+      return {
+        configured: true,
+        ok: false,
+        error: 'FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON or base64-encoded JSON.',
+      };
+    }
+  }
+
+  const clientEmail = String(env.FIREBASE_CLIENT_EMAIL || '').trim();
+  const rawPrivateKey = String(env.FIREBASE_PRIVATE_KEY || '').trim();
+  const hasEmail = Boolean(clientEmail) && !isPlaceholderServiceAccountValue(clientEmail);
+  const hasKey = Boolean(rawPrivateKey) && !isPlaceholderServiceAccountValue(rawPrivateKey);
+  if (hasEmail || hasKey) {
+    const privateKey = rawPrivateKey.replace(/\\n/g, '\n');
+    if (
+      !hasEmail ||
+      !hasKey ||
+      !clientEmail.includes('@') ||
+      !privateKey.includes('BEGIN') ||
+      !privateKey.includes('PRIVATE KEY')
+    ) {
+      return {
+        configured: true,
+        ok: false,
+        error: 'Both valid FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY are required together.',
+      };
+    }
+    return {
+      configured: true,
+      ok: true,
+      serviceAccount: {
+        projectId: String(env.FIREBASE_PROJECT_ID || '').trim() || undefined,
+        clientEmail,
+        privateKey,
+      },
+    };
+  }
+
+  return { configured: false };
+}
+
 export interface FirebaseAdminRuntimeConfig {
   projectId: string;
   isCloudRun: boolean;
   isProduction: boolean;
   useAdminFirestore: boolean;
-  credentialSource: 'cloud_run_adc' | 'service_account_file' | 'adc_opt_in' | 'rest_fallback';
+  credentialSource:
+    | 'service_account_env'
+    | 'cloud_run_adc'
+    | 'service_account_file'
+    | 'adc_opt_in'
+    | 'rest_fallback';
+  serviceAccountConfigError?: string | null;
 }
 
 export function isCloudRunEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -92,9 +219,15 @@ export function isProductionEnvironment(env: NodeJS.ProcessEnv = process.env): b
 export function resolveFirebaseAdminRuntimeConfig(
   env: NodeJS.ProcessEnv = process.env
 ): FirebaseAdminRuntimeConfig {
+  const inlineServiceAccount = parseFirebaseServiceAccountFromEnv(env);
+  const serviceAccountProjectId =
+    inlineServiceAccount.configured && inlineServiceAccount.ok
+      ? inlineServiceAccount.serviceAccount.projectId
+      : undefined;
   const projectId =
     String(
       env.FIREBASE_PROJECT_ID ||
+        serviceAccountProjectId ||
         env.GOOGLE_CLOUD_PROJECT ||
         env.GCLOUD_PROJECT ||
         FIREBASE_CONFIG.projectId ||
@@ -105,10 +238,31 @@ export function resolveFirebaseAdminRuntimeConfig(
   const hasServiceAccountFile = Boolean(String(env.GOOGLE_APPLICATION_CREDENTIALS || '').trim());
   const explicitAdcOptIn = String(env.FIREBASE_USE_ADC || '').trim().toLowerCase() === 'true';
 
+  if (inlineServiceAccount.configured) {
+    if (inlineServiceAccount.ok) {
+      return {
+        projectId,
+        isCloudRun,
+        isProduction,
+        useAdminFirestore: true,
+        credentialSource: 'service_account_env',
+        serviceAccountConfigError: null,
+      };
+    }
+    return {
+      projectId,
+      isCloudRun,
+      isProduction,
+      useAdminFirestore: true,
+      credentialSource: 'service_account_env',
+      serviceAccountConfigError: inlineServiceAccount.error,
+    };
+  }
+
   // Production Cloud Run uses Application Default Credentials automatically without a JSON key file.
   // AI Studio preview sandboxes also set K_SERVICE alongside NODE_ENV=development, where the sandbox
   // metadata service account does not belong to the user's Firebase project; keep REST fallback there
-  // unless GOOGLE_APPLICATION_CREDENTIALS or FIREBASE_USE_ADC=true is explicitly provided.
+  // unless GOOGLE_APPLICATION_CREDENTIALS, FIREBASE_SERVICE_ACCOUNT_JSON, or FIREBASE_USE_ADC=true is provided.
   if (isCloudRun && isProduction) {
     return {
       projectId,
@@ -161,14 +315,30 @@ export function shouldStartLocalBackgroundTicker(
 const adminRuntimeConfig = resolveFirebaseAdminRuntimeConfig(process.env);
 const PROJECT_ID = adminRuntimeConfig.projectId;
 
-// Initialize Firebase Admin singleton once (Cloud Run uses ADC automatically; local dev preserves REST fallback)
+// Initialize Firebase Admin singleton once (supports Cloud Run ADC automatically, optional inline service account secret, and local REST fallback)
 let adminApp: FirebaseAdminApp;
 let adminDb: FirebaseAdminFirestore | null = null;
 let adminInitError: string | null = null;
 
 try {
+  if (adminRuntimeConfig.serviceAccountConfigError) {
+    throw new Error(adminRuntimeConfig.serviceAccountConfigError);
+  }
   if (getApps().length > 0) {
     adminApp = getApps()[0];
+  } else if (adminRuntimeConfig.credentialSource === 'service_account_env') {
+    const parsedSa = parseFirebaseServiceAccountFromEnv(process.env);
+    if (!parsedSa.configured || !parsedSa.ok) {
+      throw new Error('Firebase Admin service account environment credential is invalid.');
+    }
+    adminApp = initializeApp({
+      credential: cert({
+        projectId: PROJECT_ID,
+        clientEmail: parsedSa.serviceAccount.clientEmail,
+        privateKey: parsedSa.serviceAccount.privateKey,
+      }),
+      projectId: PROJECT_ID,
+    });
   } else if (adminRuntimeConfig.useAdminFirestore) {
     adminApp = initializeApp({
       credential: applicationDefault(),
@@ -180,6 +350,11 @@ try {
 
   if (adminRuntimeConfig.useAdminFirestore) {
     adminDb = getFirestore(adminApp);
+    try {
+      adminDb.settings({ ignoreUndefinedProperties: true });
+    } catch {
+      // Ignore if Firestore settings were already locked on an existing singleton app
+    }
   }
 } catch (err: any) {
   adminInitError = err?.message || 'Firebase Admin SDK initialization failed.';
@@ -320,16 +495,17 @@ async function fetchFirestoreDocument(
       const snap = await adminDb.collection(collectionName).doc(docId).get();
       return snap.exists ? (snap.data() as Record<string, any>) : null;
     } catch (err: any) {
-      if (adminRuntimeConfig.isProduction || !callerIdToken) {
+      if (!callerIdToken) {
         console.error(
           `[Firestore Admin] Read failed for ${collectionName}/${docId}:`,
           err?.message || 'Admin Firestore error'
         );
         return null;
       }
-      // Local dev fallback to caller-scoped Firestore REST API below
+      // Fall back to caller-scoped Firestore REST API below when callerIdToken is present
     }
   }
+
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
@@ -630,8 +806,13 @@ function createServerResetDbAdapter(): SystemResetDbAdapter {
     },
     setDoc: async (collectionName, docId, data, callerIdToken) => {
       if (adminDb) {
-        await adminDb.collection(collectionName).doc(docId).set(data);
-        return;
+        try {
+          await adminDb.collection(collectionName).doc(docId).set(data);
+          return;
+        } catch (err) {
+          if (!callerIdToken) throw err;
+          // Fall back to caller-authenticated Firestore REST write below
+        }
       }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 12000);
@@ -656,29 +837,34 @@ function createServerResetDbAdapter(): SystemResetDbAdapter {
     },
     listDocs: async (collectionName, callerIdToken, maxDocs = 2500) => {
       if (adminDb) {
-        const items: Array<{ id: string; data: Record<string, any> }> = [];
-        const batchSize = 500;
-        let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
-        while (items.length < maxDocs) {
-          const take = Math.min(batchSize, maxDocs - items.length);
-          let query = adminDb
-            .collection(collectionName)
-            .orderBy(FieldPath.documentId())
-            .limit(take);
-          if (lastDoc) {
-            query = query.startAfter(lastDoc);
+        try {
+          const items: Array<{ id: string; data: Record<string, any> }> = [];
+          const batchSize = 500;
+          let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+          while (items.length < maxDocs) {
+            const take = Math.min(batchSize, maxDocs - items.length);
+            let query = adminDb
+              .collection(collectionName)
+              .orderBy(FieldPath.documentId())
+              .limit(take);
+            if (lastDoc) {
+              query = query.startAfter(lastDoc);
+            }
+            const snap = await query.get();
+            for (const d of snap.docs) {
+              items.push({
+                id: d.id,
+                data: d.data() as Record<string, any>,
+              });
+            }
+            if (snap.docs.length < take) break;
+            lastDoc = snap.docs[snap.docs.length - 1];
           }
-          const snap = await query.get();
-          for (const d of snap.docs) {
-            items.push({
-              id: d.id,
-              data: d.data() as Record<string, any>,
-            });
-          }
-          if (snap.docs.length < take) break;
-          lastDoc = snap.docs[snap.docs.length - 1];
+          return items;
+        } catch (err) {
+          if (!callerIdToken) throw err;
+          // Fall back to caller-authenticated Firestore REST list below
         }
-        return items;
       }
 
       const items: Array<{ id: string; data: Record<string, any> }> = [];
@@ -721,8 +907,13 @@ function createServerResetDbAdapter(): SystemResetDbAdapter {
     },
     deleteDoc: async (collectionName, docId, callerIdToken) => {
       if (adminDb) {
-        await adminDb.collection(collectionName).doc(docId).delete();
-        return;
+        try {
+          await adminDb.collection(collectionName).doc(docId).delete();
+          return;
+        } catch (err) {
+          if (!callerIdToken) throw err;
+          // Fall back to caller-authenticated Firestore REST delete below
+        }
       }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10000);
@@ -745,8 +936,13 @@ function createServerResetDbAdapter(): SystemResetDbAdapter {
     },
     addDoc: async (collectionName, data, callerIdToken) => {
       if (adminDb) {
-        const ref = await adminDb.collection(collectionName).add(data);
-        return ref.id;
+        try {
+          const ref = await adminDb.collection(collectionName).add(data);
+          return ref.id;
+        } catch (err) {
+          if (!callerIdToken) throw err;
+          // Fall back to caller-authenticated Firestore REST addDoc below
+        }
       }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10000);
@@ -789,8 +985,13 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
   ): Promise<Record<string, any> | null> => {
     if (!docId) return null;
     if (adminDb) {
-      const snap = await adminDb.collection(collectionName).doc(docId).get();
-      return snap.exists ? (snap.data() as Record<string, any>) : null;
+      try {
+        const snap = await adminDb.collection(collectionName).doc(docId).get();
+        return snap.exists ? (snap.data() as Record<string, any>) : null;
+      } catch (err) {
+        if (!callerIdToken) throw err;
+        // Fall back to caller-authenticated Firestore REST getDoc below
+      }
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
@@ -799,11 +1000,13 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (callerIdToken) headers.Authorization = `Bearer ${callerIdToken}`;
       const res = await fetch(url, { headers, signal: controller.signal });
-      if (!res.ok) return null;
+      if (res.status === 404) return null;
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(`Firestore getDoc failed (${res.status}): ${text.slice(0, 200)}`);
+      }
       const json = await res.json();
       return decodeFirestoreDoc(json);
-    } catch {
-      return null;
     } finally {
       clearTimeout(timer);
     }
@@ -815,14 +1018,19 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
   ): Promise<{ id: string; data: Record<string, any> } | null> => {
     if (!normalizedCode) return null;
     if (adminDb) {
-      const snap = await adminDb
-        .collection('subjectInvitations')
-        .where('invitationCode', '==', normalizedCode)
-        .limit(1)
-        .get();
-      if (snap.empty) return null;
-      const first = snap.docs[0];
-      return { id: first.id, data: first.data() as Record<string, any> };
+      try {
+        const snap = await adminDb
+          .collection('subjectInvitations')
+          .where('invitationCode', '==', normalizedCode)
+          .limit(1)
+          .get();
+        if (snap.empty) return null;
+        const first = snap.docs[0];
+        return { id: first.id, data: first.data() as Record<string, any> };
+      } catch (err) {
+        if (!callerIdToken) throw err;
+        // Fall back to caller-authenticated Firestore REST query below
+      }
     }
 
     const controller = new AbortController();
@@ -872,27 +1080,36 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
     collectionName: string,
     filters: FirestoreFieldFilter[],
     callerIdToken: string,
-    maxDocs = 500
+    maxDocs = 500,
+    queryOptions?: FirestoreQueryOptions
   ): Promise<Array<{ id: string; data: Record<string, any> }>> => {
     const cleanCol = encodeFirestorePathSegments(collectionName);
     if (!cleanCol) return [];
 
     if (adminDb) {
-      const opMap: Record<NonNullable<FirestoreFieldFilter['op']>, FirebaseFirestore.WhereFilterOp> = {
-        EQUAL: '==',
-        NOT_EQUAL: '!=',
-        IN: 'in',
-        GREATER_THAN: '>',
-        GREATER_THAN_OR_EQUAL: '>=',
-        LESS_THAN: '<',
-        LESS_THAN_OR_EQUAL: '<=',
-      };
-      let q: FirebaseFirestore.Query = adminDb.collection(collectionName);
-      for (const f of filters) {
-        q = q.where(f.field, opMap[f.op || 'EQUAL'], f.value);
+      try {
+        const opMap: Record<NonNullable<FirestoreFieldFilter['op']>, FirebaseFirestore.WhereFilterOp> = {
+          EQUAL: '==',
+          NOT_EQUAL: '!=',
+          IN: 'in',
+          GREATER_THAN: '>',
+          GREATER_THAN_OR_EQUAL: '>=',
+          LESS_THAN: '<',
+          LESS_THAN_OR_EQUAL: '<=',
+        };
+        let q: FirebaseFirestore.Query = adminDb.collection(collectionName);
+        for (const f of filters) {
+          q = q.where(f.field, opMap[f.op || 'EQUAL'], f.value);
+        }
+        if (queryOptions?.orderBy?.field) {
+          q = q.orderBy(queryOptions.orderBy.field, queryOptions.orderBy.direction === 'desc' ? 'desc' : 'asc');
+        }
+        const snap = maxDocs >= 100_000 ? await q.get() : await q.limit(maxDocs).get();
+        return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
+      } catch (err) {
+        if (!callerIdToken) throw err;
+        // Fall back to caller-authenticated Firestore REST :runQuery below
       }
-      const snap = maxDocs >= 100_000 ? await q.get() : await q.limit(maxDocs).get();
-      return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
     }
 
     const segments = collectionName.split('/').filter(Boolean);
@@ -914,6 +1131,14 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
     const structuredQuery: Record<string, any> = {
       from: [{ collectionId }],
     };
+    if (queryOptions?.orderBy?.field) {
+      structuredQuery.orderBy = [
+        {
+          field: { fieldPath: queryOptions.orderBy.field },
+          direction: queryOptions.orderBy.direction === 'desc' ? 'DESCENDING' : 'ASCENDING',
+        },
+      ];
+    }
     if (maxDocs < 100_000) {
       structuredQuery.limit = maxDocs;
     }
@@ -973,8 +1198,13 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
     if (cleanEntries.length === 0) return;
     const cleanData = Object.fromEntries(cleanEntries);
     if (adminDb) {
-      await adminDb.collection(collectionName).doc(docId).set(cleanData, { merge: true });
-      return;
+      try {
+        await adminDb.collection(collectionName).doc(docId).set(cleanData, { merge: true });
+        return;
+      } catch (err) {
+        if (!callerIdToken) throw err;
+        // Fall back to caller-authenticated Firestore REST patch below
+      }
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);
@@ -1079,19 +1309,27 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
               return snap.exists ? (snap.data() as Record<string, any>) : null;
             },
             listDocs: async (col, maxDocs = 500) => {
-              const q = adminDb.collection(col).limit(maxDocs);
+              const q: FirebaseFirestore.Query =
+                maxDocs >= 100_000 ? adminDb.collection(col) : adminDb.collection(col).limit(maxDocs);
               const snap = await firestoreTx.get(q);
               return snap.docs.map((d) => ({
                 id: d.id,
                 data: d.data() as Record<string, any>,
               }));
             },
-            queryDocs: async (col, filters, maxDocs = 500) => {
+            queryDocs: async (col, filters, maxDocs = 500, queryOptions?: FirestoreQueryOptions) => {
               let q: FirebaseFirestore.Query = adminDb.collection(col);
               for (const f of filters) {
                 q = q.where(f.field, opMap[f.op || 'EQUAL'], f.value);
               }
-              const snap = await firestoreTx.get(q.limit(maxDocs));
+              if (queryOptions?.orderBy?.field) {
+                q = q.orderBy(
+                  queryOptions.orderBy.field,
+                  queryOptions.orderBy.direction === 'desc' ? 'desc' : 'asc'
+                );
+              }
+              const bounded = maxDocs >= 100_000 ? q : q.limit(maxDocs);
+              const snap = await firestoreTx.get(bounded);
               return snap.docs.map((d) => ({
                 id: d.id,
                 data: d.data() as Record<string, any>,
@@ -1354,9 +1592,14 @@ export interface ServerAppOptions {
   notificationRetryBaseDelayMs?: number;
   notificationRateLimitMaxPerMinute?: number;
   notificationRateLimitWindowMs?: number;
+  notificationEnablePlanQueue?: boolean;
+  notificationPlanHorizonDays?: number;
+  notificationDailyReadQuota?: number;
   notificationOnLog?: (entry: Record<string, any>) => void;
   pushSendOverride?: PushSendFn;
   skipBackgroundScheduler?: boolean;
+  brandingDocReaderOverride?: () => Promise<BrandingDocumentRecord | null>;
+  brandingIconFetchOverride?: typeof fetch;
 }
 
 export async function createServerApp(options: ServerAppOptions = {}) {
@@ -1430,6 +1673,12 @@ export async function createServerApp(options: ServerAppOptions = {}) {
 
   // Instantiate notification scheduler controller early so GET /api/health can report live aggregate diagnostics
   const notificationDb = options.notificationDbOverride || invitationDb;
+  const schedulerFirestoreMode =
+    options.notificationHasAdminDbOverride === false
+      ? 'rest_fallback'
+      : adminDb || options.notificationHasAdminDbOverride === true
+        ? 'admin_sdk'
+        : 'rest_fallback';
   const scheduleNotificationController = createScheduleNotificationController({
     authenticate,
     db: notificationDb,
@@ -1448,6 +1697,18 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     retryBaseDelayMs: options.notificationRetryBaseDelayMs,
     rateLimitMaxPerMinute: options.notificationRateLimitMaxPerMinute,
     rateLimitWindowMs: options.notificationRateLimitWindowMs,
+    enablePlanQueue: options.notificationEnablePlanQueue ?? adminRuntimeConfig.isProduction,
+    planHorizonDays: options.notificationPlanHorizonDays,
+    dailyReadQuota: options.notificationDailyReadQuota,
+    runtimeDiagnostics: {
+      projectId: PROJECT_ID,
+      databaseId: '(default)',
+      firestoreMode: schedulerFirestoreMode,
+      credentialSource: adminRuntimeConfig.credentialSource,
+      cloudRunDetected: adminRuntimeConfig.isCloudRun,
+      serviceName: process.env.K_SERVICE || null,
+      revisionName: process.env.K_REVISION || null,
+    },
     onLog: options.notificationOnLog,
     sendNotificationFn: options.pushSendOverride,
   });
@@ -1523,6 +1784,9 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         lastSchedulerTickStatus,
         pendingSchedulerWorkCount,
         lastSchedulerProcessingDurationMs,
+        lastSchedulerErrorStage: schedulerHealth.lastSchedulerErrorStage,
+        lastSchedulerErrorCode: schedulerHealth.lastSchedulerErrorCode,
+        lastSchedulerCorrelationId: schedulerHealth.lastSchedulerCorrelationId,
       },
       timestamp: new Date().toISOString(),
     });
@@ -2090,6 +2354,22 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     authenticate,
     db: invitationDb,
     now: options.teacherInvitationNowOverride,
+    onTeacherAssignmentChanged: async (event: {
+      action: 'redeemed' | 'revoked' | 'reactivated';
+      teacherUid: string | null;
+      teacherEmail: string | null;
+      assignedClass?: string | null;
+      sectionId?: string | null;
+      idToken: string;
+    }) => {
+      await scheduleNotificationController
+        .regeneratePlansForTeacherChange({
+          teacherUid: event.teacherUid,
+          teacherEmail: event.teacherEmail,
+          idToken: event.idToken,
+        })
+        .catch(() => {});
+    },
   };
   app.use('/api/teacher-invitations', createTeacherInvitationRouter(invitationDeps));
   app.use('/api/teacher', createTeacherPortalRouter(invitationDeps));
@@ -2108,6 +2388,18 @@ export async function createServerApp(options: ServerAppOptions = {}) {
           await adminAuth.deleteUser(uid);
         }),
       now: options.academicDeletionNowOverride,
+      onAcademicStructureDeleted: async (event) => {
+        await scheduleNotificationController
+          .purgePlansForDeletedScope({
+            type: event.type,
+            classId: event.classId,
+            sectionId: event.sectionId,
+            assignedClass: event.assignedClass,
+            affectedTeacherUids: event.affectedTeacherUids,
+            idToken: event.idToken,
+          })
+          .catch(() => {});
+      },
     })
   );
 
@@ -2119,6 +2411,19 @@ export async function createServerApp(options: ServerAppOptions = {}) {
       authenticate,
       db: options.academicCalendarDbOverride || options.notificationDbOverride || invitationDb,
       now: options.academicCalendarNowOverride || options.notificationNowOverride,
+      onCalendarMutated: async (event) => {
+        scheduleNotificationController.invalidateMetadataCache();
+        await scheduleNotificationController
+          .regeneratePlansForCalendarChange({
+            scope: event.scope,
+            startDate: event.startDate,
+            endDate: event.endDate,
+            classId: event.classId,
+            sectionId: event.sectionId,
+            idToken: event.idToken,
+          })
+          .catch(() => {});
+      },
     })
   );
 
@@ -2129,6 +2434,14 @@ export async function createServerApp(options: ServerAppOptions = {}) {
       authenticate,
       db: options.academicStructureDbOverride || invitationDb,
       now: options.academicStructureNowOverride,
+      onSectionMembershipChanged: async ({ sectionLabels, idToken }) => {
+        scheduleNotificationController.invalidateMetadataCache();
+        for (const label of sectionLabels) {
+          await scheduleNotificationController
+            .syncSectionRecipientIndex(label, idToken)
+            .catch(() => {});
+        }
+      },
     })
   );
 
@@ -2161,6 +2474,17 @@ export async function createServerApp(options: ServerAppOptions = {}) {
       now: options.classCancellationNowOverride,
       notificationChunkSize: options.classCancellationChunkSize,
       onBeforeNotificationWrite: options.classCancellationOnBeforeNotificationWrite,
+      onScheduleExceptionChanged: async (event) => {
+        await scheduleNotificationController
+          .regeneratePlansForScheduleException({
+            classId: event.classId,
+            sectionId: event.sectionId,
+            occurrenceDate: event.occurrenceDate,
+            teacherUid: event.teacherUid,
+            idToken: event.idToken,
+          })
+          .catch(() => {});
+      },
     })
   );
 
@@ -2171,6 +2495,11 @@ export async function createServerApp(options: ServerAppOptions = {}) {
       authenticate,
       db: options.notificationDbOverride || invitationDb,
       sendNotificationFn: options.pushSendOverride,
+      onSubscriptionChanged: async ({ uid, idToken }) => {
+        await scheduleNotificationController
+          .syncUserPushStateInSectionIndex(uid, idToken)
+          .catch(() => {});
+      },
     })
   );
 
@@ -2181,6 +2510,85 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     scheduleNotificationController.startBackgroundTicker(60_000);
   }
 
+  // 14. Dynamic PWA Web App Manifest, Safe-Zone Branding Icons & Master Admin Cache Refresh
+  const pwaStaticAssetDir =
+    process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(__dirname, 'dist'))
+      ? path.resolve(__dirname, 'dist')
+      : path.resolve(__dirname, 'public');
+
+  const defaultReadBrandingDoc = async (): Promise<BrandingDocumentRecord | null> => {
+    try {
+      if (adminDb) {
+        const snap = await adminDb.collection('config').doc('branding').get();
+        if (snap.exists) {
+          return (snap.data() || null) as BrandingDocumentRecord | null;
+        }
+      }
+    } catch {
+      // Fall back to public Firestore REST read for config/branding
+    }
+
+    try {
+      const restUrl = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents/config/branding`;
+      const res = await fetch(restUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      return decodeFirestoreDoc(json) as BrandingDocumentRecord | null;
+    } catch {
+      return null;
+    }
+  };
+
+  const pwaBrandingController = createPwaBrandingController({
+    authenticate,
+    isMasterAdmin: async (caller) => {
+      if (normalizeEmailKey(caller.email) === 'hasnainbuilds724656@gmail.com') {
+        return true;
+      }
+      const callerProfile = await loadUser(caller.uid, caller.email, caller.idToken);
+      const roles = Array.isArray(callerProfile?.roles)
+        ? callerProfile.roles.map((r) => String(r).toLowerCase())
+        : [];
+      const primaryRole = String(callerProfile?.role || '').toLowerCase();
+      return (
+        primaryRole === 'master_admin' ||
+        primaryRole === 'admin' ||
+        roles.includes('master_admin') ||
+        roles.includes('admin')
+      );
+    },
+    readBrandingDoc: options.brandingDocReaderOverride || defaultReadBrandingDoc,
+    staticAssetDir: pwaStaticAssetDir,
+    remoteFetch: options.brandingIconFetchOverride,
+  });
+
+  app.use(pwaBrandingController.router);
+
+  // Real-time Firestore listener so EVERY Cloud Run instance updates its live PWA manifest
+  // and icon buffer cache within milliseconds whenever Master Admin publishes a new icon.
+  if (adminDb && !options.brandingDocReaderOverride && !options.skipVite) {
+    try {
+      adminDb
+        .collection('config')
+        .doc('branding')
+        .onSnapshot(
+          (snap) => {
+            pwaBrandingController.updateFromRealtimeDoc(
+              snap.exists ? ((snap.data() || null) as BrandingDocumentRecord | null) : null
+            );
+          },
+          (err) => {
+            console.warn('[PWA Branding] Realtime Firestore listener notice:', err?.message || err);
+          }
+        );
+    } catch (err: any) {
+      console.warn('[PWA Branding] Could not attach realtime listener:', err?.message || err);
+    }
+  }
+
   // Ensure unmatched /api/* routes return JSON 404 instead of SPA HTML fallback
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API endpoint not found.' });
@@ -2189,9 +2597,31 @@ export async function createServerApp(options: ServerAppOptions = {}) {
   if (!options.skipVite) {
     if (process.env.NODE_ENV === 'production') {
       const distDir = path.resolve(__dirname, 'dist');
-      app.use(express.static(distDir));
-      app.get('*', (_req: Request, res: Response) => {
-        res.sendFile(path.resolve(distDir, 'index.html'));
+      const indexHtmlPath = path.resolve(distDir, 'index.html');
+      const rawIndexHtml = fs.existsSync(indexHtmlPath)
+        ? fs.readFileSync(indexHtmlPath, 'utf8')
+        : '';
+
+      app.get('/sw.js', (_req: Request, res: Response) => {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.setHeader('Service-Worker-Allowed', '/');
+        res.sendFile(path.resolve(distDir, 'sw.js'));
+      });
+      app.use(express.static(distDir, { index: false }));
+      app.get('*', async (_req: Request, res: Response) => {
+        if (!rawIndexHtml) {
+          res.sendFile(indexHtmlPath);
+          return;
+        }
+        try {
+          const doc = await pwaBrandingController.getBrandingDocFresh(false);
+          const html = injectBrandingIntoHtml(rawIndexHtml, doc);
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+          res.status(200).send(html);
+        } catch {
+          res.sendFile(indexHtmlPath);
+        }
       });
     } else {
       const { createServer: createViteServer } = await import('vite');

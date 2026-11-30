@@ -68,17 +68,6 @@ export function useWebsiteLogo() {
     };
     brandService.forceReRenderVisualAssets(updatedConfig);
 
-    // Tier 4: Express API POST /api/branding/logo to write static files on disk
-    try {
-      await fetch('/api/branding/logo', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ logoDataUrl: newLogoDataUrl }),
-      });
-    } catch (err) {
-      console.warn('[useWebsiteLogo] Tier 4 Server sync notice:', err);
-    }
-
     // Tier 5: Sync to Cloud Firestore Single Document
     if (db) {
       try {

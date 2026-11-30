@@ -51,6 +51,7 @@ export function usePWAInstall() {
       setIsInstalled(true);
       setDeferredPrompt(null);
       window.__deferredPWAInstallPrompt = null;
+      window.dispatchEvent(new CustomEvent('classhub_pwa_installed'));
     };
 
     window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
@@ -74,6 +75,7 @@ export function usePWAInstall() {
           setIsInstalled(true);
           setDeferredPrompt(null);
           window.__deferredPWAInstallPrompt = null;
+          window.dispatchEvent(new CustomEvent('classhub_pwa_installed'));
           return true;
         }
       } catch (err) {

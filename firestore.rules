@@ -1611,6 +1611,18 @@ service cloud.firestore {
       allow get, list, create, update, delete: if isValidNotificationDocId(stateId) && isAdmin();
     }
 
+    // 14b. Precomputed Daily Notification Plans & Authorized Section Recipient Index
+    // Strictly Server Admin SDK / Master Admin only. Never stores push endpoints or secret keys.
+    match /notificationDailyPlans/{planId} {
+      allow get, list: if isValidNotificationDocId(planId) && isAdmin();
+      allow create, update, delete: if isValidNotificationDocId(planId) && isAdmin();
+    }
+
+    match /sectionNotificationIndexes/{indexId} {
+      allow get, list: if isValidNotificationDocId(indexId) && isAdmin();
+      allow create, update, delete: if isValidNotificationDocId(indexId) && isAdmin();
+    }
+
     // 15. Push Delivery Reliability, Deduplication & Sanitized Audit Ledger (Phase 2 & 4)
     // Never stores push endpoints, p256dh, or auth secrets. Server Admin SDK / Master Admin only.
     match /notificationLogs/{logId} {

@@ -3166,6 +3166,22 @@ export async function updateUserAccountStatus(
     }
   }
 
+  if (typeof fetch === 'function' && auth?.currentUser && targetUser.assignedClass) {
+    auth.currentUser
+      .getIdToken()
+      .then((idToken) =>
+        fetch('/api/notifications/sync-recipient-index', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ sectionLabel: targetUser.assignedClass }),
+        })
+      )
+      .catch(() => {});
+  }
+
   await recordAuditLog({
     action: newStatus === 'suspended' ? 'Account Suspended' : 'Account Reactivated',
     performedBy: adminEmail,

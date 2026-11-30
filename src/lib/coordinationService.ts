@@ -11,10 +11,12 @@ import {
   query,
   where,
   orderBy,
+  limit,
   onSnapshot,
   serverTimestamp,
   Timestamp,
 } from 'firebase/firestore';
+import { createSharedSubscription } from './firestoreSharedCache';
 import { recordAuditLog } from './authService';
 import type { AnnouncementGenderTarget, AnnouncementRoleTarget, TeacherAudienceMode } from '../data/adminData';
 import {
@@ -224,6 +226,15 @@ export async function broadcastClassNotification(params: {
 
 /**
  * Subscribes to smart notifications for the authenticated user in real-time.
+ *
+ * Read Optimization:
+ * - Scopes the Firestore query to the user's explicit `recipientUid` targets
+ *   (`uid`, `'all'`, and `class_<normalizedClass>`) with `limit(80)` instead of
+ *   streaming the entire university-wide `notifications` collection.
+ * - Multiplexes concurrent subscribers for the same user via `createSharedSubscription`.
+ * - Automatically falls back to an unordered scoped `where('recipientUid', 'in', targets)`
+ *   query sorted in memory if the `(recipientUid ASC, timestamp DESC)` composite index
+ *   is not yet built.
  */
 export function subscribeToUserNotifications(
   user: { uid?: string; email?: string; role?: string; assignedClass?: string },
@@ -234,18 +245,36 @@ export function subscribeToUserNotifications(
     return () => {};
   }
 
-  try {
-    const q = query(collection(db, 'notifications'), orderBy('timestamp', 'desc'));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const list: SmartNotification[] = [];
-        const cleanUid = (user.uid || '').trim().toLowerCase();
-        const cleanEmail = (user.email || '').trim().toLowerCase();
-        const cleanClass = (user.assignedClass || '').trim().toLowerCase().replace(/\s+/g, '_');
-        const classTarget = `class_${cleanClass}`;
+  const rawUid = String(user.uid || '').trim();
+  const cleanUid = rawUid.toLowerCase();
+  const cleanEmail = String(user.email || '').trim().toLowerCase();
+  const cleanClass = String(user.assignedClass || '').trim().toLowerCase().replace(/\s+/g, '_');
+  const classTarget = cleanClass ? `class_${cleanClass}` : '';
 
-        snapshot.forEach((d) => {
+  const recipientTargets = Array.from(
+    new Set(
+      [rawUid, cleanUid !== rawUid ? cleanUid : '', 'all', classTarget]
+        .map((v) => v.trim())
+        .filter(Boolean)
+    )
+  ).slice(0, 10);
+
+  if (recipientTargets.length === 0) {
+    onUpdate([]);
+    return () => {};
+  }
+
+  const channelKey = `notifications:${recipientTargets.join('|')}:${cleanEmail}`;
+
+  return createSharedSubscription<SmartNotification[]>(
+    channelKey,
+    (emit) => {
+      let activeUnsub: (() => void) | null = null;
+      let fallbackActivated = false;
+
+      const mapSnapshot = (snapshot: any): SmartNotification[] => {
+        const list: SmartNotification[] = [];
+        snapshot.forEach((d: any) => {
           if (!d.exists()) return;
           const data = d.data() as SmartNotification;
           const recUid = (data.recipientUid || '').trim().toLowerCase();
@@ -253,33 +282,103 @@ export function subscribeToUserNotifications(
 
           const matchesUser =
             recUid === cleanUid ||
-            recEmail === cleanEmail ||
+            (cleanEmail && recEmail === cleanEmail) ||
             recUid === 'all' ||
-            (cleanClass && recUid === classTarget);
+            (Boolean(cleanClass) && recUid === classTarget);
 
           if (matchesUser) {
             list.push({
               ...data,
               id: d.id,
-              createdAt: data.createdAt || (data.timestamp?.toDate ? data.timestamp.toDate().toLocaleString() : 'Recently'),
+              createdAt:
+                data.createdAt ||
+                (data.timestamp?.toDate ? data.timestamp.toDate().toLocaleString() : 'Recently'),
             });
           }
         });
+        list.sort((a, b) => {
+          const aMs =
+            typeof a.timestamp?.toMillis === 'function'
+              ? a.timestamp.toMillis()
+              : Date.parse(a.createdAt || '') || 0;
+          const bMs =
+            typeof b.timestamp?.toMillis === 'function'
+              ? b.timestamp.toMillis()
+              : Date.parse(b.createdAt || '') || 0;
+          return bMs - aMs;
+        });
+        return list.slice(0, 80);
+      };
 
-        onUpdate(list);
-      },
-      (error) => {
-        console.info('[Coordination Engine] Notifications listener notice:', error.message);
-        onUpdate([]);
+      const startScopedUnorderedFallback = () => {
+        if (fallbackActivated) return;
+        fallbackActivated = true;
+        try {
+          const fallbackQuery = query(
+            collection(db, 'notifications'),
+            where('recipientUid', 'in', recipientTargets),
+            limit(80)
+          );
+          activeUnsub = onSnapshot(
+            fallbackQuery,
+            (snapshot) => emit(mapSnapshot(snapshot)),
+            (err) => {
+              console.info('[Coordination Engine] Notifications fallback listener notice:', err.message);
+              emit([]);
+            }
+          );
+        } catch {
+          emit([]);
+        }
+      };
+
+      try {
+        const indexedQuery = query(
+          collection(db, 'notifications'),
+          where('recipientUid', 'in', recipientTargets),
+          orderBy('timestamp', 'desc'),
+          limit(80)
+        );
+        activeUnsub = onSnapshot(
+          indexedQuery,
+          (snapshot) => emit(mapSnapshot(snapshot)),
+          (error) => {
+            const msg = String(error?.message || '').toLowerCase();
+            if (error?.code === 'failed-precondition' || msg.includes('index')) {
+              console.info(
+                '[Coordination Engine] Notifications composite index pending; using scoped fallback query.'
+              );
+              if (activeUnsub) {
+                try {
+                  activeUnsub();
+                } catch {
+                  // ignore
+                }
+              }
+              startScopedUnorderedFallback();
+              return;
+            }
+            console.info('[Coordination Engine] Notifications listener notice:', error.message);
+            emit([]);
+          }
+        );
+      } catch (err) {
+        console.info('[Coordination Engine] Notifications subscription error:', err);
+        emit([]);
       }
-    );
 
-    return unsubscribe;
-  } catch (err) {
-    console.info('[Coordination Engine] Notifications subscription error:', err);
-    onUpdate([]);
-    return () => {};
-  }
+      return () => {
+        if (activeUnsub) {
+          try {
+            activeUnsub();
+          } catch {
+            // ignore
+          }
+        }
+      };
+    },
+    onUpdate
+  );
 }
 
 /**
@@ -573,22 +672,44 @@ export function subscribeToCoordinationAnnouncements(
     return () => {};
   }
 
-  try {
-    const q = query(collection(db, 'announcements'), orderBy('timestamp', 'desc'));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const list: CoordinationAnnouncement[] = [];
-        const userClass = (context.assignedClass || '').trim().toLowerCase();
-        const userSectionId = (context.sectionId || '').trim().toLowerCase();
-        const allowedSubjectIds = Array.isArray(context.subjectIds)
-          ? context.subjectIds.map((id) => String(id || '').trim().toLowerCase()).filter(Boolean)
-          : [];
+  // Share ONE bounded live listener (limit 60) across all mounted views/tabs,
+  // then apply per-consumer role/section/subject isolation in memory.
+  return createSharedSubscription<Array<{ id: string; data: any }>>(
+    'announcements:latest60',
+    (emit) => {
+      try {
+        const q = query(collection(db, 'announcements'), orderBy('timestamp', 'desc'), limit(60));
+        return onSnapshot(
+          q,
+          (snapshot) => {
+            const rawDocs: Array<{ id: string; data: any }> = [];
+            snapshot.forEach((d) => {
+              if (!d.exists()) return;
+              rawDocs.push({ id: d.id, data: d.data() });
+            });
+            emit(rawDocs);
+          },
+          (error) => {
+            console.info('[Coordination Engine] Announcements listener notice:', error.message);
+            emit([]);
+          }
+        );
+      } catch (err) {
+        console.info('[Coordination Engine] Announcements setup error:', err);
+        emit([]);
+        return () => {};
+      }
+    },
+    (rawDocs) => {
+      const list: CoordinationAnnouncement[] = [];
+      const userClass = (context.assignedClass || '').trim().toLowerCase();
+      const userSectionId = (context.sectionId || '').trim().toLowerCase();
+      const allowedSubjectIds = Array.isArray(context.subjectIds)
+        ? context.subjectIds.map((id) => String(id || '').trim().toLowerCase()).filter(Boolean)
+        : [];
 
-        snapshot.forEach((d) => {
-          if (!d.exists()) return;
-          const data = d.data() as any;
-          if (data.status === 'withdrawn') return;
+      for (const { id: docId, data } of rawDocs) {
+        if (data.status === 'withdrawn') continue;
 
           const itemSubjectId = String(data.targetSubjectId || data.subjectId || '').trim().toLowerCase();
           const itemSectionId = String(data.sectionId || '').trim().toLowerCase();
@@ -637,7 +758,7 @@ export function subscribeToCoordinationAnnouncements(
 
           if (isVisible) {
             list.push({
-              id: d.id,
+              id: docId,
               title: data.title || 'Announcement',
               content: data.content || data.message || '',
               category: data.category || 'General',
@@ -671,22 +792,11 @@ export function subscribeToCoordinationAnnouncements(
               status: data.status || 'published',
             });
           }
-        });
-
-        onUpdate(list);
-      },
-      (error) => {
-        console.info('[Coordination Engine] Announcements listener notice:', error.message);
-        onUpdate([]);
       }
-    );
 
-    return unsubscribe;
-  } catch (err) {
-    console.info('[Coordination Engine] Announcements setup error:', err);
-    onUpdate([]);
-    return () => {};
-  }
+      onUpdate(list);
+    }
+  );
 }
 
 // ---------------------------------------------------------------------------

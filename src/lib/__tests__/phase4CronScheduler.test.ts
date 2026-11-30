@@ -13,7 +13,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createServerApp, shouldStartLocalBackgroundTicker } from '../../../server';
+import {
+  createServerApp,
+  parseFirebaseServiceAccountFromEnv,
+  resolveFirebaseAdminRuntimeConfig,
+  shouldStartLocalBackgroundTicker,
+} from '../../../server';
+import { sanitizeSchedulerError } from '../../server/scheduleNotificationHandler';
 import type { PushDbAdapter, PushSendFn } from '../../server/pushNotificationHandler';
 import type {
   FirestoreFieldFilter,
@@ -2003,4 +2009,476 @@ test('Phase 4 Case 39: Rescheduled first class shifts T-30m alert to the resched
     await srv.close();
   }
 });
+
+test('Phase 4 Case 40: sanitizeSchedulerError classifies gRPC codes and redacts secrets, PEM keys, push endpoints, and subscription keys', () => {
+  const permErr = Object.assign(new Error('7 PERMISSION_DENIED: Missing or insufficient permissions.'), {
+    code: 7,
+  });
+  const safePerm = sanitizeSchedulerError(permErr);
+  assert.equal(safePerm.code, 'PERMISSION_DENIED');
+  assert.equal(safePerm.isPermissionOrAuthError, true);
+  assert.equal(safePerm.isMissingIndexError, false);
+  assert.ok(safePerm.message.includes('PERMISSION_DENIED'));
+
+  const indexErr = Object.assign(
+    new Error(
+      '9 FAILED_PRECONDITION: The query requires an index. Create it here: https://console.firebase.google.com/v1/r/project/awku-mardan/firestore/indexes?create_composite=abc123'
+    ),
+    { code: 9 }
+  );
+  const safeIndex = sanitizeSchedulerError(indexErr);
+  assert.equal(safeIndex.code, 'FAILED_PRECONDITION');
+  assert.equal(safeIndex.isMissingIndexError, true);
+  assert.ok(!safeIndex.message.includes('https://'), 'URLs must be redacted from sanitized error messages');
+  assert.ok(safeIndex.message.includes('[REDACTED_URL]'));
+
+  const leakyErr = new Error(
+    `Push failed for endpoint=https://fcm.googleapis.com/fcm/send/secret_device_token p256dh=BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQ auth=tBHItJI5svbpez7KI4CCXg X-Cron-Secret=${TEST_CRON_SECRET} -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----`
+  );
+  const safeLeaky = sanitizeSchedulerError(leakyErr, [TEST_CRON_SECRET]);
+  assert.ok(!safeLeaky.message.includes('fcm.googleapis.com'), 'Push endpoint must never appear in logs');
+  assert.ok(!safeLeaky.message.includes('BNcRdreALRFX'), 'p256dh key must never appear in logs');
+  assert.ok(!safeLeaky.message.includes('tBHItJI5svbpez7KI4CCXg'), 'auth key must never appear in logs');
+  assert.ok(!safeLeaky.message.includes(TEST_CRON_SECRET), 'Cron secret must never appear in logs');
+  assert.ok(!safeLeaky.message.includes('MIIEvQIBADAN'), 'PEM private key must never appear in logs');
+});
+
+test('Phase 4 Case 41: Firestore PERMISSION_DENIED on initial load returns HTTP 503 with correlationId, stage diagnostics, and updates /api/health until recovered', async () => {
+  const logs: Record<string, any>[] = [];
+  let shouldThrowPermDenied = true;
+  const baseHarness = createAtomicMemoryDb(buildBaselineSeed());
+  const wrappedDb: PushDbAdapter = {
+    ...baseHarness.db,
+    listDocs: async (col, idToken, maxDocs) => {
+      if (shouldThrowPermDenied && col === 'schedules') {
+        const err: any = new Error('7 PERMISSION_DENIED: Missing or insufficient permissions.');
+        err.code = 7;
+        throw err;
+      }
+      return baseHarness.db.listDocs(col, idToken, maxDocs);
+    },
+  };
+
+  const srv = await startTestServer({
+    dbHarness: { ...baseHarness, db: wrappedDb },
+    nowMs: () => pktMs(MON, '07:30'),
+    onLog: (entry) => logs.push(entry),
+  });
+  try {
+    const failRes = await fetch(`${srv.baseUrl}/api/notifications/scheduler/tick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cron-Secret': TEST_CRON_SECRET },
+      body: JSON.stringify({}),
+    });
+    assert.equal(failRes.status, 503);
+    const headerCorrId = failRes.headers.get('x-correlation-id');
+    assert.ok(headerCorrId && headerCorrId.startsWith('corr_'), 'X-Correlation-Id header must be set');
+
+    const failBody = await failRes.json();
+    assert.equal(failBody.code, 'SCHEDULER_TEMPORARY_UNAVAILABLE');
+    assert.equal(failBody.stage, 'firestore_initial_load');
+    assert.equal(failBody.correlationId, headerCorrId);
+
+    const errLog = logs.find((l) => l.event === 'scheduler_tick_error');
+    assert.ok(errLog, 'Structured scheduler_tick_error log must be emitted');
+    assert.equal(errLog.severity, 'ERROR');
+    assert.equal(errLog.correlationId, headerCorrId);
+    assert.equal(errLog.stage, 'firestore_initial_load');
+    assert.equal(errLog.collection, 'schedules');
+    assert.equal(errLog.errorCode, 'PERMISSION_DENIED');
+    assert.equal(errLog.isPermissionOrAuthError, true);
+    assert.ok(!JSON.stringify(errLog).includes(TEST_CRON_SECRET), 'Logs must never contain cron secret');
+
+    const healthErrRes = await fetch(`${srv.baseUrl}/api/health`);
+    const healthErr = await healthErrRes.json();
+    assert.equal(healthErr.notifications.lastSchedulerTickStatus, 'error');
+    assert.equal(healthErr.notifications.lastSchedulerErrorStage, 'firestore_initial_load');
+    assert.equal(healthErr.notifications.lastSchedulerErrorCode, 'PERMISSION_DENIED');
+    assert.equal(healthErr.notifications.lastSchedulerCorrelationId, headerCorrId);
+
+    // Recover Firestore access and confirm next tick succeeds and clears error diagnostics
+    shouldThrowPermDenied = false;
+    const okRes = await fetch(`${srv.baseUrl}/api/notifications/scheduler/tick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cron-Secret': TEST_CRON_SECRET },
+      body: JSON.stringify({}),
+    });
+    assert.equal(okRes.status, 200);
+    const healthOkRes = await fetch(`${srv.baseUrl}/api/health`);
+    const healthOk = await healthOkRes.json();
+    assert.equal(healthOk.notifications.lastSchedulerTickStatus, 'ok');
+    assert.equal(healthOk.notifications.lastSchedulerErrorStage, null);
+    assert.equal(healthOk.notifications.lastSchedulerErrorCode, null);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Phase 4 Case 42: Firestore transaction failure during job claim logs firestore_claim_transaction stage and returns HTTP 503', async () => {
+  const logs: Record<string, any>[] = [];
+  const baseHarness = createAtomicMemoryDb(buildBaselineSeed());
+  const wrappedDb: PushDbAdapter = {
+    ...baseHarness.db,
+    runTransaction: async () => {
+      const err: any = new Error('10 ABORTED: Transaction lock contention on notificationSchedulerLog.');
+      err.code = 10;
+      throw err;
+    },
+  };
+
+  const srv = await startTestServer({
+    dbHarness: { ...baseHarness, db: wrappedDb },
+    nowMs: () => pktMs(MON, '07:30'),
+    onLog: (entry) => logs.push(entry),
+  });
+  try {
+    const res = await fetch(`${srv.baseUrl}/api/notifications/scheduler/tick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cron-Secret': TEST_CRON_SECRET },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 503);
+    const body = await res.json();
+    assert.equal(body.code, 'SCHEDULER_TEMPORARY_UNAVAILABLE');
+    assert.equal(body.stage, 'firestore_claim_transaction');
+    assert.ok(typeof body.correlationId === 'string' && body.correlationId.startsWith('corr_'));
+
+    const errLog = logs.find((l) => l.event === 'scheduler_tick_error');
+    assert.ok(errLog);
+    assert.equal(errLog.stage, 'firestore_claim_transaction');
+    assert.equal(errLog.collection, 'notificationSchedulerLog');
+    assert.equal(errLog.errorCode, 'ABORTED');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Phase 4 Case 43: Firebase Admin runtime config preserves Cloud Run ADC by default and supports optional FIREBASE_SERVICE_ACCOUNT_JSON (raw or base64)', () => {
+  // 1. Default Cloud Run production still resolves cloud_run_adc untouched
+  const defaultCloudRun = resolveFirebaseAdminRuntimeConfig({
+    K_SERVICE: 'awkum-classhub',
+    NODE_ENV: 'production',
+    FIREBASE_PROJECT_ID: 'awku-mardan',
+  });
+  assert.equal(defaultCloudRun.credentialSource, 'cloud_run_adc');
+  assert.equal(defaultCloudRun.useAdminFirestore, true);
+  assert.equal(defaultCloudRun.projectId, 'awku-mardan');
+
+  // 2. Valid raw JSON FIREBASE_SERVICE_ACCOUNT_JSON resolves service_account_env
+  const sampleSaJson = JSON.stringify({
+    project_id: 'awku-mardan',
+    client_email: 'firebase-adminsdk-test@awku-mardan.iam.gserviceaccount.com',
+    private_key: '-----BEGIN PRIVATE KEY-----\\nTEST_FAKE_KEY_BODY\\n-----END PRIVATE KEY-----\\n',
+  });
+  const parsedRaw = parseFirebaseServiceAccountFromEnv({
+    FIREBASE_SERVICE_ACCOUNT_JSON: sampleSaJson,
+  });
+  assert.equal(parsedRaw.configured, true);
+  assert.equal(parsedRaw.ok, true);
+  if (parsedRaw.configured && parsedRaw.ok) {
+    assert.equal(parsedRaw.serviceAccount.projectId, 'awku-mardan');
+    assert.ok(parsedRaw.serviceAccount.privateKey.includes('\nTEST_FAKE_KEY_BODY\n'));
+  }
+
+  const envCfgRaw = resolveFirebaseAdminRuntimeConfig({
+    K_SERVICE: 'awkum-classhub',
+    NODE_ENV: 'production',
+    FIREBASE_SERVICE_ACCOUNT_JSON: sampleSaJson,
+  });
+  assert.equal(envCfgRaw.credentialSource, 'service_account_env');
+  assert.equal(envCfgRaw.useAdminFirestore, true);
+  assert.equal(envCfgRaw.projectId, 'awku-mardan');
+  assert.equal(envCfgRaw.serviceAccountConfigError, null);
+
+  // 3. Valid base64-encoded FIREBASE_SERVICE_ACCOUNT_JSON also works
+  const b64Sa = Buffer.from(sampleSaJson, 'utf8').toString('base64');
+  const parsedB64 = parseFirebaseServiceAccountFromEnv({
+    FIREBASE_SERVICE_ACCOUNT_JSON: b64Sa,
+  });
+  assert.equal(parsedB64.configured, true);
+  assert.equal(parsedB64.ok, true);
+
+  // 4. Placeholder value is ignored so Cloud Run ADC fallback stays intact
+  const placeholderCfg = resolveFirebaseAdminRuntimeConfig({
+    K_SERVICE: 'awkum-classhub',
+    NODE_ENV: 'production',
+    FIREBASE_SERVICE_ACCOUNT_JSON: 'REPLACE_WITH_JSON',
+  });
+  assert.equal(placeholderCfg.credentialSource, 'cloud_run_adc');
+
+  // 5. Malformed JSON fails safely without echoing raw value
+  const badSecret = '{"private_key":"SUPER_SECRET_SHOULD_NOT_ECHO"';
+  const parsedBad = parseFirebaseServiceAccountFromEnv({
+    FIREBASE_SERVICE_ACCOUNT_JSON: badSecret,
+  });
+  assert.equal(parsedBad.configured, true);
+  assert.equal(parsedBad.ok, false);
+  if (parsedBad.configured && !parsedBad.ok) {
+    assert.ok(!parsedBad.error.includes('SUPER_SECRET_SHOULD_NOT_ECHO'));
+  }
+});
+
+test('Phase 4 Case 44: RESOURCE_EXHAUSTED at firestore_initial_load logs structured safe diagnostics (operationName, firebaseErrorCode, retryable, runtime) while returning generic HTTP 503', async () => {
+  const quotaErr = Object.assign(
+    new Error('8 RESOURCE_EXHAUSTED: Quota exceeded for project awku-mardan user student@awkum.edu.pk'),
+    { code: 8 }
+  );
+  const safeQuota = sanitizeSchedulerError(quotaErr, [TEST_CRON_SECRET]);
+  assert.equal(safeQuota.code, 'RESOURCE_EXHAUSTED');
+  assert.equal(safeQuota.firebaseErrorCode, 'RESOURCE_EXHAUSTED');
+  assert.equal(safeQuota.rawErrorCode, 8);
+  assert.equal(safeQuota.isQuotaOrRateLimitError, true);
+  assert.equal(safeQuota.isPermissionOrAuthError, false);
+  assert.equal(safeQuota.retryable, true);
+  assert.ok(!safeQuota.message.includes('student@awkum.edu.pk'), 'Email PII must be redacted from error logs');
+  assert.ok(safeQuota.message.includes('[REDACTED_EMAIL]'));
+
+  const permErr = Object.assign(new Error('7 PERMISSION_DENIED: Missing or insufficient permissions.'), { code: 7 });
+  const safePerm = sanitizeSchedulerError(permErr);
+  assert.equal(safePerm.retryable, false);
+  assert.equal(safePerm.isPermissionOrAuthError, true);
+
+  const logs: Record<string, any>[] = [];
+  const baseHarness = createAtomicMemoryDb(buildBaselineSeed());
+  const wrappedDb: PushDbAdapter = {
+    ...baseHarness.db,
+    queryDocs: async (col, filters, idToken, maxDocs) => {
+      if (col === 'notificationSchedulerLog') {
+        throw quotaErr;
+      }
+      return baseHarness.db.queryDocs!(col, filters, idToken, maxDocs);
+    },
+  };
+
+  const srv = await startTestServer({
+    dbHarness: { ...baseHarness, db: wrappedDb },
+    nowMs: () => pktMs(MON, '17:07'),
+    onLog: (entry) => logs.push(entry),
+  });
+  try {
+    const res = await fetch(`${srv.baseUrl}/api/notifications/scheduler/tick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cron-Secret': TEST_CRON_SECRET },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 503);
+    const body = await res.json();
+    assert.equal(body.code, 'SCHEDULER_TEMPORARY_UNAVAILABLE');
+    assert.equal(body.stage, 'firestore_initial_load');
+    assert.ok(typeof body.correlationId === 'string' && body.correlationId.startsWith('corr_'));
+    assert.ok(!JSON.stringify(body).includes('student@awkum.edu.pk'));
+    assert.ok(!JSON.stringify(body).includes(TEST_CRON_SECRET));
+
+    const errLog = logs.find((l) => l.event === 'scheduler_tick_error');
+    assert.ok(errLog, 'Expected structured scheduler_tick_error log');
+    assert.equal(errLog.stage, 'firestore_initial_load');
+    assert.equal(errLog.operationName, 'queryDocs');
+    assert.equal(errLog.collection, 'notificationSchedulerLog');
+    assert.equal(errLog.errorCode, 'RESOURCE_EXHAUSTED');
+    assert.equal(errLog.firebaseErrorCode, 'RESOURCE_EXHAUSTED');
+    assert.equal(errLog.rawErrorCode, 8);
+    assert.equal(errLog.retryable, true);
+    assert.equal(errLog.isQuotaOrRateLimitError, true);
+    assert.equal(errLog.isPermissionOrAuthError, false);
+    assert.ok(errLog.runtime && errLog.runtime.projectId, 'Safe runtime metadata must be logged');
+    assert.equal(errLog.runtime.databaseId, '(default)');
+    assert.ok(!JSON.stringify(errLog).includes('student@awkum.edu.pk'));
+    assert.ok(!JSON.stringify(errLog).includes(TEST_CRON_SECRET));
+
+    const healthRes = await fetch(`${srv.baseUrl}/api/health`);
+    const health = await healthRes.json();
+    assert.equal(health.notifications.lastSchedulerErrorStage, 'firestore_initial_load');
+    assert.equal(health.notifications.lastSchedulerErrorCode, 'RESOURCE_EXHAUSTED');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Phase 4 Case 45: Quota-hardened scheduler skips heavy collections on idle/weekend/already-sent ticks and scopes notificationSchedulerLog queries', async () => {
+  const seed = buildBaselineSeed() as any;
+  // Seed historical completed scheduler logs from previous days to confirm they are never scanned
+  seed.notificationSchedulerLog = {
+    morning_bscs_section_a_2026_11_01: {
+      id: 'morning_bscs_section_a_2026_11_01',
+      dateString: '2026-11-01',
+      status: 'accepted_by_push_service',
+    },
+    morning_bscs_section_a_2026_11_02: {
+      id: 'morning_bscs_section_a_2026_11_02',
+      dateString: '2026-11-02',
+      status: 'accepted_by_push_service',
+    },
+  };
+
+  const baseHarness = createAtomicMemoryDb(seed);
+  const opCounts = {
+    listDocs: {} as Record<string, number>,
+    queryDocs: {} as Record<string, number>,
+    transactions: 0,
+  };
+  const resetCounts = () => {
+    opCounts.listDocs = {};
+    opCounts.queryDocs = {};
+    opCounts.transactions = 0;
+  };
+
+  const instrumentedDb: PushDbAdapter = {
+    ...baseHarness.db,
+    listDocs: async (col, idToken, maxDocs) => {
+      opCounts.listDocs[col] = (opCounts.listDocs[col] || 0) + 1;
+      return baseHarness.db.listDocs(col, idToken, maxDocs);
+    },
+    queryDocs: async (col, filters, idToken, maxDocs) => {
+      opCounts.queryDocs[col] = (opCounts.queryDocs[col] || 0) + 1;
+      return baseHarness.db.queryDocs!(col, filters, idToken, maxDocs);
+    },
+    runTransaction: async (idToken, fn) => {
+      opCounts.transactions += 1;
+      return baseHarness.db.runTransaction!(idToken, fn);
+    },
+  };
+
+  // Sunday 5:07 PM PKT (exact incident window: zero classes today)
+  let now = pktMs('2026-11-29', '17:07');
+  const srv = await startTestServer({
+    dbHarness: { ...baseHarness, db: instrumentedDb },
+    nowMs: () => now,
+  });
+
+  try {
+    // 1. Sunday 5:07 PM PKT idle tick -> 0 full scans of heavy collections, 0 transactions, scoped log queries
+    resetCounts();
+    const sunRes = await fetch(`${srv.baseUrl}/api/notifications/scheduler/tick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cron-Secret': TEST_CRON_SECRET },
+      body: JSON.stringify({}),
+    });
+    assert.equal(sunRes.status, 200);
+    assert.equal(opCounts.listDocs.users || 0, 0, 'Idle tick must not full-scan users');
+    assert.equal(opCounts.listDocs.studentEnrollments || 0, 0, 'Idle tick must not scan studentEnrollments');
+    assert.equal(opCounts.listDocs.crAssignments || 0, 0, 'Idle tick must not scan crAssignments');
+    assert.equal(opCounts.listDocs.grAssignments || 0, 0, 'Idle tick must not scan grAssignments');
+    assert.equal(opCounts.listDocs.subjectTeacherAssignments || 0, 0, 'Idle tick must not scan subjectTeacherAssignments');
+    assert.equal(opCounts.listDocs.teacherAssignments || 0, 0, 'Idle tick must not scan teacherAssignments');
+    assert.equal(opCounts.listDocs.notificationSchedulerLog || 0, 0, 'Must use scoped queryDocs instead of full-scanning notificationSchedulerLog');
+    assert.equal(opCounts.listDocs.scheduleOverrides || 0, 0, 'Must use date-scoped queryDocs for scheduleOverrides');
+    assert.equal(opCounts.listDocs.classScheduleExceptions || 0, 0, 'Must use date-scoped queryDocs for classScheduleExceptions');
+    assert.equal(opCounts.queryDocs.notificationSchedulerLog, 2, 'Expected today + unfinished scoped queries on notificationSchedulerLog');
+    assert.equal(opCounts.transactions, 0, 'Idle tick must not open any claim transaction');
+
+    // 2. Monday 07:30 AM PKT active morning tick -> lazily loads recipients & dispatches both section and teacher morning alerts
+    now = pktMs(MON, '07:30');
+    resetCounts();
+    const monMorningRes = await fetch(`${srv.baseUrl}/api/notifications/scheduler/tick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cron-Secret': TEST_CRON_SECRET },
+      body: JSON.stringify({}),
+    });
+    assert.equal(monMorningRes.status, 200);
+    const monMorningBody = await monMorningRes.json();
+    assert.equal(monMorningBody.morningAlertsTriggered, 1);
+    assert.equal(monMorningBody.teacherMorningAlertsTriggered, 1);
+    assert.equal(opCounts.listDocs.users, 1, 'Active morning tick loads authoritative users once');
+    assert.equal(opCounts.listDocs.studentEnrollments, 1, 'Active morning tick loads studentEnrollments once');
+
+    // 3. Monday 07:31 AM PKT (morning already sent, T-30m not yet due) -> fast-skips terminal jobs with 0 heavy reads & 0 transactions!
+    now = pktMs(MON, '07:31');
+    resetCounts();
+    const monIdleRes = await fetch(`${srv.baseUrl}/api/notifications/scheduler/tick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cron-Secret': TEST_CRON_SECRET },
+      body: JSON.stringify({}),
+    });
+    assert.equal(monIdleRes.status, 200);
+    const monIdleBody = await monIdleRes.json();
+    assert.equal(monIdleBody.morningAlertsTriggered, 0);
+    assert.equal(monIdleBody.teacherMorningAlertsTriggered, 0);
+    assert.ok(monIdleBody.skippedAlreadySent >= 2, 'Terminal morning jobs must be counted as skippedAlreadySent');
+    assert.equal(opCounts.listDocs.users || 0, 0, 'Post-morning idle tick must skip users scan');
+    assert.equal(opCounts.listDocs.studentEnrollments || 0, 0, 'Post-morning idle tick must skip studentEnrollments scan');
+    assert.equal(opCounts.listDocs.crAssignments || 0, 0, 'Post-morning idle tick must skip crAssignments scan');
+    assert.equal(opCounts.listDocs.grAssignments || 0, 0, 'Post-morning idle tick must skip grAssignments scan');
+    assert.equal(opCounts.transactions, 0, 'Already-sent terminal jobs must not open redundant Firestore claim transactions');
+
+    // 4. Monday 08:30 AM PKT (T-30m due for 09:00 AM first class) -> lazily loads recipients and dispatches T-30m
+    now = pktMs(MON, '08:30');
+    resetCounts();
+    const monPre30Res = await fetch(`${srv.baseUrl}/api/notifications/scheduler/tick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cron-Secret': TEST_CRON_SECRET },
+      body: JSON.stringify({}),
+    });
+    assert.equal(monPre30Res.status, 200);
+    const monPre30Body = await monPre30Res.json();
+    assert.equal(monPre30Body.pre30AlertsTriggered, 1);
+    assert.equal(monPre30Body.teacherPre30AlertsTriggered, 1);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Phase 4 Case 46: Production metadata caching and runtime-state write throttling cut repeated idle reads and writes', async () => {
+  const baseHarness = createAtomicMemoryDb(buildBaselineSeed());
+  let sectionsReads = 0;
+  let configsReads = 0;
+  let calendarReads = 0;
+  let schedulesReads = 0;
+  let runtimeStateWrites = 0;
+
+  const instrumentedDb: PushDbAdapter = {
+    ...baseHarness.db,
+    listDocs: async (col, idToken, maxDocs) => {
+      if (col === 'sections') sectionsReads += 1;
+      if (col === 'scheduleNotificationConfigs') configsReads += 1;
+      if (col === 'academicCalendar') calendarReads += 1;
+      if (col === 'schedules') schedulesReads += 1;
+      return baseHarness.db.listDocs(col, idToken, maxDocs);
+    },
+    setDoc: async (col, docId, data, idToken) => {
+      if (col === 'notificationSchedulerState' && docId === 'runtime') {
+        runtimeStateWrites += 1;
+      }
+      return baseHarness.db.setDoc(col, docId, data, idToken);
+    },
+  };
+
+  const srv = await startTestServer({
+    dbHarness: { ...baseHarness, db: instrumentedDb },
+    nowMs: () => pktMs('2026-11-29', '17:07'),
+    isProduction: true,
+    requireHttps: false,
+  });
+
+  try {
+    // First tick warms metadata cache and persists initial runtime state
+    const r1 = await fetch(`${srv.baseUrl}/api/notifications/scheduler/tick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cron-Secret': TEST_CRON_SECRET },
+      body: JSON.stringify({}),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(schedulesReads, 1);
+    assert.equal(sectionsReads, 1);
+    assert.equal(configsReads, 1);
+    assert.equal(calendarReads, 1);
+    assert.equal(runtimeStateWrites, 1);
+
+    // Second quiet idle tick immediately after -> schedules stay live, static metadata cached, runtime state write throttled
+    const r2 = await fetch(`${srv.baseUrl}/api/notifications/scheduler/tick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cron-Secret': TEST_CRON_SECRET },
+      body: JSON.stringify({}),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(schedulesReads, 2, 'schedules must still be read fresh on every tick');
+    assert.equal(sectionsReads, 1, 'sections should be served from 5-min production metadata cache');
+    assert.equal(configsReads, 1, 'scheduleNotificationConfigs should be served from 5-min production metadata cache');
+    assert.equal(calendarReads, 1, 'academicCalendar should be served from 5-min production metadata cache');
+    assert.equal(runtimeStateWrites, 1, 'Quiet idle tick within 5 minutes should throttle redundant runtime state write');
+  } finally {
+    await srv.close();
+  }
+});
+
+
 

@@ -31,6 +31,14 @@ export interface AcademicDeletionRouterDeps {
   db: AcademicDeletionDbAdapter;
   deleteAuthUser?: (uid: string) => Promise<void>;
   now?: () => number;
+  onAcademicStructureDeleted?: (event: {
+    type: 'subject' | 'section' | 'class' | 'academic_class';
+    classId?: string | null;
+    sectionId?: string | null;
+    assignedClass?: string | null;
+    affectedTeacherUids?: string[];
+    idToken: string;
+  }) => Promise<void> | void;
 }
 
 export interface SubjectDeletionAuditReport {
@@ -1500,6 +1508,22 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
         )
         .catch(() => {});
 
+      if (deps.onAcademicStructureDeleted) {
+        const directTeacherUid = String(subjectDoc.teacherUid || subjectDoc.assignedTeacherId || '').trim();
+        await Promise.resolve(
+          deps.onAcademicStructureDeleted({
+            type: 'subject',
+            classId: String(subjectDoc.classId || '') || null,
+            sectionId: String(subjectDoc.sectionId || '') || null,
+            assignedClass: String(subjectDoc.assignedClass || '') || null,
+            affectedTeacherUids: Array.from(
+              new Set([...summary.preservedMultiSubjectTeacherIds, ...(directTeacherUid ? [directTeacherUid] : [])])
+            ),
+            idToken: caller.idToken,
+          })
+        ).catch(() => {});
+      }
+
       res.json({
         success: true,
         isArchived: false,
@@ -1789,6 +1813,18 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
           caller.idToken
         )
         .catch(() => {});
+
+      if (deps.onAcademicStructureDeleted) {
+        await Promise.resolve(
+          deps.onAcademicStructureDeleted({
+            type: 'class',
+            classId,
+            assignedClass: expectedLabel,
+            affectedTeacherUids: summary.preservedMultiSubjectTeacherIds,
+            idToken: caller.idToken,
+          })
+        ).catch(() => {});
+      }
 
       res.json({
         success: true,
@@ -2105,6 +2141,19 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
         )
         .catch(() => {});
 
+      if (deps.onAcademicStructureDeleted) {
+        await Promise.resolve(
+          deps.onAcademicStructureDeleted({
+            type: 'section',
+            classId: String(sectionDoc.classId || '') || null,
+            sectionId,
+            assignedClass: expectedLabel,
+            affectedTeacherUids: summary.preservedMultiSubjectTeacherIds,
+            idToken: caller.idToken,
+          })
+        ).catch(() => {});
+      }
+
       res.json({
         success: true,
         isArchived: false,
@@ -2267,6 +2316,17 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
           caller.idToken
         )
         .catch(() => {});
+
+      if (deps.onAcademicStructureDeleted) {
+        await Promise.resolve(
+          deps.onAcademicStructureDeleted({
+            type: 'academic_class',
+            classId,
+            affectedTeacherUids: summary.preservedMultiSubjectTeacherIds,
+            idToken: caller.idToken,
+          })
+        ).catch(() => {});
+      }
 
       res.json({
         success: true,

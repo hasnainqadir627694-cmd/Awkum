@@ -91,6 +91,10 @@ export interface AcademicStructureRouterDeps {
   authenticate: (req: Request) => Promise<AcademicVerifiedCaller | null>;
   db: AcademicStructureDbAdapter;
   now?: () => number;
+  onSectionMembershipChanged?: (event: {
+    sectionLabels: string[];
+    idToken: string;
+  }) => Promise<void> | void;
 }
 
 function toEmailSlug(email: string): string {
@@ -529,6 +533,15 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
         return { enrollment, alreadyEnrolled: false };
       });
+
+      if (deps.onSectionMembershipChanged && outcome.enrollment?.assignedClass) {
+        Promise.resolve(
+          deps.onSectionMembershipChanged({
+            sectionLabels: [outcome.enrollment.assignedClass],
+            idToken: caller.idToken,
+          })
+        ).catch(() => {});
+      }
 
       res.status(outcome.alreadyEnrolled ? 200 : 201).json({
         success: true,
@@ -2254,10 +2267,32 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         return {
           enrollment: newEnrollment,
           previousEnrollmentId: previousEnrollment?.id || null,
+          previousSectionLabel: previousEnrollment?.assignedClass || userRaw.assignedClass || null,
           crRevokedOnTransfer,
           grRevokedOnTransfer,
         };
       });
+
+      if (deps.onSectionMembershipChanged) {
+        const labels = Array.from(
+          new Set(
+            [
+              result.enrollment?.assignedClass,
+              result.previousSectionLabel,
+              ...(Array.isArray((result as any).affectedSectionLabels)
+                ? (result as any).affectedSectionLabels
+                : []),
+            ]
+              .map((v) => String(v || '').trim())
+              .filter(Boolean)
+          )
+        );
+        if (labels.length > 0) {
+          Promise.resolve(
+            deps.onSectionMembershipChanged({ sectionLabels: labels, idToken: admin.idToken })
+          ).catch(() => {});
+        }
+      }
 
       res.json({ success: true, ...result });
     } catch (err: any) {
@@ -2495,6 +2530,15 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         return { appointment: crRecord, section: updatedSection };
       });
 
+      if (deps.onSectionMembershipChanged && outcome.section?.label) {
+        Promise.resolve(
+          deps.onSectionMembershipChanged({
+            sectionLabels: [outcome.section.label],
+            idToken: admin.idToken,
+          })
+        ).catch(() => {});
+      }
+
       res.status(201).json({ success: true, ...outcome });
     } catch (err: any) {
       const status = typeof err?.status === 'number' ? err.status : 500;
@@ -2624,6 +2668,15 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
         return { section: updatedSection, revokedCount: revokedUids.size };
       });
+
+      if (deps.onSectionMembershipChanged && outcome.section?.label) {
+        Promise.resolve(
+          deps.onSectionMembershipChanged({
+            sectionLabels: [outcome.section.label],
+            idToken: admin.idToken,
+          })
+        ).catch(() => {});
+      }
 
       res.json({ success: true, ...outcome });
     } catch (err: any) {
@@ -2867,6 +2920,15 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         return { appointment: grRecord, section: updatedSection };
       });
 
+      if (deps.onSectionMembershipChanged && outcome.section?.label) {
+        Promise.resolve(
+          deps.onSectionMembershipChanged({
+            sectionLabels: [outcome.section.label],
+            idToken: admin.idToken,
+          })
+        ).catch(() => {});
+      }
+
       res.status(201).json({ success: true, ...outcome });
     } catch (err: any) {
       const status = typeof err?.status === 'number' ? err.status : 500;
@@ -2999,6 +3061,15 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
         return { section: updatedSection, revokedCount: revokedUids.size };
       });
+
+      if (deps.onSectionMembershipChanged && outcome.section?.label) {
+        Promise.resolve(
+          deps.onSectionMembershipChanged({
+            sectionLabels: [outcome.section.label],
+            idToken: admin.idToken,
+          })
+        ).catch(() => {});
+      }
 
       res.json({ success: true, ...outcome });
     } catch (err: any) {

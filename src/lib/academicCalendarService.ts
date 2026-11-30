@@ -34,6 +34,7 @@ import {
   extractActiveWeekdays,
   normalizeWeekday,
 } from './scheduleEngine';
+import { createSharedSubscription } from './firestoreSharedCache';
 
 async function getAuthHeaders(): Promise<Record<string, string> | null> {
   const user = auth?.currentUser;
@@ -413,49 +414,61 @@ export async function deleteAcademicCalendarEntry(
 export function subscribeToAcademicCalendarSettings(
   onUpdate: (settings: AcademicCalendarSettings | null) => void
 ): () => void {
-  try {
-    const ref = doc(db, 'academicCalendarSettings', 'default');
-    return onSnapshot(
-      ref,
-      (snap) => {
-        if (!snap.exists()) {
-          onUpdate(null);
-          return;
-        }
-        onUpdate(mapSettingsDoc(snap.data()));
-      },
-      (err) => {
-        console.info('[Academic Calendar] Settings listener notice:', err.message);
+  return createSharedSubscription<AcademicCalendarSettings | null>(
+    'academicCalendarSettings:default',
+    (emit) => {
+      try {
+        const ref = doc(db, 'academicCalendarSettings', 'default');
+        return onSnapshot(
+          ref,
+          (snap) => {
+            if (!snap.exists()) {
+              emit(null);
+              return;
+            }
+            emit(mapSettingsDoc(snap.data()));
+          },
+          (err) => {
+            console.info('[Academic Calendar] Settings listener notice:', err.message);
+          }
+        );
+      } catch {
+        return () => {};
       }
-    );
-  } catch {
-    return () => {};
-  }
+    },
+    onUpdate
+  );
 }
 
 export function subscribeToAcademicCalendarEntries(
   onUpdate: (entries: AcademicCalendarEntry[]) => void
 ): () => void {
-  try {
-    const colRef = collection(db, 'academicCalendar');
-    return onSnapshot(
-      colRef,
-      (snap) => {
-        const list: AcademicCalendarEntry[] = [];
-        snap.forEach((docSnap) => {
-          const mapped = mapEntryDoc(docSnap.id, docSnap.data());
-          if (mapped) list.push(mapped);
-        });
-        list.sort((a, b) => compareIsoDates(a.startDate, b.startDate));
-        onUpdate(list);
-      },
-      (err) => {
-        console.info('[Academic Calendar] Entries listener notice:', err.message);
+  return createSharedSubscription<AcademicCalendarEntry[]>(
+    'academicCalendar:entries',
+    (emit) => {
+      try {
+        const colRef = collection(db, 'academicCalendar');
+        return onSnapshot(
+          colRef,
+          (snap) => {
+            const list: AcademicCalendarEntry[] = [];
+            snap.forEach((docSnap) => {
+              const mapped = mapEntryDoc(docSnap.id, docSnap.data());
+              if (mapped) list.push(mapped);
+            });
+            list.sort((a, b) => compareIsoDates(a.startDate, b.startDate));
+            emit(list);
+          },
+          (err) => {
+            console.info('[Academic Calendar] Entries listener notice:', err.message);
+          }
+        );
+      } catch {
+        return () => {};
       }
-    );
-  } catch {
-    return () => {};
-  }
+    },
+    onUpdate
+  );
 }
 
 /**

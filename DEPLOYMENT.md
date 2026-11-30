@@ -67,11 +67,12 @@ Configure these environment variables in your production hosting environment (AI
 
 ---
 
-## 4. Firebase Admin ADC Access to Cloud Firestore
+## 4. Firebase Admin ADC & Cross-Project Access to Cloud Firestore
 
 `server.ts` automatically detects Cloud Run (`K_SERVICE` / `K_REVISION`) + `NODE_ENV=production` and initializes `firebase-admin` using **Application Default Credentials (`applicationDefault()`)** so the backend can read/write Firestore authoritatively during automated `cron-job.org` ticks without requiring a user Firebase ID token.
 
-- Ensure the runtime service account attached to your existing hosted backend has Firestore access (`roles/datastore.user`) and Firebase Auth verification access (`roles/firebaseauth.admin`).
+- **Same-project or IAM-granted Cloud Run ADC (`cloud_run_adc`):** Ensure the runtime service account attached to your hosted backend has Firestore access (`roles/datastore.user`) and Firebase Auth verification access (`roles/firebaseauth.admin`) on project `awku-mardan`.
+- **Cross-project AI Studio Hosting (zero Cloud Billing):** When deployed on Google AI Studio Build (`*.ai.studio`), Cloud Run's default ADC service account belongs to AI Studio's hosting project rather than your external Firebase project `awku-mardan`, causing Firestore reads to return `7 PERMISSION_DENIED` (HTTP `503 SCHEDULER_TEMPORARY_UNAVAILABLE`). To authorize `awku-mardan` without Cloud Billing, either grant the Cloud Run service account `roles/datastore.user` on `awku-mardan` **or** download a free Firebase Admin SDK key from **Firebase Console (`awku-mardan`) → Project Settings → Service Accounts → Generate new private key**, save its JSON (raw or base64) as a server-side secret named **`FIREBASE_SERVICE_ACCOUNT_JSON`** in Google AI Studio Secrets (never `VITE_*`, never committed to Git), and redeploy.
 - **No scheduler-specific IAM roles, no OIDC invoker service account, and no Cloud Scheduler API are required.**
 - If `adminDb` is unavailable in production, `POST /api/notifications/scheduler/tick` fails closed with HTTP `503 ADMIN_DB_UNAVAILABLE` rather than silently returning an empty HTTP `200`.
 

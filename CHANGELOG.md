@@ -3,6 +3,84 @@
 All notable changes to the AWKUM ClassHub codebase are documented in this file.  
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.49.0] - 2026-11-29
+
+### Added & Optimized — Precomputed Daily Notification Plan Queue & Firestore Spark Read Optimization
+
+- **Precomputed Daily Notification Plan Queue (`src/server/notificationPlanEngine.ts`, `src/server/scheduleNotificationHandler.ts`, `firestore.indexes.json`, `firestore.rules`)**:
+  - Replaced repeated per-minute timetable/calendar/assignment scans with bounded-horizon (default 10 days, 7–14 allowed) precomputed `notificationDailyPlans` documents indexed by `(status ASC, nextActionAt ASC)`.
+  - One-minute `POST /api/notifications/scheduler/tick` executions run a single indexed query (`WHERE status == 'pending' AND nextActionAt <= now ORDER BY nextActionAt ASC LIMIT batchSize`); idle ticks execute 1 query (0 docs returned, 1 estimated billed read) with zero reads of `schedules`, `users`, `studentEnrollments`, `crAssignments`, `grAssignments`, `subjectTeacherAssignments`, `pushSubscriptions`, or `academicCalendar`.
+  - Preserved exact `Asia/Karachi` morning (`07:30 AM`), T-30 first-valid-class reminders, combined missed-window coalescing, transient failure exponential backoff, concurrent claim transactions, and Admin-only RBAC on internal collections (`notificationDailyPlans`, `sectionNotificationIndexes`).
+  - Added selective regeneration & invalidation hooks across CR `/api/notifications/sync-schedule` (recomputing both section and affected teacher plans while preserving completed statuses), Admin Academic Calendar mutations (`/api/academic/calendar/*`), push subscription changes (`/api/push/*`), and enrollment/CR/GR mutations (`/api/academic/*`), plus Admin endpoints `POST /api/notifications/scheduler/rebuild-plans` and `POST /api/notifications/scheduler/sync-recipient-index`.
+- **Authorized Section Recipient Index (`sectionNotificationIndexes`) & Targeted Push Lookups (`src/server/notificationPlanEngine.ts`, `src/server/pushNotificationHandler.ts`)**:
+  - Maintained per-section recipient indexes storing only non-sensitive UIDs, roles, and `hasPushSubscription` booleans (zero push endpoints, `p256dh`, or `auth` secrets), while re-checking live `users/{uid}` eligibility and querying `pushSubscriptions` strictly for `pushRecipientUids` (0 reads for unsubscribed/suspended/revoked accounts).
+- **Read Instrumentation & Spark Quota Budget Warnings (`src/server/firestoreReadMetrics.ts`)**:
+  - Added `createInstrumentedDbAdapter` and `DailyReadBudgetTracker` emitting structured `scheduler_read_budget_warning` logs at 50%, 70%, and 85% of the 50,000 daily Spark read quota with zero additional Firestore reads.
+- **Frontend Listener Deduplication & Scoped Queries (`src/lib/firestoreSharedCache.ts`, `src/lib/academicCalendarService.ts`, `src/lib/coordinationService.ts`, `src/lib/attendanceService.ts`)**:
+  - Added `createSharedSubscription` & `getCachedOrFetch` to multiplex `academicCalendarSettings`, `academicCalendar`, `announcements`, `notifications`, and section roster listeners with a 3-second idle grace period.
+  - Scoped `subscribeToUserNotifications` with `where('recipientUid', 'in', targets)`, `orderBy('timestamp', 'desc')`, `limit(80)` (composite index `(recipientUid ASC, timestamp DESC)` + automatic unordered scoped fallback), bounded `subscribeToCoordinationAnnouncements` to `limit(60)`, and scoped `subscribeToRealClassStudents` by `sectionId` with targeted `getDoc` hydration for legacy enrollments.
+- **Automated Verification (`src/lib/__tests__/firestoreReadOptimizationAndPlanQueue.test.ts`, `src/lib/__tests__/deploymentSafetyAuditV249.test.ts`)**:
+  - Added 16 end-to-end performance and correctness scenarios plus 11 Deployment Safety Audit tests covering zero-CR-republish initial backfill, bounded batching & partial-failure resumption, transactional `planBuildLease` concurrent cold-start protection, midnight 10-day horizon rollover with minimal functional diffing (`hasPlanContentChanged`), multi-section teacher earliest-class selection, revoked-assignment suppression (`filterSchedulesForTeacherAssignments`), live HTTP router invalidations (`/api/class-cancellations/cancel|restore`, `/api/admin/revoke-subject-assignment|reactivate-subject-assignment`, `/api/admin/academic/delete-section`, and `updateUserAccountStatus` recipient index sync), 10/30/60/100-student section scaling (`IN` chunk size `<= 30`), `410` index self-healing, and exact Firestore write-budget measurements.
+
+## [2.48.2] - 2026-11-29
+
+### Fixed & Hardened — Scheduler `RESOURCE_EXHAUSTED` at `firestore_initial_load` & Safe Server Diagnostics
+
+- **Quota-Hardened Two-Phase Scheduler Loading (`src/server/scheduleNotificationHandler.ts`, `server.ts`)**:
+  - Diagnosed repeated production `HTTP 503` (`SCHEDULER_TEMPORARY_UNAVAILABLE`, `stage: "firestore_initial_load"`) via live `/api/health` diagnostics as Firestore `RESOURCE_EXHAUSTED` (gRPC code `8` — daily quota exhaustion caused by 13 unconditional full-collection scans on every 1-minute `cron-job.org` tick, including unbounded historical `notificationSchedulerLog` scans and full `users`/`studentEnrollments` reads on idle/weekend ticks).
+  - Replaced full-collection scans of `notificationSchedulerLog`, `scheduleOverrides`, and `classScheduleExceptions` with single-field indexed `queryDocs` lookups (`dateString == today` + `status IN ['pending', 'failed', 'processing', 'claimed']`, `date == today`, `occurrenceDate == today` — requiring zero new composite indexes).
+  - Implemented two-phase lazy loading so `users`, `studentEnrollments`, `crAssignments`, `grAssignments`, `subjectTeacherAssignments`, and `teacherAssignments` are skipped completely (0 reads) on idle, off-hours, weekend, holiday, and already-sent ticks, and added targeted single-doc `users/{uid}` checks for due teachers.
+  - Added immutable terminal-state fast-skip (`accepted_by_push_service` / `sent`) before opening Firestore claim transactions, production 5-minute read-through caching for static metadata (`sections`, `academicCalendar`, `scheduleNotificationConfigs` — invalidated on `/sync-schedule`), idle write throttling on `notificationSchedulerState/runtime`, and safe limit bounds on Firestore transaction queries in `server.ts`.
+- **Safe Server-Side Scheduler Diagnostics (`src/server/scheduleNotificationHandler.ts`, `server.ts`)**:
+  - Enriched `sanitizeSchedulerError` and `scheduler_tick_error` structured Cloud Run logs with `operationName`, `firebaseErrorCode`, `rawErrorCode`, `retryable`, `isQuotaOrRateLimitError`, email PII redaction, and safe Cloud Run/Firebase runtime metadata (`projectId`, `databaseId`, `firestoreMode`, `credentialSource`, `serviceName`, `revisionName`), while preserving the safe generic HTTP `503` client response.
+- **Regression Tests (`src/lib/__tests__/phase4CronScheduler.test.ts`)**:
+  - Added Cases 44–46 covering `RESOURCE_EXHAUSTED` structured diagnostics & PII/secret redaction, zero heavy-collection reads & zero transactions on idle/weekend/already-sent ticks, date/status-scoped log queries, and production metadata cache + runtime-state write throttling.
+
+## [2.48.1] - 2026-11-29
+
+### Fixed & Tested — Missed Scheduler Window Catch-Up & Combined Notification Regression Suite
+
+- **Missed-Window Catch-Up Coalescing (`src/lib/notificationPolicy.ts`, `src/server/scheduleNotificationHandler.ts`)**:
+  - Updated `combinedWindowActive` in `evaluateSectionScheduleAlertWindows` and `evaluateTeacherScheduleAlertWindows` to activate whenever both `morningWindowActive` and `pre30WindowActive` overlap in the same tick (including when a missed 7:30 AM morning alert catches up at 8:30 AM for a 9:00 AM first class). When neither alert has been sent yet, the scheduler emits ONE combined notification (`morning_and_pre_30m_combined` / `teacher_morning_and_pre_30m_combined`) and atomically marks `combined`, `morning`, and `pre30` job records as `accepted_by_push_service` via `coveredByCombinedKey`, preventing confusing back-to-back duplicate pushes.
+  - Preserved independent T-30m dispatch when `morning_summary` was already `accepted_by_push_service` at 7:30 AM (including after same-day CR timetable edits moving a first class into the morning window) and aligned teacher dry-run companion checks in `runSchedulerSimulation`.
+- **Regression Test Suite (`src/lib/__tests__/missedWindowAndCombinedNotifications.test.ts`, `src/lib/__tests__/automatedClassNotificationAudit.test.ts`)**:
+  - Added end-to-end regression tests covering missed 7:30 AM catch-up at 8:30 AM, combined-notification deduplication, independent 8:30 AM T-30m after 7:30 AM morning acceptance, same-day CR timetable edits into the morning window, concurrent/retried catch-up ticks, post-class-start ticks, and transient push failure retry recovery.
+
+## [2.48.0] - 2026-11-29
+
+### Audited, Hardened & Added — Automated Class Notification Production Audit, Admin Dry-Run Simulator & Scheduler Diagnostics
+
+- **Same-Day Timetable Update & Combined-Alert Guard (`src/server/scheduleNotificationHandler.ts`)**:
+  - Fixed an edge case in `runSchedulerTick` where if a section's 7:30 AM morning summary (`morningJobKey`) or teacher morning summary (`teacherEval.morningJobKey`) had already succeeded and the CR later moved the first class into the `<= 08:00 AM` combined window on the same day, `shouldRunCombined` / `shouldRunTeacherCombined` suppressed queueing the standalone `section_pre30` / `teacher_pre30` job. Added `isSeparateCompanionAlreadySent` so standalone T-30 reminders dispatch reliably without duplicating the morning summary.
+- **CR/GR Section Scope Validation on `/api/notifications/sync-schedule` (`src/server/scheduleNotificationHandler.ts`)**:
+  - Tightened `POST /api/notifications/sync-schedule` so CR and GR callers can only mirror schedules belonging to their own active assigned class/section (`403 SECTION_SCOPE_MISMATCH` otherwise).
+- **Admin-Only Scheduler Diagnostics & Dry-Run Simulation (`src/server/scheduleNotificationHandler.ts`, `src/lib/pwaNotificationService.ts`, `src/components/admin/SettingsSecurityView.tsx`)**:
+  - Added `GET /api/notifications/scheduler/diagnostics` (Master Admin only; returns `schedulerMode`, auth/VAPID readiness booleans, last tick timestamp/status/duration, pending work count, redacted last error stage/code, today's morning/T-30/combined/failed delivery counters, and chronologically sorted upcoming PKT reminder windows with zero secret/endpoint leakage).
+  - Added `POST /api/notifications/scheduler/simulate` (Master Admin only; strict read-only PKT dry-run dispatching 0 pushes and writing 0 Firestore documents, evaluating draft isolation, Academic Calendar closures/holidays, cancellations, calculated T-30 times, eligible recipients, subscribed devices, and `notificationSchedulerLog` idempotency).
+  - Added the **Automated Class Notification Scheduler Diagnostics** and **Scheduler Dry-Run Simulator** panels to `SettingsSecurityView.tsx` using AWKUM ClassHub warm parchment design tokens.
+- **Automated Audit Verification (`src/lib/__tests__/automatedClassNotificationAudit.test.ts`)**:
+  - Added end-to-end verification of independent Section A (9:00 AM -> T-30 at 8:30 AM) vs Section B (10:00 AM -> T-30 at 9:30 AM) on the same PKT day, same-day timetable edits, CR sync section isolation, Asia/Karachi weekday boundary transitions, Dry-Run Simulation zero-side-effect guarantees, and Scheduler Diagnostics RBAC & sanitization.
+
+## [2.47.0] - 2026-11-29
+
+### Fixed — Android Push Subscription Creation & Synchronization
+
+- **Firebase Auth Hydration Race & Forced Token Refresh (`src/lib/pwaNotificationService.ts`)**:
+  - Updated `resolveCallerIdToken()` to await `auth.authStateReady()` (bounded safely) before reading `auth.currentUser` and added single-retry `getIdToken(true)` recovery on HTTP `401` across `ensureActivePushSubscription`, `inspectPushSubscriptionLifecycle`, and `sendSelfTestPushNotification`.
+  - Added `validateAndDecodeVapidPublicKey()` enforcing RFC 8292 65-byte uncompressed P-256 (`0x04`-prefixed) VAPID public keys and exported `ensureActivePushSubscription` with full 16-step lifecycle diagnostics (`PushSyncErrorCode`, `failureStage`, `httpStatus`) and server cleanup of replaced VAPID mismatch endpoints.
+  - Corrected `inspectPushSubscriptionLifecycle()` so `hasBrowserSubscription: true` with `serverSynced: false` reports `sync_failed` (`SUBSCRIPTION_NOT_FOUND`) instead of misreporting `granted_no_subscription`, and added `canTriggerSelfTestPush()` to enforce server-confirmed `active_synced` gating.
+- **Root-Scoped Service Worker Bootstrap (`src/main.tsx`)**:
+  - Updated root `/sw.js` registration to pass explicit `{ scope: '/' }`, eager bootstrap when `document.readyState === 'complete'`, and registered the recovery callback via `setRootServiceWorkerRegistrar`.
+- **Backend Push Route Hardening (`src/server/pushNotificationHandler.ts`)**:
+  - Enforced 65-byte `0x04` uncompressed P-256 validation on `VAPID_PUBLIC_KEY`.
+  - Removed silent `.catch(() => [])` swallowing in `loadCallerActiveSubscriptions` so Firestore read/index failures return `500 SUBSCRIPTION_STATUS_ERROR` rather than false `subscriptionExists: false`.
+  - Hardened `POST /api/push/subscribe` with strict `URL` HTTPS parsing (`422 INVALID_SUBSCRIPTION`), structured `500 SUBSCRIPTION_SAVE_FAILED` responses without leaking endpoints/keys, and `200` confirmation fields (`saved: true`, `deviceKeyHash`).
+- **UI Diagnostics & Sync Banner (`src/components/common/PwaNotificationSetupCard.tsx`, `src/components/common/PushPermissionBanner.tsx`)**:
+  - Switched `PushPermissionBanner` from browser-only `hasActivePushSubscription()` to server-verified `inspectPushSubscriptionLifecycle({ verifyWithServer: true })` so granted-but-unsynced Android devices show **"Sync Phone Notifications"** instead of hiding the banner.
+  - Surfaced safe opaque error codes and HTTP statuses in `PwaNotificationSetupCard` while keeping **"Send Test Push to This Device"** disabled until `active_synced` is confirmed.
+- **Automated Verification (`src/lib/__tests__/androidPushSyncFlow.test.ts`, `src/lib/__tests__/androidOsPushDelivery.test.ts`, `src/lib/__tests__/phase1PushFoundation.test.ts`)**:
+  - Added 18-scenario automated test coverage for Android push subscription creation, auth/token refresh recovery, HTTP 401/403/500 failure reporting, VAPID mismatch repair, multi-device preservation, cross-UID isolation, `active_synced` verification, and Test Push gating.
+
 ## [2.46.0] - 2026-11-26
 
 ### Changed — OS & Phone Web Push-Only Notifications (Zero In-App Notification UI)

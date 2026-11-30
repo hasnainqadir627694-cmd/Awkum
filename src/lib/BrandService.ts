@@ -56,6 +56,17 @@ export class BrandService {
               const data = snapshot.data();
               const updatedConfig: BrandingConfig = {
                 logoUrl: data.logoUrl || data.logoDataUrl || '',
+                pwaIconUrl:
+                  data.pwaIconUrl || data.pwaIconDataUrl || data.logoUrl || data.logoDataUrl || '',
+                pwaIcon192Url: data.pwaIcon192Url || '',
+                pwaIcon512Url: data.pwaIcon512Url || '',
+                pwaIconMaskable512Url: data.pwaIconMaskable512Url || '',
+                pwaAppleTouchIconUrl: data.pwaAppleTouchIconUrl || '',
+                pwaIconBackground: data.pwaIconBackground || 'auto',
+                pwaIconSafeScale:
+                  typeof data.pwaIconSafeScale === 'number'
+                    ? data.pwaIconSafeScale
+                    : DEFAULT_BRANDING.pwaIconSafeScale,
                 bottomImageUrl: data.bottomImageUrl || DEFAULT_BRANDING.bottomImageUrl,
                 bottomImageEnabled:
                   data.bottomImageEnabled !== undefined ? data.bottomImageEnabled : true,
@@ -69,6 +80,14 @@ export class BrandService {
                 lastUpdated: data.lastUpdated || 'Recently',
                 updatedBy: data.updatedBy || 'Master Admin',
                 version: data.version || 1,
+                previousLogoUrl: data.previousLogoUrl,
+                previousPwaIconUrl: data.previousPwaIconUrl,
+                previousPwaIcon192Url: data.previousPwaIcon192Url,
+                previousPwaIcon512Url: data.previousPwaIcon512Url,
+                previousPwaIconMaskable512Url: data.previousPwaIconMaskable512Url,
+                previousPwaAppleTouchIconUrl: data.previousPwaAppleTouchIconUrl,
+                previousPwaIconBackground: data.previousPwaIconBackground,
+                previousPwaIconSafeScale: data.previousPwaIconSafeScale,
               };
               this.forceReRenderVisualAssets(updatedConfig);
             }
@@ -118,9 +137,11 @@ export class BrandService {
     };
   }
 
+  private lastAppliedManifestKey = '';
+
   /**
    * Forces re-rendering of all visual assets across DOM, PWA meta tags,
-   * local cache, global custom event dispatch, and server-side icon files.
+   * local cache, global custom event dispatch, and real-time manifest refresh.
    */
   public forceReRenderVisualAssets(config: BrandingConfig): void {
     this.currentConfig = config;
@@ -132,27 +153,40 @@ export class BrandService {
 
     const logoUrl = config.logoUrl || '';
     const pwaIconUrl = config.pwaIconUrl || logoUrl;
-    const timestamp = Date.now();
+    const hasCustomPwaIcon = Boolean(
+      config.pwaIconMaskable512Url ||
+        config.pwaIcon512Url ||
+        config.pwaIcon192Url ||
+        config.pwaAppleTouchIconUrl ||
+        (pwaIconUrl && !pwaIconUrl.startsWith('/pwa-') && pwaIconUrl !== '/favicon.png')
+    );
+    const versionKey = String(config.version || 1);
+    const manifestIdentityKey = `${versionKey}:${config.pwaIconMaskable512Url || ''}:${pwaIconUrl}`;
+    const manifestHref = `/manifest.json?v=${encodeURIComponent(versionKey)}`;
     const logoWithBuster = logoUrl
       ? logoUrl.startsWith('data:')
         ? logoUrl
-        : `${logoUrl}${logoUrl.includes('?') ? '&' : '?'}v=${timestamp}`
+        : `${logoUrl}${logoUrl.includes('?') ? '&' : '?'}v=${versionKey}`
       : '';
-    const pwaWithBuster = pwaIconUrl
-      ? pwaIconUrl.startsWith('data:')
-        ? pwaIconUrl
-        : `${pwaIconUrl}${pwaIconUrl.includes('?') ? '&' : '?'}v=${timestamp}`
-      : logoWithBuster;
+    // Always point iOS apple-touch-icon to a same-origin PNG route so Safari never rejects data/cross-origin icons
+    const appleTouchHref = hasCustomPwaIcon
+      ? `/api/pwa-icons/apple-touch-icon.png?v=${encodeURIComponent(versionKey)}`
+      : `/apple-touch-icon.png?v=${encodeURIComponent(versionKey)}`;
 
-    // 2. Imperatively update Favicon, Apple Touch Icon, and Shortcut Icons
+    // 2. Imperatively update Favicon, Apple Touch Icon, Shortcut Icons, and Dynamic Web App Manifest
     if (logoWithBuster) {
       this.updateLinkTag("link[rel~='icon']", 'icon', logoWithBuster);
       this.updateLinkTag("link[rel='shortcut icon']", 'shortcut icon', logoWithBuster);
       this.updateMetaTag("meta[property='og:image']", 'og:image', logoWithBuster);
       this.updateMetaTag("meta[name='twitter:image']", 'twitter:image', logoWithBuster);
     }
-    if (pwaWithBuster) {
-      this.updateLinkTag("link[rel~='apple-touch-icon']", 'apple-touch-icon', pwaWithBuster);
+    this.updateLinkTag("link[rel~='apple-touch-icon']", 'apple-touch-icon', appleTouchHref);
+
+    // Replace <link rel="manifest"> node whenever the icon version changes so Chromium immediately re-fetches it
+    const manifestChanged = this.lastAppliedManifestKey !== manifestIdentityKey;
+    if (manifestChanged) {
+      this.lastAppliedManifestKey = manifestIdentityKey;
+      this.replaceManifestLinkTag(manifestHref);
     }
 
     // 3. Update PWA status bar & theme color meta tags
@@ -180,20 +214,42 @@ export class BrandService {
       );
     } catch (e) {}
 
-    // 6. Notify server endpoint to rewrite static PWA icons on disk if base64 logo provided
-    const payload: Record<string, string> = {};
-    if (logoUrl) payload.logoDataUrl = logoUrl;
-    if (pwaIconUrl) payload.pwaIconDataUrl = pwaIconUrl;
-    if (Object.keys(payload).length > 0) {
-      fetch('/api/branding/logo', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      }).catch(() => {});
+    // 6. When icon version changes, purge SW branding cache & warm the fresh manifest immediately
+    if (manifestChanged) {
+      try {
+        if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+          navigator.serviceWorker.controller.postMessage({
+            type: 'INVALIDATE_PWA_BRANDING_CACHE',
+            version: versionKey,
+          });
+        }
+      } catch {
+        // Non-fatal in restricted iframe environments
+      }
+      try {
+        fetch(manifestHref, { cache: 'no-store' }).catch(() => {});
+      } catch {
+        // Non-fatal
+      }
     }
 
     // 7. Notify all active React listeners
     this.notifyListeners(config);
+  }
+
+  private replaceManifestLinkTag(href: string): void {
+    if (typeof document === 'undefined') return;
+    const existing = document.querySelector<HTMLLinkElement>("link[rel='manifest']");
+    if (existing && existing.getAttribute('href') === href) {
+      return;
+    }
+    if (existing && existing.parentNode) {
+      existing.parentNode.removeChild(existing);
+    }
+    const fresh = document.createElement('link');
+    fresh.rel = 'manifest';
+    fresh.href = href;
+    document.head.appendChild(fresh);
   }
 
   private updateLinkTag(selector: string, rel: string, href: string): void {
@@ -204,7 +260,7 @@ export class BrandService {
       link.rel = rel;
       document.head.appendChild(link);
     }
-    if (link.href !== href) {
+    if (link.getAttribute('href') !== href) {
       link.href = href;
     }
   }

@@ -1582,9 +1582,14 @@ test('Case 26: Firestore rules & indexes protect academicCalendarSettings and ac
   assert.match(rulesText, /match \/schedules\/\{scheduleId\}/);
   assert.match(rulesText, /isRepForDoc\(request\.resource\.data\)/);
 
-  // Verify composite indexes for academicCalendar exist
-  const calIndexes = (indexesJson.indexes || []).filter(
+  // Verify firestore.indexes.json preserves the 4 enabled production composite indexes
+  // and does not require redundant academicCalendar composite indexes (academicCalendar uses
+  // unfiltered collection reads + in-memory sorting in both frontend and backend).
+  const allIndexes = indexesJson.indexes || [];
+  assert.equal(allIndexes.length, 4);
+  const calIndexes = allIndexes.filter(
     (idx: any) => idx.collectionGroup === 'academicCalendar'
   );
-  assert.equal(calIndexes.length >= 2, true);
+  assert.equal(calIndexes.length, 0);
 });
+

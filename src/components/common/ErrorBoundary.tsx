@@ -10,6 +10,18 @@ interface State {
   error: Error | null;
 }
 
+const CHUNK_RELOAD_GUARD_KEY = 'awkum_chunk_reload_ts';
+
+function isDynamicChunkLoadError(error: Error | null): boolean {
+  const msg = String(error?.message || '').toLowerCase();
+  return (
+    msg.includes('failed to fetch dynamically imported module') ||
+    msg.includes('importing a module script failed') ||
+    msg.includes('error loading dynamically imported module') ||
+    msg.includes('loading chunk')
+  );
+}
+
 export class ErrorBoundary extends Component<Props, State> {
   public state: State = {
     hasError: false,
@@ -22,20 +34,40 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('[AWKUM ClassHub ErrorBoundary caught error]:', error, errorInfo);
+    if (typeof window !== 'undefined' && isDynamicChunkLoadError(error)) {
+      try {
+        const lastReloadTs = Number(sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY) || '0');
+        const now = Date.now();
+        if (now - lastReloadTs > 15000) {
+          sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, String(now));
+          const clearSwCaches =
+            'caches' in window
+              ? caches.keys().then((names) => Promise.all(names.map((n) => caches.delete(n))))
+              : Promise.resolve();
+          clearSwCaches.finally(() => {
+            window.location.reload();
+          });
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
+    }
   }
 
   private handleReload = () => {
+    try {
+      sessionStorage.removeItem(CHUNK_RELOAD_GUARD_KEY);
+    } catch {}
     window.location.reload();
   };
 
-  private handleResetCache = () => {
+  private handleResetCache = async () => {
     try {
       localStorage.clear();
       sessionStorage.clear();
       if ('caches' in window) {
-        caches.keys().then((names) => {
-          names.forEach((name) => caches.delete(name));
-        });
+        const names = await caches.keys();
+        await Promise.all(names.map((name) => caches.delete(name)));
       }
     } catch (e) {}
     window.location.href = '/';

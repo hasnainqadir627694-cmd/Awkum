@@ -675,7 +675,7 @@ Authoritative server-side router (`src/server/classCancellationHandler.ts`) enab
 
 ### 16.1 Sync Published Section Timetable Config
 - **Route**: `POST /api/notifications/sync-schedule`
-- **Authorization**: Authenticated **CR**, **GR**, **Teacher**, or **Master Admin**.
+- **Authorization**: Authenticated **CR**, **GR**, **Teacher**, or **Master Admin** (CR/GR callers are strictly scoped to their own authorized class section; cross-section sync requests return `403 SECTION_SCOPE_MISMATCH`).
 - **Request Body**: `{ schedule: { id, classId, status, semester?, startDate?, endDate?, items } }`.
 - **Behavior**: Mirrors published timetable metadata in memory and `scheduleNotificationConfigs/{classKey}` for PKT daily summary and 30-minute pre-class reminder evaluation.
 
@@ -723,10 +723,13 @@ Authoritative server-side router (`src/server/classCancellationHandler.ts`) enab
 - **Authorization**: Public read-only health check (strictly non-sensitive aggregate metadata — never leaks `NOTIFICATION_CRON_SECRET`, `VAPID_PRIVATE_KEY`, push endpoints, `p256dh`, or `auth` keys).
 - **Behavior**: Returns `notifications` diagnostics including `schedulerMode: 'external_cron_job'`, `schedulerAuthMode`, `schedulerAuthConfigured`, `webPushConfigured`, `backgroundTickerEnabled`, `clientPollingAuthoritative: false`, `firebaseAdminFirestoreMode`, `lastSuccessfulSchedulerTickAt`, `lastSchedulerTickStatus`, `pendingSchedulerWorkCount`, and `lastSchedulerProcessingDurationMs`.
 
+### 16.9 Admin-Only Scheduler Diagnostics
+- **Route**: `GET /api/notifications/scheduler/diagnostics`
+- **Authorization**: Strictly **Master Admin** (`Authorization: Bearer <firebase_id_token>`; returns `401` if unauthenticated, `403 FORBIDDEN` for non-admin users).
+- **Behavior**: Returns sanitized scheduler operational diagnostics without exposing secrets, VAPID private keys, push endpoints, or subscription keys: `schedulerMode`, `schedulerAuthMode`, `cronSecretConfigured`, `vapidConfigured`, `hasAdminDb`, `lastSuccessfulSchedulerTickAt`, `lastSchedulerTickStatus`, `pendingSchedulerWorkCount`, `lastSchedulerProcessingDurationMs`, redacted `lastError`, `todayCounts` (`morningNotificationsProcessed`, `pre30RemindersProcessed`, `combinedNotificationsProcessed`, `failedDeliveriesCount`, `failedJobsCount`), `publishedSectionsCount`, and chronologically sorted `upcomingReminders` in `Asia/Karachi`.
 
-
-
-
-
-
-
+### 16.10 Admin-Only Scheduler Dry-Run Simulator
+- **Route**: `POST /api/notifications/scheduler/simulate`
+- **Authorization**: Strictly **Master Admin** (`Authorization: Bearer <firebase_id_token>`; returns `401` if unauthenticated, `403 FORBIDDEN` for non-admin users).
+- **Request Body**: `{ date?: "YYYY-MM-DD", time?: "HH:MM", simulatedNowIso?: string, sectionKey?: string }`.
+- **Behavior**: Strict read-only PKT dry-run (`dryRun: true`, `sideEffectsExecuted: false` — dispatches **0** Web Push notifications and writes **0** Firestore documents). Evaluates published and draft timetables against the Admin Academic Calendar, overrides/cancellations, `notificationSchedulerLog`, and active subscribed devices, returning per-section `firstValidClass`, `calculatedPre30Time12h`, `eligibleRecipientCount`, `subscribedDeviceCount`, `decision` (`would_dispatch` | `skipped`), `dueJobTypes`, and explicit `skipReason`.

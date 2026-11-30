@@ -41,6 +41,13 @@ export interface FirestoreFieldFilter {
   value: any;
 }
 
+export interface FirestoreQueryOptions {
+  orderBy?: {
+    field: string;
+    direction?: 'asc' | 'desc';
+  };
+}
+
 export interface TeacherInvitationTxContext {
   getDoc: (collection: string, docId: string) => Promise<Record<string, any> | null>;
   setDoc: (collection: string, docId: string, data: Record<string, any>) => Promise<void>;
@@ -49,7 +56,8 @@ export interface TeacherInvitationTxContext {
   queryDocs?: (
     collection: string,
     filters: FirestoreFieldFilter[],
-    maxDocs?: number
+    maxDocs?: number,
+    queryOptions?: FirestoreQueryOptions
   ) => Promise<Array<{ id: string; data: Record<string, any> }>>;
   addDoc: (collection: string, data: Record<string, any>) => Promise<string>;
   findInvitationByCode: (
@@ -84,7 +92,8 @@ export interface TeacherInvitationDbAdapter {
     collection: string,
     filters: FirestoreFieldFilter[],
     idToken: string,
-    maxDocs?: number
+    maxDocs?: number,
+    queryOptions?: FirestoreQueryOptions
   ) => Promise<Array<{ id: string; data: Record<string, any> }>>;
   addDoc: (collection: string, data: Record<string, any>, idToken: string) => Promise<string>;
   findInvitationByCode: (
@@ -103,6 +112,14 @@ export interface TeacherInvitationRouterDeps {
   now?: () => number;
   rateLimitMaxAttempts?: number;
   rateLimitWindowMs?: number;
+  onTeacherAssignmentChanged?: (event: {
+    action: 'redeemed' | 'revoked' | 'reactivated';
+    teacherUid: string | null;
+    teacherEmail: string | null;
+    assignedClass?: string | null;
+    sectionId?: string | null;
+    idToken: string;
+  }) => Promise<void> | void;
 }
 
 const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 chars -> 5-bit mask zero modulo bias
@@ -2189,6 +2206,19 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
         };
       });
 
+      if (deps.onTeacherAssignmentChanged) {
+        await Promise.resolve(
+          deps.onTeacherAssignmentChanged({
+            action: 'redeemed',
+            teacherUid: caller.uid,
+            teacherEmail: caller.email,
+            assignedClass: outcome.assignment?.assignedClass || null,
+            sectionId: outcome.assignment?.sectionId || null,
+            idToken: caller.idToken,
+          })
+        ).catch(() => {});
+      }
+
       res.json({
         success: true,
         ...outcome,
@@ -2466,6 +2496,10 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
             remainingAssignments: remainingForTeacher,
             teacherStatus: preservedGlobalTeacherStatus,
             subjectAccessStatus: nextSubjectAccessStatus,
+            _notifyTeacherUid: teacherUid || null,
+            _notifyTeacherEmail: teacherEmail || null,
+            _notifyAssignedClass: String(targetDoc.assignedClass || '') || null,
+            _notifySectionId: String(targetDoc.sectionId || '') || null,
           };
         }
 
@@ -2620,10 +2654,35 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
           remainingAssignments: remainingForTeacher,
           teacherStatus: preservedGlobalTeacherStatus,
           subjectAccessStatus: nextSubjectAccessStatus,
+          _notifyTeacherUid: teacherUid || null,
+          _notifyTeacherEmail: teacherEmail || null,
+          _notifyAssignedClass: String(targetDoc.assignedClass || '') || null,
+          _notifySectionId: String(targetDoc.sectionId || '') || null,
         };
       });
 
-      res.json({ success: true, ...result });
+      const {
+        _notifyTeacherUid,
+        _notifyTeacherEmail,
+        _notifyAssignedClass,
+        _notifySectionId,
+        ...publicResult
+      } = result;
+
+      if (deps.onTeacherAssignmentChanged) {
+        await Promise.resolve(
+          deps.onTeacherAssignmentChanged({
+            action: 'revoked',
+            teacherUid: _notifyTeacherUid,
+            teacherEmail: _notifyTeacherEmail,
+            assignedClass: _notifyAssignedClass,
+            sectionId: _notifySectionId,
+            idToken: admin.idToken,
+          })
+        ).catch(() => {});
+      }
+
+      res.json({ success: true, ...publicResult });
     } catch (err: any) {
       const status = typeof err?.status === 'number' ? err.status : 500;
       res.status(status).json({
@@ -3059,6 +3118,19 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
           subjectAccessStatus: 'active' as const,
         };
       });
+
+      if (deps.onTeacherAssignmentChanged) {
+        await Promise.resolve(
+          deps.onTeacherAssignmentChanged({
+            action: 'reactivated',
+            teacherUid: result.reactivatedAssignment?.teacherUid || null,
+            teacherEmail: result.reactivatedAssignment?.teacherEmail || null,
+            assignedClass: result.reactivatedAssignment?.assignedClass || null,
+            sectionId: result.reactivatedAssignment?.sectionId || null,
+            idToken: admin.idToken,
+          })
+        ).catch(() => {});
+      }
 
       res.json({ success: true, ...result });
     } catch (err: any) {

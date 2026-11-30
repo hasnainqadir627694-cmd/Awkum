@@ -37,10 +37,21 @@ import {
 } from '../lib/academicCalendarPolicy';
 import { isMasterAdminEmailPolicy } from '../lib/systemResetPolicy';
 
+export interface AcademicCalendarMutationEvent {
+  action: 'settings_updated' | 'entry_created' | 'entry_updated' | 'entry_deleted';
+  scope: string;
+  startDate?: string | null;
+  endDate?: string | null;
+  classId?: string | null;
+  sectionId?: string | null;
+  idToken: string;
+}
+
 export interface AcademicCalendarHandlerOptions {
   authenticate: (req: Request) => Promise<InvitationVerifiedCaller | null>;
   db: PushDbAdapter;
   now?: () => number;
+  onCalendarMutated?: (event: AcademicCalendarMutationEvent) => Promise<void> | void;
 }
 
 const VALID_DOC_ID_REGEX = /^[a-zA-Z0-9_-]{1,120}$/;
@@ -444,6 +455,20 @@ export function createAcademicCalendarRouter(options: AcademicCalendarHandlerOpt
         nowIso,
       });
 
+      if (options.onCalendarMutated) {
+        await Promise.resolve(
+          options.onCalendarMutated({
+            action: 'settings_updated',
+            scope: 'institution',
+            startDate: null,
+            endDate: null,
+            classId: null,
+            sectionId: null,
+            idToken: caller.idToken,
+          })
+        ).catch(() => {});
+      }
+
       res.json({ success: true, settings: payload });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to update academic calendar settings.' });
@@ -615,6 +640,20 @@ export function createAcademicCalendarRouter(options: AcademicCalendarHandlerOpt
         nowIso,
       });
 
+      if (options.onCalendarMutated) {
+        await Promise.resolve(
+          options.onCalendarMutated({
+            action: 'entry_created',
+            scope: entryDoc.scope,
+            startDate: entryDoc.startDate,
+            endDate: entryDoc.endDate,
+            classId: entryDoc.classId,
+            sectionId: entryDoc.sectionId,
+            idToken: caller.idToken,
+          })
+        ).catch(() => {});
+      }
+
       res.status(201).json({ success: true, entry: entryDoc });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to create academic calendar entry.' });
@@ -744,6 +783,32 @@ export function createAcademicCalendarRouter(options: AcademicCalendarHandlerOpt
         nowIso,
       });
 
+      if (options.onCalendarMutated) {
+        const minStart =
+          existing.startDate && updatedDoc.startDate
+            ? existing.startDate < updatedDoc.startDate
+              ? existing.startDate
+              : updatedDoc.startDate
+            : updatedDoc.startDate || existing.startDate;
+        const maxEnd =
+          existing.endDate && updatedDoc.endDate
+            ? existing.endDate > updatedDoc.endDate
+              ? existing.endDate
+              : updatedDoc.endDate
+            : updatedDoc.endDate || existing.endDate;
+        await Promise.resolve(
+          options.onCalendarMutated({
+            action: 'entry_updated',
+            scope: existing.scope !== updatedDoc.scope ? 'institution' : updatedDoc.scope,
+            startDate: minStart,
+            endDate: maxEnd,
+            classId: updatedDoc.classId || existing.classId,
+            sectionId: updatedDoc.sectionId || existing.sectionId,
+            idToken: caller.idToken,
+          })
+        ).catch(() => {});
+      }
+
       res.json({ success: true, entry: updatedDoc });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to update academic calendar entry.' });
@@ -798,6 +863,20 @@ export function createAcademicCalendarRouter(options: AcademicCalendarHandlerOpt
         idToken: caller.idToken,
         nowIso,
       });
+
+      if (options.onCalendarMutated) {
+        await Promise.resolve(
+          options.onCalendarMutated({
+            action: 'entry_deleted',
+            scope: cleanStr(existingRaw.scope) || 'institution',
+            startDate: cleanStr(existingRaw.startDate) || null,
+            endDate: cleanStr(existingRaw.endDate) || null,
+            classId: cleanStr(existingRaw.classId) || null,
+            sectionId: cleanStr(existingRaw.sectionId) || null,
+            idToken: caller.idToken,
+          })
+        ).catch(() => {});
+      }
 
       res.json({ success: true, deletedId: entryId });
     } catch (err: any) {

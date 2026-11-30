@@ -540,7 +540,7 @@ async function runTests() {
       assert.equal(sync1.authoritativeScheduler, 'external_cron_job');
       assert.equal(sync1.pre30TriggeredCount, 0);
 
-      // Authoritative scheduler tick triggers teacher T-30m reminder once
+      // Authoritative scheduler tick starting at 08:30 AM (missed 07:30 AM) coalesces morning + T-30m into one combined alert
       const tickRes = await fetch(`${baseUrl}/api/notifications/scheduler/tick`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-cron-secret': 'test-cron-secret' },
@@ -548,7 +548,9 @@ async function runTests() {
       });
       assert.equal(tickRes.status, 200);
       const tickBody = await tickRes.json();
-      assert.equal(tickBody.teacherPre30AlertsTriggered, 1);
+      assert.equal(tickBody.teacherCombinedAlertsTriggered, 1);
+      assert.equal(tickBody.teacherMorningAlertsTriggered, 0);
+      assert.equal(tickBody.teacherPre30AlertsTriggered, 0);
 
       const resTeacherSync2 = await fetch(`${baseUrl}/api/notifications/teacher-sync`, {
         method: 'POST',

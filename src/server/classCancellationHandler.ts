@@ -81,6 +81,15 @@ export interface ClassCancellationHandlerOptions {
     notificationDocId: string;
     attempt: number;
   }) => Promise<void> | void;
+  /** Invoked after a class occurrence is cancelled or restored to refresh notificationDailyPlans */
+  onScheduleExceptionChanged?: (event: {
+    action: 'cancelled' | 'restored';
+    classId: string;
+    sectionId: string | null;
+    occurrenceDate: string;
+    teacherUid: string | null;
+    idToken: string;
+  }) => Promise<void> | void;
 }
 
 class ApiError extends Error {
@@ -1772,6 +1781,19 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
           .getDoc('classScheduleExceptions', targetItem.exceptionId, caller.idToken)
           .catch(() => null)) as ClassScheduleExceptionDoc | null) || txResult.exception;
 
+      if (options.onScheduleExceptionChanged) {
+        await Promise.resolve(
+          options.onScheduleExceptionChanged({
+            action: 'cancelled',
+            classId: targetItem.assignedClass,
+            sectionId: targetItem.sectionId || null,
+            occurrenceDate,
+            teacherUid: targetItem.teacherUid || null,
+            idToken: caller.idToken,
+          })
+        ).catch(() => {});
+      }
+
       res.json({
         success: true,
         idempotent: false,
@@ -2166,6 +2188,19 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         ((await db
           .getDoc('classScheduleExceptions', exceptionId, caller.idToken)
           .catch(() => null)) as ClassScheduleExceptionDoc | null) || txResult.exception;
+
+      if (options.onScheduleExceptionChanged) {
+        await Promise.resolve(
+          options.onScheduleExceptionChanged({
+            action: 'restored',
+            classId: refreshedException?.assignedClass || existingExc.assignedClass || '',
+            sectionId: refreshedException?.sectionId || existingExc.sectionId || null,
+            occurrenceDate: refreshedException?.occurrenceDate || existingExc.occurrenceDate || '',
+            teacherUid: refreshedException?.teacherUid || existingExc.teacherUid || null,
+            idToken: caller.idToken,
+          })
+        ).catch(() => {});
+      }
 
       res.json({
         success: true,

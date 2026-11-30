@@ -5,9 +5,10 @@ import {
   DEFAULT_PWA_NOTIFICATION_PREFS,
   enablePwaDeviceNotifications,
   getBrowserNotificationPermission,
-  hasActivePushSubscription,
+  inspectPushSubscriptionLifecycle,
   isPushMessagingSupported,
   loadPwaNotificationPreferences,
+  type PushSubscriptionStatus,
 } from '../../lib/pwaNotificationService';
 
 interface PushPermissionBannerProps {
@@ -41,7 +42,8 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
   const [permission, setPermission] = useState<NotificationPermission | 'unsupported'>(() =>
     getBrowserNotificationPermission()
   );
-  const [isSubscribed, setIsSubscribed] = useState<boolean>(true);
+  const [statusChecked, setStatusChecked] = useState<boolean>(false);
+  const [lifecycleStatus, setLifecycleStatus] = useState<PushSubscriptionStatus>('active_synced');
   const [isPausedByUser, setIsPausedByUser] = useState<boolean>(false);
   const [dismissed, setDismissed] = useState<boolean>(() => {
     if (typeof window === 'undefined' || !uid) return false;
@@ -72,9 +74,22 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
         setIsPausedByUser(false);
       }
 
-      const activeSub = await hasActivePushSubscription();
+      const diag = await inspectPushSubscriptionLifecycle({ verifyWithServer: true });
       if (active) {
-        setIsSubscribed(activeSub);
+        setPermission(diag.permission);
+        setLifecycleStatus(diag.status);
+        setStatusChecked(true);
+        if (diag.status === 'sync_failed' && diag.error) {
+          const detail = [
+            diag.errorCode,
+            typeof diag.httpStatus === 'number' ? `HTTP ${diag.httpStatus}` : null,
+          ]
+            .filter(Boolean)
+            .join(' · ');
+          setErrorMsg(detail ? `${diag.error} (${detail})` : diag.error);
+        } else if (diag.status === 'active_synced') {
+          setErrorMsg(null);
+        }
       }
     };
 
@@ -91,7 +106,7 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
   }, [uid]);
 
   if (!supported || permission === 'unsupported') return null;
-  if (permission === 'granted' && (isSubscribed || isPausedByUser)) {
+  if (permission === 'granted' && (!statusChecked || lifecycleStatus === 'active_synced' || isPausedByUser)) {
     if (!justEnabled) return null;
   }
   if (dismissed && !justEnabled) return null;
@@ -116,20 +131,24 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
       });
 
       setPermission(res.permission);
+      setLifecycleStatus(res.pushStatus);
+      setStatusChecked(true);
       if (res.success && res.pushSubscribed) {
-        setIsSubscribed(true);
         setJustEnabled(true);
         setTimeout(() => {
           setJustEnabled(false);
         }, 3200);
-      } else if (res.success) {
-        setIsSubscribed(true);
-        setJustEnabled(true);
-        setTimeout(() => {
-          setJustEnabled(false);
-        }, 3200);
-      } else if (res.error) {
-        setErrorMsg(res.error);
+      } else {
+        const errDetail = [
+          res.errorCode,
+          typeof res.httpStatus === 'number' ? `HTTP ${res.httpStatus}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const baseMsg =
+          res.error ||
+          'Browser permission was granted, but push subscription synchronization failed. Please tap Sync Phone Notifications again or verify in Profile Settings.';
+        setErrorMsg(errDetail ? `${baseMsg} (${errDetail})` : baseMsg);
       }
     } finally {
       setIsBusy(false);
@@ -155,11 +174,13 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
       >
         <CheckCircle2 className="w-4 h-4 shrink-0" />
         <span>
-          Phone notifications enabled. You will receive campus alerts on this device whenever you are online, even when the app is closed.
+          Phone notifications enabled and synchronized. You will receive campus alerts on this device whenever you are online, even when the app is closed.
         </span>
       </div>
     );
   }
+
+  const needsSyncRepair = permission === 'granted' && lifecycleStatus !== 'active_synced';
 
   return (
     <section
@@ -175,12 +196,16 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
             <p className="text-xs font-bold text-[#38271C] leading-snug">
               {permission === 'denied'
                 ? 'Phone Notifications Blocked in Browser Settings'
-                : 'Enable Phone & Browser Notifications'}
+                : needsSyncRepair
+                  ? 'Finish Syncing Phone Notifications'
+                  : 'Enable Phone & Browser Notifications'}
             </p>
             <p className="text-[11px] text-[#7A6452] leading-relaxed mt-0.5">
               {permission === 'denied'
                 ? 'Allow notifications for AWKUM ClassHub in your browser site settings so class alerts reach your phone when online.'
-                : 'Receive class schedules, 30-min reminders, cancellations, assignments, and marks directly on your phone whenever online—even when the app is closed.'}
+                : needsSyncRepair
+                  ? 'Notification permission is allowed, but this device is not synchronized with the push server yet. Tap Sync Phone Notifications to finish registration.'
+                  : 'Receive class schedules, 30-min reminders, cancellations, assignments, and marks directly on your phone whenever online—even when the app is closed.'}
             </p>
             {errorMsg && permission !== 'denied' && (
               <p className="mt-1 text-[11px] font-semibold text-[#C84B31] flex items-center gap-1">
@@ -211,7 +236,7 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
               ) : (
                 <Bell className="w-4 h-4" />
               )}
-              <span>Enable Phone Notifications</span>
+              <span>{needsSyncRepair ? 'Sync Phone Notifications' : 'Enable Phone Notifications'}</span>
             </button>
           )}
         </div>

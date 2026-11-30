@@ -28,6 +28,7 @@ import {
   filterStudentsStrictlyForSection,
   normalizeAcademicKey,
 } from './academicStructurePolicy';
+import { createSharedSubscription, getCachedOrFetch } from './firestoreSharedCache';
 
 export interface StudentAttendanceRecord {
   studentId: string;
@@ -955,12 +956,27 @@ export function subscribeToRealClassStudents(
     let latestUsers: Array<Partial<AdminUser> & { id: string; uid?: string; email: string; rollNumber?: string }> = [];
     let latestEnrollments: StudentEnrollment[] = [];
     let hasUsersSnapshot = false;
+    let cancelled = false;
+    const hydratedUsersByUid = new Map<string, Partial<AdminUser> & { id: string; uid?: string; email: string; rollNumber?: string }>();
+    const attemptedHydrateUids = new Set<string>();
 
     const recomputeRoster = () => {
-      if (!hasUsersSnapshot) return;
+      if (!hasUsersSnapshot || cancelled) return;
       const enrollmentByUid = buildActiveEnrollmentByUidMap(latestEnrollments);
+      const mergedUsers = [...latestUsers];
+      const knownUserKeys = new Set<string>();
+      for (const u of latestUsers) {
+        if (u.uid) knownUserKeys.add(String(u.uid).trim());
+        if (u.id) knownUserKeys.add(String(u.id).trim());
+      }
+      for (const [uidKey, hydrated] of hydratedUsersByUid.entries()) {
+        if (!knownUserKeys.has(uidKey)) {
+          mergedUsers.push(hydrated);
+        }
+      }
+
       const strictStudents = filterStudentsStrictlyForSection({
-        users: latestUsers,
+        users: mergedUsers,
         enrollments: latestEnrollments,
         targetSection,
         includeSuspended: sectionScope?.includeSuspended ?? true,
@@ -1033,72 +1049,164 @@ export function subscribeToRealClassStudents(
       onUpdate(studentList);
     };
 
-    const unsubUsers = onSnapshot(
-      collection(db, 'users'),
-      (snapshot) => {
-        const parsed: Array<Partial<AdminUser> & { id: string; uid?: string; email: string }> = [];
-        snapshot.forEach((d) => {
-          if (!d.exists()) return;
-          const data = d.data();
-          if (data.status === 'deleted' || data.deleted === true || data.accountStatus === 'deleted') {
-            return;
+    const hydrateMissingEnrolledUsers = async (enrollments: StudentEnrollment[]) => {
+      const knownUserKeys = new Set<string>();
+      for (const u of latestUsers) {
+        if (u.uid) knownUserKeys.add(String(u.uid).trim());
+        if (u.id) knownUserKeys.add(String(u.id).trim());
+      }
+      const missing = enrollments.filter((e) => {
+        const uid = String(e.studentUid || '').trim();
+        return (
+          uid &&
+          e.status === 'active' &&
+          !knownUserKeys.has(uid) &&
+          !hydratedUsersByUid.has(uid) &&
+          !attemptedHydrateUids.has(uid)
+        );
+      });
+      if (missing.length === 0) return;
+
+      let hydratedAny = false;
+      await Promise.all(
+        missing.map(async (enr) => {
+          const uid = String(enr.studentUid || '').trim();
+          attemptedHydrateUids.add(uid);
+          try {
+            const fetched = await getCachedOrFetch<Record<string, any> | null>(
+              `roster:user_doc:${uid}`,
+              async () => {
+                const snap = await getDoc(doc(db, 'users', uid));
+                return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+              },
+              5 * 60 * 1000
+            );
+            if (fetched) {
+              if (fetched.status === 'deleted' || fetched.deleted === true || fetched.accountStatus === 'deleted') {
+                return;
+              }
+              hydratedUsersByUid.set(uid, {
+                ...(fetched as Partial<AdminUser>),
+                id: String(fetched.id || uid),
+                uid: String(fetched.uid || uid),
+                email: String(fetched.email || enr.studentEmail || '').trim().toLowerCase(),
+                name: String(fetched.name || fetched.fullName || enr.studentName || ''),
+                studentId: fetched.studentId || enr.studentId,
+              });
+              hydratedAny = true;
+            }
+          } catch {
+            // Best-effort targeted hydration for legacy enrollment docs
           }
-          const canonicalUid =
-            data.uid ||
-            data.firebaseUid ||
-            (!d.id.includes('@') && !d.id.includes('_') && !d.id.startsWith('u-') ? d.id : undefined);
-          parsed.push({
-            ...(data as Partial<AdminUser>),
-            id: d.id,
-            uid: canonicalUid,
-            email: String(data.email || '').trim().toLowerCase(),
-            name: String(data.name || data.fullName || ''),
-          });
-        });
+        })
+      );
+      if (hydratedAny && !cancelled) {
+        recomputeRoster();
+      }
+    };
+
+    const scopedSectionId = String(targetSection.sectionId || '').trim();
+    const usersChannelKey = scopedSectionId
+      ? `roster:users:section:${scopedSectionId}`
+      : 'roster:users:legacy_all';
+    const enrollmentsChannelKey = scopedSectionId
+      ? `roster:enrollments:section:${scopedSectionId}`
+      : 'roster:enrollments:legacy_all';
+
+    const unsubUsers = createSharedSubscription<
+      Array<Partial<AdminUser> & { id: string; uid?: string; email: string }>
+    >(
+      usersChannelKey,
+      (emit) => {
+        const usersSource = scopedSectionId
+          ? query(collection(db, 'users'), where('sectionId', '==', scopedSectionId))
+          : collection(db, 'users');
+        return onSnapshot(
+          usersSource,
+          (snapshot) => {
+            const parsed: Array<Partial<AdminUser> & { id: string; uid?: string; email: string }> = [];
+            snapshot.forEach((d) => {
+              if (!d.exists()) return;
+              const data = d.data();
+              if (data.status === 'deleted' || data.deleted === true || data.accountStatus === 'deleted') {
+                return;
+              }
+              const canonicalUid =
+                data.uid ||
+                data.firebaseUid ||
+                (!d.id.includes('@') && !d.id.includes('_') && !d.id.startsWith('u-') ? d.id : undefined);
+              parsed.push({
+                ...(data as Partial<AdminUser>),
+                id: d.id,
+                uid: canonicalUid,
+                email: String(data.email || '').trim().toLowerCase(),
+                name: String(data.name || data.fullName || ''),
+              });
+            });
+            emit(parsed);
+          },
+          (err) => {
+            console.info('[Attendance Service] Real students listener notice:', err.message);
+            emit([]);
+          }
+        );
+      },
+      (parsed) => {
         latestUsers = parsed;
         hasUsersSnapshot = true;
+        if (latestEnrollments.length > 0) {
+          void hydrateMissingEnrolledUsers(latestEnrollments);
+        }
         recomputeRoster();
-      },
-      (err) => {
-        console.info('[Attendance Service] Real students listener notice:', err.message);
-        const crItem = buildCRStudentItem();
-        onUpdate(crItem ? [crItem] : []);
       }
     );
 
-    const unsubEnrollments = onSnapshot(
-      collection(db, 'studentEnrollments'),
-      (snapshot) => {
-        const list: StudentEnrollment[] = [];
-        snapshot.forEach((d) => {
-          if (!d.exists()) return;
-          const data = d.data();
-          list.push({
-            id: String(data.id || d.id),
-            studentUid: String(data.studentUid || ''),
-            studentEmail: String(data.studentEmail || '').trim().toLowerCase(),
-            studentName: String(data.studentName || ''),
-            studentId: data.studentId ? String(data.studentId) : undefined,
-            classId: String(data.classId || ''),
-            className: String(data.className || ''),
-            sectionId: String(data.sectionId || ''),
-            sectionName: String(data.sectionName || ''),
-            assignedClass: String(data.assignedClass || ''),
-            academicSession: data.academicSession ? String(data.academicSession) : undefined,
-            status: (data.status || 'active') as StudentEnrollment['status'],
-            registrationStatus: data.registrationStatus === 'pending' ? 'pending' : 'approved',
-            enrolledAt: String(data.enrolledAt || ''),
-          });
-        });
-        latestEnrollments = list;
-        recomputeRoster();
+    const unsubEnrollments = createSharedSubscription<StudentEnrollment[]>(
+      enrollmentsChannelKey,
+      (emit) => {
+        const enrollmentsSource = scopedSectionId
+          ? query(collection(db, 'studentEnrollments'), where('sectionId', '==', scopedSectionId))
+          : collection(db, 'studentEnrollments');
+        return onSnapshot(
+          enrollmentsSource,
+          (snapshot) => {
+            const list: StudentEnrollment[] = [];
+            snapshot.forEach((d) => {
+              if (!d.exists()) return;
+              const data = d.data();
+              list.push({
+                id: String(data.id || d.id),
+                studentUid: String(data.studentUid || ''),
+                studentEmail: String(data.studentEmail || '').trim().toLowerCase(),
+                studentName: String(data.studentName || ''),
+                studentId: data.studentId ? String(data.studentId) : undefined,
+                classId: String(data.classId || ''),
+                className: String(data.className || ''),
+                sectionId: String(data.sectionId || ''),
+                sectionName: String(data.sectionName || ''),
+                assignedClass: String(data.assignedClass || ''),
+                academicSession: data.academicSession ? String(data.academicSession) : undefined,
+                status: (data.status || 'active') as StudentEnrollment['status'],
+                registrationStatus: data.registrationStatus === 'pending' ? 'pending' : 'approved',
+                enrolledAt: String(data.enrolledAt || ''),
+              });
+            });
+            emit(list);
+          },
+          () => {
+            // Non-fatal if studentEnrollments cannot be queried; falls back cleanly to latestUsers Tier 2/3
+          }
+        );
       },
-      () => {
-        // Non-fatal if studentEnrollments cannot be queried; falls back cleanly to latestUsers Tier 2/3
+      (list) => {
+        latestEnrollments = list;
+        void hydrateMissingEnrolledUsers(list);
+        recomputeRoster();
       }
     );
 
     return () => {
+      cancelled = true;
       unsubUsers();
       unsubEnrollments();
     };

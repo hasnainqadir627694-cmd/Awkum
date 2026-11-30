@@ -1,12 +1,117 @@
-const CACHE_NAME = 'awkum-classhub-cache-v5';
+const CACHE_NAME = 'awkum-classhub-cache-v8';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
+  '/pwa-badge-96x96.png',
+];
+
+const DYNAMIC_PWA_BRANDING_PATHS = new Set([
   '/manifest.json',
-  '/favicon.png',
   '/pwa-192x192.png',
   '/pwa-512x512.png',
-];
+  '/pwa-maskable-512x512.png',
+  '/apple-touch-icon.png',
+  '/favicon.png',
+]);
+
+function isDynamicPwaBrandingRequest(url) {
+  if (!url || url.origin !== self.location.origin) return false;
+  return (
+    DYNAMIC_PWA_BRANDING_PATHS.has(url.pathname) ||
+    url.pathname.startsWith('/api/pwa-icons/')
+  );
+}
+
+function isGoogleFontAsset(url) {
+  if (!url) return false;
+  return (
+    url.hostname === 'fonts.googleapis.com' ||
+    url.hostname === 'fonts.gstatic.com'
+  );
+}
+
+/**
+ * Extracts same-origin hashed script/stylesheet asset paths referenced in an HTML shell
+ * so background revalidation pre-warms all new chunks BEFORE atomically swapping /index.html.
+ */
+function extractSameOriginShellAssets(htmlText) {
+  if (typeof htmlText !== 'string' || !htmlText) return [];
+  const assetSet = new Set();
+  const attrRegex = /(?:src|href)=["'](\/assets\/[^"'?#]+(?:\?[^"']*)?)["']/gi;
+  let match;
+  while ((match = attrRegex.exec(htmlText)) !== null) {
+    if (match[1]) {
+      assetSet.add(match[1]);
+    }
+  }
+  return Array.from(assetSet);
+}
+
+/**
+ * Silently fetches fresh HTML + all newly referenced hashed JS/CSS chunks in the background,
+ * then updates the cached app shell atomically so the NEXT launch opens the updated version
+ * instantaneously without interrupting the current active session.
+ */
+async function revalidateAppShellInBackground(request) {
+  try {
+    const networkResponse = await fetch('/index.html', { cache: 'no-cache' });
+    if (!networkResponse || networkResponse.status !== 200) {
+      return null;
+    }
+
+    const responseForText = networkResponse.clone();
+    const htmlText = await responseForText.text();
+    const referencedAssets = extractSameOriginShellAssets(htmlText);
+    const cache = await caches.open(CACHE_NAME);
+
+    // Pre-warm all referenced JS/CSS chunks first so an immediate offline reopen never misses a bundle
+    await Promise.all(
+      referencedAssets.map(async (assetPath) => {
+        try {
+          const existing = await cache.match(assetPath);
+          if (existing) return;
+          const assetRes = await fetch(assetPath);
+          if (assetRes && assetRes.status === 200) {
+            await cache.put(assetPath, assetRes);
+          }
+        } catch {
+          // Non-fatal individual chunk pre-warm failure
+        }
+      })
+    );
+
+    await cache.put('/index.html', networkResponse.clone());
+    await cache.put('/', networkResponse.clone());
+    if (request && request.url) {
+      await cache.put(request, networkResponse.clone());
+    }
+    return networkResponse;
+  } catch {
+    return null;
+  }
+}
+
+async function purgePwaBrandingCacheEntries() {
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    const keys = await cache.keys();
+    await Promise.all(
+      keys.map((req) => {
+        try {
+          const parsed = new URL(req.url);
+          if (isDynamicPwaBrandingRequest(parsed)) {
+            return cache.delete(req);
+          }
+        } catch {
+          // Ignore malformed cache key URL
+        }
+        return Promise.resolve(false);
+      })
+    );
+  } catch {
+    // Non-fatal cache cleanup failure
+  }
+}
 
 // IndexedDB configuration owned by the Service Worker for offline campus access
 const OFFLINE_DB_NAME = 'awkum-classhub-offline-db';
@@ -151,6 +256,7 @@ self.addEventListener('install', (event) => {
           console.info('ServiceWorker cache addAll notice:', err);
         });
       }),
+      revalidateAppShellInBackground(null).catch(() => {}),
       openOfflineDatabase().catch((err) => {
         console.info('ServiceWorker IndexedDB init notice:', err);
       }),
@@ -283,6 +389,11 @@ self.addEventListener('message', (event) => {
         return { ok: true };
       }
 
+      case 'INVALIDATE_PWA_BRANDING_CACHE': {
+        await purgePwaBrandingCacheEntries();
+        return { ok: true };
+      }
+
       default:
         return null;
     }
@@ -361,9 +472,61 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Skip API endpoints, Cloudinary, and Firebase / Google API requests from SW HTTP caching
+  // Dynamic PWA Manifest & Branding Icons MUST always be Network-First (bypassing HTTP disk cache
+  // for /manifest.json & unversioned icons) so newly published logos take immediate real-time effect
+  if (isDynamicPwaBrandingRequest(url)) {
+    const bypassHttpCache = url.pathname === '/manifest.json' || !url.searchParams.has('v');
+    event.respondWith(
+      fetch(event.request.url, bypassHttpCache ? { cache: 'no-store' } : undefined)
+        .then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200) {
+            const responseClone = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put(event.request, responseClone);
+            });
+          }
+          return networkResponse;
+        })
+        .catch(async () => {
+          const cached = await caches.match(event.request);
+          if (cached) return cached;
+          return new Response('', { status: 503, statusText: 'Offline' });
+        })
+    );
+    return;
+  }
+
+  // Google Fonts: Cache-First with silent background refresh for zero repeat typography delay
+  if (isGoogleFontAsset(url)) {
+    event.respondWith(
+      caches.match(event.request).then((cachedResponse) => {
+        const networkFetch = fetch(event.request)
+          .then((networkResponse) => {
+            if (networkResponse && (networkResponse.status === 200 || networkResponse.type === 'opaque')) {
+              const clone = networkResponse.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+            }
+            return networkResponse;
+          })
+          .catch(() => null);
+
+        if (cachedResponse) {
+          event.waitUntil(networkFetch);
+          return cachedResponse;
+        }
+        return networkFetch.then((res) => res || new Response('', { status: 503, statusText: 'Offline' }));
+      })
+    );
+    return;
+  }
+
+  // Skip API endpoints, Vite dev/source modules, Cloudinary, and Firebase / Google API requests from SW HTTP caching
   if (
     url.pathname.startsWith('/api/') ||
+    url.pathname === '/sw.js' ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/') ||
+    url.pathname.startsWith('/@') ||
     url.hostname.includes('googleapis.com') ||
     url.hostname.includes('firebase') ||
     url.hostname.includes('cloudinary.com')
@@ -371,49 +534,75 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // For navigation requests (HTML pages), try network first, cleanly falling back to cached app shell offline
+  // Navigation requests (HTML app shell): Stale-While-Revalidate for INSTANT repeat opens!
+  // Visit #1 fetches from network and warms the cache; Visit #2+ renders cached shell in <50ms
+  // while silently downloading any updated version in the background for the next launch.
   if (event.request.mode === 'navigate') {
     event.respondWith(
-      fetch(event.request)
-        .then((networkResponse) => {
-          if (networkResponse && networkResponse.status === 200) {
-            const responseClone = networkResponse.clone();
+      (async () => {
+        const cachedShell =
+          (await caches.match('/index.html')) ||
+          (await caches.match(event.request)) ||
+          (await caches.match('/'));
+
+        if (cachedShell) {
+          const bgRevalidation = revalidateAppShellInBackground(event.request).catch(() => {});
+          try {
+            if (typeof event.waitUntil === 'function') {
+              event.waitUntil(bgRevalidation);
+            }
+          } catch {
+            // Non-fatal if waitUntil window already settled
+          }
+          return cachedShell;
+        }
+
+        // First-ever visit (cache cold): fetch live and warm shell + hashed chunks
+        const fresh = await revalidateAppShellInBackground(event.request);
+        if (fresh) return fresh;
+
+        try {
+          const direct = await fetch(event.request);
+          if (direct && direct.status === 200) {
+            const clone = direct.clone();
             caches.open(CACHE_NAME).then((cache) => {
-              cache.put('/index.html', responseClone.clone());
-              cache.put(event.request, responseClone);
+              cache.put('/index.html', clone.clone());
+              cache.put(event.request, clone);
             });
           }
-          return networkResponse;
-        })
-        .catch(async () => {
-          const cachedExact = await caches.match(event.request);
-          if (cachedExact) return cachedExact;
-          const cachedShell = await caches.match('/index.html');
-          if (cachedShell) return cachedShell;
-          const cachedRoot = await caches.match('/');
-          if (cachedRoot) return cachedRoot;
+          return direct;
+        } catch {
           return new Response('Offline — cached app shell not yet available.', {
             status: 503,
             headers: { 'Content-Type': 'text/plain; charset=utf-8' },
           });
-        })
+        }
+      })()
     );
     return;
   }
 
-  // For static assets: cache-first with background revalidation so app scripts & styles load offline after refresh
+  // For static assets (hashed JS/CSS chunks, local images): Cache-First with silent background revalidation
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {
       if (cachedResponse) {
-        fetch(event.request)
+        const bgAssetUpdate = fetch(event.request)
           .then((networkResponse) => {
             if (networkResponse && networkResponse.status === 200) {
-              caches.open(CACHE_NAME).then((cache) => {
-                cache.put(event.request, networkResponse);
+              return caches.open(CACHE_NAME).then((cache) => {
+                return cache.put(event.request, networkResponse);
               });
             }
+            return undefined;
           })
           .catch(() => {});
+        try {
+          if (typeof event.waitUntil === 'function') {
+            event.waitUntil(bgAssetUpdate);
+          }
+        } catch {
+          // Non-fatal if waitUntil window already settled
+        }
         return cachedResponse;
       }
 
@@ -458,70 +647,176 @@ function normalizeNotificationTargetUrl(rawUrl) {
   }
 }
 
-// Web Push Notification handler (background & installed PWA delivery)
-self.addEventListener('push', (event) => {
-  let payload = {
+function sanitizeSwAssetPath(rawPath, fallbackPath) {
+  const clean = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (!clean || !clean.startsWith('/') || clean.startsWith('//') || clean.includes('\\') || /[\r\n\0]/.test(clean)) {
+    return fallbackPath;
+  }
+  return clean;
+}
+
+function parsePushEventPayload(event) {
+  const fallback = {
     title: 'AWKUM ClassHub',
     body: 'You have a new campus update.',
     url: '/home',
     category: 'announcements',
     eventId: `push_${Date.now()}`,
+    announcementId: null,
     icon: '/pwa-192x192.png',
-    badge: '/pwa-192x192.png',
+    badge: '/pwa-badge-96x96.png',
+    tag: '',
   };
 
-  if (event.data) {
-    try {
-      const parsed = event.data.json();
-      payload = { ...payload, ...parsed };
-    } catch {
-      const text = event.data.text();
-      if (text) payload.body = text;
-    }
+  if (!event || !event.data) {
+    return fallback;
   }
 
-  const targetUrl = normalizeNotificationTargetUrl(payload.url);
+  let parsed = null;
+  try {
+    parsed = event.data.json();
+  } catch {
+    try {
+      const text = typeof event.data.text === 'function' ? String(event.data.text() || '').trim() : '';
+      if (text) {
+        fallback.body = text.slice(0, 260);
+      }
+    } catch {
+      // Malformed or binary push payload: retain safe fallback copy
+    }
+    return fallback;
+  }
 
-  event.waitUntil(
-    self.registration.showNotification(payload.title || 'AWKUM ClassHub', {
-      body: payload.body || 'Open AWKUM ClassHub to view details.',
-      icon: payload.icon || '/pwa-192x192.png',
-      badge: payload.badge || '/pwa-192x192.png',
-      tag: payload.eventId || `awkum_${payload.category}_${Date.now()}`,
-      renotify: true,
-      data: {
-        url: targetUrl,
-        category: payload.category || 'announcements',
-        eventId: payload.eventId || null,
-      },
-    })
-  );
+  if (!parsed || typeof parsed !== 'object') {
+    return fallback;
+  }
+
+  // Support canonical flat backend format AND nested legacy { notification, data } format
+  const nestedNotif =
+    parsed.notification && typeof parsed.notification === 'object' ? parsed.notification : null;
+  const nestedData =
+    parsed.data && typeof parsed.data === 'object'
+      ? parsed.data
+      : nestedNotif && nestedNotif.data && typeof nestedNotif.data === 'object'
+        ? nestedNotif.data
+        : null;
+
+  const rawTitle = parsed.title ?? (nestedNotif ? nestedNotif.title : undefined);
+  const rawBody =
+    parsed.body ??
+    parsed.message ??
+    (nestedNotif ? nestedNotif.body : undefined) ??
+    (nestedData ? nestedData.body : undefined);
+  const rawUrl =
+    parsed.url ??
+    (nestedData ? nestedData.url : undefined) ??
+    (nestedNotif ? nestedNotif.url : undefined);
+  const rawCategory =
+    parsed.category ??
+    (nestedData ? nestedData.category : undefined) ??
+    fallback.category;
+  const rawEventId =
+    parsed.eventId ??
+    (nestedData ? nestedData.eventId : undefined) ??
+    fallback.eventId;
+  const rawAnnouncementId =
+    parsed.announcementId ??
+    (nestedData ? nestedData.announcementId : undefined) ??
+    null;
+  const rawIcon = parsed.icon ?? (nestedNotif ? nestedNotif.icon : undefined);
+  const rawBadge = parsed.badge ?? (nestedNotif ? nestedNotif.badge : undefined);
+  const rawTag = parsed.tag ?? (nestedNotif ? nestedNotif.tag : undefined);
+
+  const title = typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim().slice(0, 120) : fallback.title;
+  const body = typeof rawBody === 'string' && rawBody.trim() ? rawBody.trim().slice(0, 260) : fallback.body;
+  const category =
+    typeof rawCategory === 'string' && rawCategory.trim() ? rawCategory.trim().slice(0, 40) : fallback.category;
+  const eventId =
+    typeof rawEventId === 'string' && rawEventId.trim() ? rawEventId.trim().slice(0, 120) : fallback.eventId;
+  const announcementId =
+    typeof rawAnnouncementId === 'string' && rawAnnouncementId.trim() ? rawAnnouncementId.trim().slice(0, 120) : null;
+  const tag =
+    typeof rawTag === 'string' && rawTag.trim()
+      ? rawTag.trim().slice(0, 120)
+      : eventId || `awkum_${category}_${Date.now()}`;
+
+  return {
+    title,
+    body,
+    url: normalizeNotificationTargetUrl(rawUrl),
+    category,
+    eventId,
+    announcementId,
+    icon: sanitizeSwAssetPath(rawIcon, fallback.icon),
+    badge: sanitizeSwAssetPath(rawBadge, fallback.badge),
+    tag,
+  };
+}
+
+// Web Push Notification handler (background & closed-tab OS delivery)
+self.addEventListener('push', (event) => {
+  const payload = parsePushEventPayload(event);
+
+  const displayPromise = Promise.resolve()
+    .then(() =>
+      self.registration.showNotification(payload.title, {
+        body: payload.body,
+        icon: payload.icon,
+        badge: payload.badge,
+        tag: payload.tag,
+        renotify: true,
+        data: {
+          url: payload.url,
+          category: payload.category,
+          eventId: payload.eventId,
+          announcementId: payload.announcementId,
+        },
+      })
+    )
+    .catch((err) => {
+      console.error('[AWKUM SW] OS notification display error:', (err && err.message) || 'unknown');
+    });
+
+  if (event && typeof event.waitUntil === 'function') {
+    event.waitUntil(displayPromise);
+  }
 });
 
-// Focus existing ClassHub window or open target portal route on notification tap
+// Focus existing ClassHub window or open target same-origin portal route on notification tap
 self.addEventListener('notificationclick', (event) => {
-  event.notification.close();
+  if (event && event.notification && typeof event.notification.close === 'function') {
+    event.notification.close();
+  }
   const rawUrl =
-    (event.notification && event.notification.data && event.notification.data.url) ||
+    (event && event.notification && event.notification.data && event.notification.data.url) ||
     '/home';
   const targetUrl = normalizeNotificationTargetUrl(rawUrl);
 
-  event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+  const clickPromise = self.clients
+    .matchAll({ type: 'window', includeUncontrolled: true })
+    .then((clientList) => {
       for (const client of clientList) {
-        if ('focus' in client) {
-          client.focus();
-          if ('navigate' in client && typeof client.navigate === 'function') {
-            client.navigate(targetUrl).catch(() => {});
-          }
-          return;
+        if (client && 'focus' in client && typeof client.focus === 'function') {
+          return Promise.resolve(client.focus())
+            .then(() => {
+              if ('navigate' in client && typeof client.navigate === 'function') {
+                return client.navigate(targetUrl).catch(() => undefined);
+              }
+              return undefined;
+            })
+            .catch(() => undefined);
         }
       }
-      if (self.clients.openWindow) {
+      if (self.clients && typeof self.clients.openWindow === 'function') {
         return self.clients.openWindow(targetUrl);
       }
       return undefined;
     })
-  );
+    .catch(() => undefined);
+
+  if (event && typeof event.waitUntil === 'function') {
+    event.waitUntil(clickPromise);
+  }
 });
+
 
