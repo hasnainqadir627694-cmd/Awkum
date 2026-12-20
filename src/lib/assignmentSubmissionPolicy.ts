@@ -109,6 +109,187 @@ export function isPhysicalAssignment(
   return resolveAssignmentSubmissionMode(assignment) === 'physical';
 }
 
+export interface OnlineAssignmentSubmissionPersistenceResult {
+  ok: boolean;
+  error?: string;
+}
+
+/**
+ * Parses an ISO date string (YYYY-MM-DD) and 12h or 24h time string into a canonical
+ * Asia/Karachi (PKT, UTC+05:00) ISO timestamp string.
+ */
+export function buildKarachiDeadlineIso(
+  dueDate?: string | null,
+  dueTime?: string | null
+): string | undefined {
+  const cleanDate = String(dueDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return undefined;
+
+  let hours = 23;
+  let minutes = 59;
+  let seconds = 59;
+
+  const cleanTime = String(dueTime || '').trim();
+  const twelveHourMatch = cleanTime.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)$/i);
+  const twentyFourHourMatch = cleanTime.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+
+  if (twelveHourMatch) {
+    let h = parseInt(twelveHourMatch[1], 10);
+    const m = parseInt(twelveHourMatch[2], 10);
+    const s = twelveHourMatch[3] ? parseInt(twelveHourMatch[3], 10) : 0;
+    const meridiem = twelveHourMatch[4].toUpperCase();
+    if (h >= 1 && h <= 12 && m >= 0 && m <= 59 && s >= 0 && s <= 59) {
+      if (meridiem === 'AM') {
+        h = h === 12 ? 0 : h;
+      } else {
+        h = h === 12 ? 12 : h + 12;
+      }
+      hours = h;
+      minutes = m;
+      seconds = s;
+    }
+  } else if (twentyFourHourMatch) {
+    const h = parseInt(twentyFourHourMatch[1], 10);
+    const m = parseInt(twentyFourHourMatch[2], 10);
+    const s = twentyFourHourMatch[3] ? parseInt(twentyFourHourMatch[3], 10) : 0;
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59 && s >= 0 && s <= 59) {
+      hours = h;
+      minutes = m;
+      seconds = s;
+    }
+  }
+
+  const hh = String(hours).padStart(2, '0');
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  const parsed = new Date(`${cleanDate}T${hh}:${mm}:${ss}+05:00`);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
+}
+
+/**
+ * Resolves an assignment's authoritative deadline epoch in milliseconds (0 when unset/unparseable).
+ */
+export function resolveAssignmentDeadlineEpoch(
+  assignment?: Pick<AssignmentItem, 'deadlineAt' | 'dueDate' | 'dueTime'> | Record<string, any> | null
+): number {
+  if (!assignment) return 0;
+  if (assignment.deadlineAt) {
+    const direct = new Date(assignment.deadlineAt).getTime();
+    if (Number.isFinite(direct) && direct > 0) return direct;
+  }
+  const karachiIso = buildKarachiDeadlineIso(assignment.dueDate, assignment.dueTime);
+  if (karachiIso) {
+    const epoch = new Date(karachiIso).getTime();
+    if (Number.isFinite(epoch) && epoch > 0) return epoch;
+  }
+  return 0;
+}
+
+export interface StudentSubmissionEligibilityResult {
+  allowed: boolean;
+  isLate: boolean;
+  deadlineEpoch: number;
+  reason?: string;
+}
+
+/**
+ * Authoritatively checks whether an online assignment can currently be submitted by a student,
+ * enforcing physical mode lock, closed status, and deadline/late-submission rules.
+ */
+export function canStudentSubmitOnlineAssignment(
+  assignment?: Pick<
+    AssignmentItem,
+    'submissionMode' | 'allowOnlineSubmission' | 'status' | 'deadlineAt' | 'dueDate' | 'dueTime' | 'allowLate'
+  > | Record<string, any> | null,
+  nowMs = Date.now()
+): StudentSubmissionEligibilityResult {
+  if (!assignment) {
+    return { allowed: true, isLate: false, deadlineEpoch: 0 };
+  }
+  if (!isOnlineSubmissionAllowed(assignment)) {
+    return {
+      allowed: false,
+      isLate: false,
+      deadlineEpoch: 0,
+      reason: 'Online submission is disabled for this physical/hardcopy assignment.',
+    };
+  }
+  if (String(assignment.status || '').trim().toLowerCase() === 'closed') {
+    return {
+      allowed: false,
+      isLate: false,
+      deadlineEpoch: resolveAssignmentDeadlineEpoch(assignment),
+      reason: 'Submissions for this assignment have been closed by your instructor.',
+    };
+  }
+  const deadlineEpoch = resolveAssignmentDeadlineEpoch(assignment);
+  const isPastDeadline = deadlineEpoch > 0 && nowMs > deadlineEpoch;
+  if (isPastDeadline && !assignment.allowLate) {
+    return {
+      allowed: false,
+      isLate: true,
+      deadlineEpoch,
+      reason: 'The official submission deadline has passed and late submissions are not accepted.',
+    };
+  }
+  return {
+    allowed: true,
+    isLate: isPastDeadline,
+    deadlineEpoch,
+  };
+}
+
+/**
+ * Persists an online student assignment submission to Firestore BEFORE optimistic local state updates.
+ * Rejects physical/hardcopy assignments, closed/expired assignments, unauthenticated users, and any Firestore write failures.
+ */
+export async function persistOnlineAssignmentSubmission(params: {
+  assignment?: Pick<
+    AssignmentItem,
+    'submissionMode' | 'allowOnlineSubmission' | 'status' | 'deadlineAt' | 'dueDate' | 'dueTime' | 'allowLate'
+  > | Record<string, any> | null;
+  subDocId: string;
+  uid?: string | null;
+  payload: Record<string, any>;
+  writeSubmissionDoc?: ((subDocId: string, payload: Record<string, any>) => Promise<void>) | null;
+  nowMs?: number;
+}): Promise<OnlineAssignmentSubmissionPersistenceResult> {
+  if (params.assignment) {
+    const eligibility = canStudentSubmitOnlineAssignment(params.assignment, params.nowMs);
+    if (!eligibility.allowed) {
+      return {
+        ok: false,
+        error:
+          eligibility.reason || 'Submissions are not permitted for this assignment.',
+      };
+    }
+  }
+  const cleanUid = String(params.uid || '').trim();
+  if (!cleanUid) {
+    return {
+      ok: false,
+      error: 'You must be signed in to submit an assignment.',
+    };
+  }
+  if (!params.writeSubmissionDoc) {
+    return {
+      ok: false,
+      error: 'Database connection is unavailable. Your submission was not saved.',
+    };
+  }
+
+  try {
+    await params.writeSubmissionDoc(params.subDocId, params.payload);
+    return { ok: true };
+  } catch (err: any) {
+    const rawMsg = String(err?.message || '').trim();
+    return {
+      ok: false,
+      error: rawMsg || 'Failed to save your submission to the server. Please try again.',
+    };
+  }
+}
+
 /**
  * Counts how many submissions are genuine online student submissions (excluding teacher-managed physical records).
  */

@@ -13,6 +13,7 @@ import type {
   TeacherInvitationDbAdapter,
   TeacherInvitationTxContext,
 } from './teacherInvitationHandler';
+import { evaluateMasterAdminAuthorization, sendSanitizedApiError } from './masterAdminAuth';
 import {
   ATTENDANCE_INSTITUTION_ID,
   DEFAULT_ATTENDANCE_CUTOFF_HHMM,
@@ -188,7 +189,8 @@ function isTrackFinalized(
   }
   const track = getTrackState(record, genderScope);
   if (track) return Boolean(track.finalized || track.workflowStatus === 'confirmed');
-  return Boolean(record.finalized || record.workflowStatus === 'confirmed');
+  if (genderScope === 'female') return false;
+  return !record.femaleTrack && Boolean(record.finalized || record.workflowStatus === 'confirmed');
 }
 
 function buildTrackStateFromEntries(
@@ -378,9 +380,11 @@ async function isCallerMasterAdmin(
   db: SmartAttendanceDbAdapter,
   caller: SmartAttendanceVerifiedCaller
 ): Promise<boolean> {
-  if (isMasterAdminEmail(caller.email)) return true;
-  const adminDoc = await db.getDoc('admins', caller.uid, caller.idToken).catch(() => null);
-  return Boolean(adminDoc);
+  const verdict = await evaluateMasterAdminAuthorization({
+    caller,
+    getDoc: db.getDoc,
+  });
+  return verdict.allowed;
 }
 
 interface ResolvedRepresentativeScope {
@@ -1263,7 +1267,9 @@ async function resolveAuthoritativeTeacherContact(params: {
   // 2. If teacherUid not yet resolved, look up active subjectTeacherAssignments for this exact subjectId + section
   let matchedSubjectDoc: Record<string, any> | null = null;
   if (subjectId) {
-    matchedSubjectDoc = await db.getDoc('subjects', subjectId, idToken).catch(() => null);
+    matchedSubjectDoc =
+      (await db.getDoc('subjects', subjectId, idToken).catch(() => null)) ||
+      (await db.getDoc('publicSubjectOfferings', subjectId, idToken).catch(() => null));
   }
 
   if (!teacherUid && subjectId) {
@@ -1311,7 +1317,7 @@ async function resolveAuthoritativeTeacherContact(params: {
     }
   }
 
-  // 3. Fallback to matched subjects/{subjectId} doc ONLY when explicitly linked by subjectId
+  // 3. Fallback to matched subjects/{subjectId} or publicSubjectOfferings/{subjectId} doc ONLY when explicitly linked by subjectId
   if (!teacherUid && matchedSubjectDoc) {
     if (matchedSubjectDoc.teacherUid && matchedSubjectDoc.status !== 'revoked') {
       teacherUid = String(matchedSubjectDoc.teacherUid);
@@ -1320,15 +1326,24 @@ async function resolveAuthoritativeTeacherContact(params: {
     }
   }
 
-  // 4. Last fallback: look up subjects doc by exact subjectCode + section match (never fuzzy name guessing)
+  // 4. Last fallback: look up subjects (or publicSubjectOfferings) doc by exact subjectCode + section match (never fuzzy name guessing)
   if (!teacherUid && subjectCode) {
-    const subjMatches = await queryDocsWithFallback(
+    let subjMatches = await queryDocsWithFallback(
       db,
       'subjects',
       [{ field: 'code', value: subjectCode }],
       idToken,
       20
     );
+    if (subjMatches.length === 0) {
+      subjMatches = await queryDocsWithFallback(
+        db,
+        'publicSubjectOfferings',
+        [{ field: 'code', value: subjectCode }],
+        idToken,
+        20
+      );
+    }
     const exactSec = subjMatches.filter((s) =>
       scopesMatchSection(
         {
@@ -1458,6 +1473,22 @@ async function resolveAuthoritativeTeacherContact(params: {
   };
 }
 
+function isFirestoreQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const code = String((err as any)?.code ?? '');
+  return /\(429\)|RESOURCE_EXHAUSTED|Quota exceeded|Too Many Requests|\bcode\b["']?\s*[:=]\s*8\b/i.test(
+    `${code} ${msg}`
+  );
+}
+
+function isFirestoreUnavailableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const code = String((err as any)?.code ?? '');
+  return /\(503\)|\(504\)|UNAVAILABLE|DEADLINE_EXCEEDED|AbortError|timed out/i.test(
+    `${code} ${msg}`
+  );
+}
+
 function handleError(res: Response, err: unknown): void {
   if (err instanceof ApiError) {
     res.status(err.status).json({
@@ -1467,18 +1498,62 @@ function handleError(res: Response, err: unknown): void {
     });
     return;
   }
-  const message =
-    err instanceof Error ? err.message : 'Unexpected server error in attendance operation.';
-  res.status(500).json({
-    error: message,
-    code: 'ATTENDANCE_SERVER_ERROR',
+  if (isFirestoreQuotaError(err)) {
+    res.setHeader('Retry-After', '30');
+    console.warn('[SmartAttendanceAPI Quota] status=429 code=FIRESTORE_QUOTA_EXHAUSTED');
+    res.status(429).json({
+      error: 'Database read quota is temporarily exhausted. Please try again shortly.',
+      code: 'FIRESTORE_QUOTA_EXHAUSTED',
+      retryable: true,
+      retryAfterSeconds: 30,
+    });
+    return;
+  }
+  if (isFirestoreUnavailableError(err)) {
+    res.setHeader('Retry-After', '15');
+    console.warn('[SmartAttendanceAPI Unavailable] status=503 code=FIRESTORE_UNAVAILABLE');
+    res.status(503).json({
+      error: 'Database service is temporarily unavailable. Please try again shortly.',
+      code: 'FIRESTORE_UNAVAILABLE',
+      retryable: true,
+      retryAfterSeconds: 15,
+    });
+    return;
+  }
+  sendSanitizedApiError({
+    res,
+    err,
+    scope: 'smartAttendance',
+    fallbackStatus: 500,
+    fallbackCode: 'ATTENDANCE_SERVER_ERROR',
+    fallbackMessage: 'Unexpected server error in attendance operation.',
   });
 }
+
+const ATTENDANCE_ACTIVE_TASK_CACHE_TTL_MS = 30_000;
+const ATTENDANCE_ACTIVE_TASK_QUOTA_COOLDOWN_MS = 30_000;
 
 export function createSmartAttendanceRouter(options: SmartAttendanceHandlerOptions): Router {
   const router = express.Router();
   const { authenticate, db } = options;
   const getNowMs = () => (options.now ? options.now() : Date.now());
+  const assistantActiveTasksCache = new Map<
+    string,
+    { fetchedAtMs: number; tasks: AttendanceAssistantTaskDoc[] }
+  >();
+  const assistantActiveTasksInFlight = new Map<string, Promise<AttendanceAssistantTaskDoc[]>>();
+  let assistantTasksQuotaCooldownUntilMs = 0;
+
+  // Invalidate short-lived active-task read cache around any mutating attendance request
+  router.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+      assistantActiveTasksCache.clear();
+      res.on('finish', () => {
+        assistantActiveTasksCache.clear();
+      });
+    }
+    next();
+  });
 
   async function requireAuth(req: Request): Promise<{
     caller: SmartAttendanceVerifiedCaller;
@@ -2406,6 +2481,9 @@ export function createSmartAttendanceRouter(options: SmartAttendanceHandlerOptio
       const result = await db.runTransaction(
         caller.idToken,
         async (tx: TeacherInvitationTxContext) => {
+          // Read daily attendance record BEFORE any transactional writes (required by Firestore Admin SDK)
+          const recRaw = await tx.getDoc('attendanceSessions', existingTask.attendanceRecordId);
+
           const updatedTask: AttendanceAssistantTaskDoc = {
             ...existingTask,
             status: 'revoked',
@@ -2417,7 +2495,6 @@ export function createSmartAttendanceRouter(options: SmartAttendanceHandlerOptio
           await tx.setDoc('attendanceAssistantTasks', taskId, updatedTask);
 
           // Clear active assistant pointer on daily record track while preserving ALL saved entries
-          const recRaw = await tx.getDoc('attendanceSessions', existingTask.attendanceRecordId);
           if (recRaw) {
             const trackKey = getTrackKeyForGender(taskGenderScope);
             const patch: Record<string, any> = {};
@@ -2483,52 +2560,110 @@ export function createSmartAttendanceRouter(options: SmartAttendanceHandlerOptio
   // 5. GET /api/attendance/assistant/active-task (getActiveAttendanceAssistantTask)
   // ---------------------------------------------------------------------------
   router.get('/assistant/active-task', async (req: Request, res: Response) => {
+    let callerUid = '';
     try {
-      const { caller } = await requireAuth(req);
+      const caller = await authenticate(req);
+      if (!caller) {
+        throw new ApiError(401, 'UNAUTHENTICATED', 'Authentication required for attendance operations.');
+      }
+      callerUid = caller.uid;
       const nowMs = getNowMs();
 
-      const rawTasks = await queryDocsWithFallback(
-        db,
-        'attendanceAssistantTasks',
-        [{ field: 'assistantUid', value: caller.uid }],
-        caller.idToken,
-        30
-      );
-
-      const activeTasks: AttendanceAssistantTaskDoc[] = [];
-      for (const row of rawTasks) {
-        const task = await expireTaskIfNeeded(
-          db,
-          { ...(row.data as AttendanceAssistantTaskDoc), id: row.id },
-          nowMs,
-          caller.idToken
-        );
-        if (!isAttendanceAssistantTaskEffectivelyActive(task, nowMs)) continue;
-
-        // Also check parent daily record track is not already confirmed
-        const recRaw = await db
-          .getDoc('attendanceSessions', task.attendanceRecordId, caller.idToken)
-          .catch(() => null);
-        if (recRaw) {
-          const hydratedRec = hydrateDailyRecordFromRaw(recRaw, task.attendanceRecordId);
-          const taskScope: AttendanceGenderScope = task.genderScope === 'female' ? 'female' : 'male';
-          if (isTrackFinalized(hydratedRec, taskScope)) {
-            continue;
-          }
-        }
-
-        activeTasks.push(task);
+      const cached = assistantActiveTasksCache.get(caller.uid);
+      if (
+        cached &&
+        nowMs - cached.fetchedAtMs >= 0 &&
+        nowMs - cached.fetchedAtMs < ATTENDANCE_ACTIVE_TASK_CACHE_TTL_MS &&
+        cached.tasks.every((task) => isAttendanceAssistantTaskEffectivelyActive(task, nowMs))
+      ) {
+        res.json({
+          serverTimeMs: nowMs,
+          activeTask: cached.tasks[0] || null,
+          activeTasks: cached.tasks,
+          cached: true,
+        });
+        return;
       }
 
-      activeTasks.sort((a, b) => (b.assignedAt || '').localeCompare(a.assignedAt || ''));
+      if (nowMs < assistantTasksQuotaCooldownUntilMs) {
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil((assistantTasksQuotaCooldownUntilMs - nowMs) / 1000)
+        );
+        res.setHeader('Retry-After', String(retryAfterSeconds));
+        res.status(429).json({
+          error: 'Database read quota is temporarily exhausted. Please try again shortly.',
+          code: 'FIRESTORE_QUOTA_EXHAUSTED',
+          retryable: true,
+          retryAfterSeconds,
+        });
+        return;
+      }
 
+      let pending = assistantActiveTasksInFlight.get(caller.uid);
+      if (!pending) {
+        pending = (async () => {
+          const rawTasks = await queryDocsWithFallback(
+            db,
+            'attendanceAssistantTasks',
+            [{ field: 'assistantUid', value: caller.uid }],
+            caller.idToken,
+            30
+          );
+
+          const activeTasks: AttendanceAssistantTaskDoc[] = [];
+          for (const row of rawTasks) {
+            const task = await expireTaskIfNeeded(
+              db,
+              { ...(row.data as AttendanceAssistantTaskDoc), id: row.id },
+              nowMs,
+              caller.idToken
+            );
+            if (!isAttendanceAssistantTaskEffectivelyActive(task, nowMs)) continue;
+
+            // Also check parent daily record track is not already confirmed
+            const recRaw = await db
+              .getDoc('attendanceSessions', task.attendanceRecordId, caller.idToken)
+              .catch(() => null);
+            if (recRaw) {
+              const hydratedRec = hydrateDailyRecordFromRaw(recRaw, task.attendanceRecordId);
+              const taskScope: AttendanceGenderScope =
+                task.genderScope === 'female' ? 'female' : 'male';
+              if (isTrackFinalized(hydratedRec, taskScope)) {
+                continue;
+              }
+            }
+
+            activeTasks.push(task);
+          }
+
+          activeTasks.sort((a, b) => (b.assignedAt || '').localeCompare(a.assignedAt || ''));
+          assistantActiveTasksCache.set(caller.uid, {
+            fetchedAtMs: getNowMs(),
+            tasks: activeTasks,
+          });
+          if (assistantActiveTasksCache.size > 500) {
+            const oldestKey = assistantActiveTasksCache.keys().next().value;
+            if (oldestKey) assistantActiveTasksCache.delete(oldestKey);
+          }
+          return activeTasks;
+        })();
+        assistantActiveTasksInFlight.set(caller.uid, pending);
+      }
+
+      const activeTasks = await pending;
       res.json({
         serverTimeMs: nowMs,
         activeTask: activeTasks[0] || null,
         activeTasks,
       });
     } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        assistantTasksQuotaCooldownUntilMs = getNowMs() + ATTENDANCE_ACTIVE_TASK_QUOTA_COOLDOWN_MS;
+      }
       handleError(res, err);
+    } finally {
+      if (callerUid) assistantActiveTasksInFlight.delete(callerUid);
     }
   });
 
@@ -4001,24 +4136,27 @@ export function createSmartAttendanceRouter(options: SmartAttendanceHandlerOptio
             updatedAt: nowIso,
           };
 
-          await tx.setDoc('attendanceSessions', recordId, finalizedRecord);
-
-          // Terminate ONLY this gender track's active/submitted assistant task as completed
+          // Pre-read active/submitted assistant task BEFORE any transactional writes (required by Firestore Admin SDK)
           const trackTaskId =
             prevTrack?.currentAssistantTaskId ||
             (genderScope === 'male' ? record.currentAssistantTaskId : null);
-          if (trackTaskId) {
-            const taskRaw = await tx.getDoc('attendanceAssistantTasks', trackTaskId);
-            if (
-              taskRaw &&
-              ['active', 'in_progress', 'submitted'].includes(String(taskRaw.status || ''))
-            ) {
-              await txPatchDocSafe(tx, 'attendanceAssistantTasks', trackTaskId, {
-                status: 'completed',
-                completedAt: nowIso,
-                updatedAt: nowIso,
-              });
-            }
+          const taskRaw = trackTaskId
+            ? await tx.getDoc('attendanceAssistantTasks', trackTaskId)
+            : null;
+
+          await tx.setDoc('attendanceSessions', recordId, finalizedRecord);
+
+          // Terminate ONLY this gender track's active/submitted assistant task as completed
+          if (
+            trackTaskId &&
+            taskRaw &&
+            ['active', 'in_progress', 'submitted'].includes(String(taskRaw.status || ''))
+          ) {
+            await txPatchDocSafe(tx, 'attendanceAssistantTasks', trackTaskId, {
+              status: 'completed',
+              completedAt: nowIso,
+              updatedAt: nowIso,
+            });
           }
 
           const auditId = generateId('ataud');
@@ -4461,15 +4599,23 @@ export function createSmartAttendanceRouter(options: SmartAttendanceHandlerOptio
         });
 
       let actorRole: AttendanceActorRole = 'cr';
+      let shareGenderScope: AttendanceGenderScope | 'all' = 'all';
       let actorName = String(profile?.name || caller.email || 'Class Representative');
       let assistantTask: AttendanceAssistantTaskDoc | null = null;
 
       if (isAuthorizedCR && crScope) {
         actorRole = crScope.role;
+        shareGenderScope = crScope.genderScope;
       } else if (isAdmin) {
         actorRole = 'master_admin';
+        shareGenderScope = 'all';
       } else {
-        const lookupTaskId = taskId || record.currentAssistantTaskId || '';
+        const lookupTaskId =
+          taskId ||
+          record.maleTrack?.currentAssistantTaskId ||
+          record.femaleTrack?.currentAssistantTaskId ||
+          record.currentAssistantTaskId ||
+          '';
         const taskRaw = lookupTaskId
           ? await db
               .getDoc('attendanceAssistantTasks', lookupTaskId, caller.idToken)
@@ -4493,6 +4639,7 @@ export function createSmartAttendanceRouter(options: SmartAttendanceHandlerOptio
           throw new ApiError(403, 'FORBIDDEN_SHARE', 'Temporary assistant access is no longer active.');
         }
         actorRole = 'assistant';
+        shareGenderScope = checked.genderScope === 'female' ? 'female' : 'male';
         actorName = checked.assistantName || actorName;
         assistantTask = checked;
       }
@@ -4504,6 +4651,18 @@ export function createSmartAttendanceRouter(options: SmartAttendanceHandlerOptio
           const status = String(item?.status || '').trim() as AttendanceEntryStatus;
           if (!uid || !VALID_ENTRY_STATUSES.has(status)) {
             throw new ApiError(400, 'INVALID_ENTRY', 'Invalid entry in share payload.');
+          }
+          const existingEntry = record.entries[uid];
+          if (
+            existingEntry &&
+            shareGenderScope !== 'all' &&
+            normalizeAttendanceEntryGender(existingEntry.gender) !== shareGenderScope
+          ) {
+            throw new ApiError(
+              403,
+              'FORBIDDEN_GENDER_SCOPE',
+              'Temporary assistant cannot modify entries outside their assigned gender scope.'
+            );
           }
         }
       }
@@ -4517,14 +4676,24 @@ export function createSmartAttendanceRouter(options: SmartAttendanceHandlerOptio
             throw new ApiError(404, 'ATTENDANCE_RECORD_NOT_FOUND', 'Attendance record not found.');
           }
           const freshRec = hydrateDailyRecordFromRaw(freshRecRaw, attendanceRecordId);
+          const trackConfirmed =
+            shareGenderScope === 'all'
+              ? Boolean(freshRec.workflowStatus === 'confirmed' || freshRec.finalized)
+              : isTrackFinalized(freshRec, shareGenderScope);
 
           const nextEntries = { ...freshRec.entries };
-          if (actorRole === 'assistant' && incomingEntries.length > 0 && !freshRec.finalized) {
+          if (actorRole === 'assistant' && incomingEntries.length > 0 && !trackConfirmed) {
             for (const item of incomingEntries) {
               const uid = String(item.studentUid).trim();
               const status = String(item.status).trim() as AttendanceEntryStatus;
               const existing = nextEntries[uid];
               if (!existing || existing.status === status) continue;
+              if (
+                shareGenderScope !== 'all' &&
+                normalizeAttendanceEntryGender(existing.gender) !== shareGenderScope
+              ) {
+                continue;
+              }
               const hadMarker = Boolean(existing.markedByUid);
               nextEntries[uid] = {
                 ...existing,
@@ -4542,30 +4711,102 @@ export function createSmartAttendanceRouter(options: SmartAttendanceHandlerOptio
           }
 
           const counts = computeAttendanceEntryCounts(nextEntries);
-          const isConfirmedByCR = freshRec.workflowStatus === 'confirmed' || freshRec.finalized;
+          const activeGender: AttendanceGenderScope =
+            shareGenderScope === 'female' ? 'female' : 'male';
+          const prevActiveTrack = getTrackState(freshRec, activeGender);
+          const activeTrackConfirmed =
+            shareGenderScope === 'all'
+              ? trackConfirmed
+              : isTrackFinalized(freshRec, activeGender);
 
-          // Path B invariant: Assistant direct share MUST preserve/submit record as awaiting_cr_review
+          // Path B invariant: Assistant direct share MUST preserve/submit this track as awaiting_cr_review
           // and NEVER mark official attendance confirmed!
+          const nextActiveTrack =
+            shareGenderScope === 'all'
+              ? prevActiveTrack
+              : buildTrackStateFromEntries(nextEntries, activeGender, {
+                  ...(prevActiveTrack || {}),
+                  workflowStatus: activeTrackConfirmed
+                    ? 'confirmed'
+                    : actorRole === 'assistant'
+                    ? 'awaiting_cr_review'
+                    : prevActiveTrack?.workflowStatus,
+                  finalized: activeTrackConfirmed,
+                  submittedByUid:
+                    actorRole === 'assistant'
+                      ? prevActiveTrack?.submittedByUid || caller.uid
+                      : prevActiveTrack?.submittedByUid ?? null,
+                  submittedByName:
+                    actorRole === 'assistant'
+                      ? prevActiveTrack?.submittedByName || actorName
+                      : prevActiveTrack?.submittedByName ?? null,
+                  submittedAt:
+                    actorRole === 'assistant'
+                      ? prevActiveTrack?.submittedAt || nowIso
+                      : prevActiveTrack?.submittedAt ?? null,
+                });
+
+          const otherGender: AttendanceGenderScope = activeGender === 'female' ? 'male' : 'female';
+          const nextOtherTrack =
+            shareGenderScope === 'all'
+              ? getTrackState(freshRec, otherGender)
+              : buildTrackStateFromEntries(
+                  nextEntries,
+                  otherGender,
+                  getTrackState(freshRec, otherGender)
+                );
+
+          const nextMaleTrack =
+            shareGenderScope === 'all'
+              ? freshRec.maleTrack
+              : activeGender === 'male'
+              ? nextActiveTrack
+              : nextOtherTrack;
+          const nextFemaleTrack =
+            shareGenderScope === 'all'
+              ? freshRec.femaleTrack
+              : activeGender === 'female'
+              ? nextActiveTrack
+              : nextOtherTrack;
+
+          const allTracksFinalized =
+            shareGenderScope === 'all'
+              ? Boolean(freshRec.workflowStatus === 'confirmed' || freshRec.finalized)
+              : computeCombinedFinalizedState(
+                  nextMaleTrack ||
+                    buildTrackStateFromEntries(nextEntries, 'male', getTrackState(freshRec, 'male')),
+                  nextFemaleTrack ||
+                    buildTrackStateFromEntries(
+                      nextEntries,
+                      'female',
+                      getTrackState(freshRec, 'female')
+                    )
+                );
+
           const nextWorkflowStatus: DailyAttendanceRecordDoc['workflowStatus'] =
-            isConfirmedByCR
+            allTracksFinalized
               ? 'confirmed'
-              : actorRole === 'assistant'
+              : actorRole === 'assistant' ||
+                nextMaleTrack?.workflowStatus === 'awaiting_cr_review' ||
+                nextFemaleTrack?.workflowStatus === 'awaiting_cr_review'
               ? 'awaiting_cr_review'
               : freshRec.workflowStatus;
 
           const updatedRec: DailyAttendanceRecordDoc = {
             ...freshRec,
             entries: nextEntries,
-            records: buildBackwardCompatibleRecordsMap(nextEntries, !isConfirmedByCR),
+            records: buildBackwardCompatibleRecordsMap(nextEntries, !allTracksFinalized),
             totalEnrolled: counts.total,
             presentCount: counts.present,
             absentCount: counts.absent,
             lateCount: counts.late,
             unmarkedCount: counts.unmarked,
             attendancePercentage: counts.attendancePercentage,
+            maleTrack: nextMaleTrack ?? freshRec.maleTrack,
+            femaleTrack: nextFemaleTrack ?? freshRec.femaleTrack,
             workflowStatus: nextWorkflowStatus,
-            finalized: isConfirmedByCR, // Never bypassed by assistant!
-            status: isConfirmedByCR ? 'done' : 'pending',
+            finalized: allTracksFinalized, // Never bypassed by assistant!
+            status: allTracksFinalized ? 'done' : 'pending',
             submittedByUid:
               actorRole === 'assistant' ? freshRec.submittedByUid || caller.uid : freshRec.submittedByUid,
             submittedByName:
@@ -4582,6 +4823,8 @@ export function createSmartAttendanceRouter(options: SmartAttendanceHandlerOptio
             revision: freshRec.revision + 1,
             updatedAt: nowIso,
           };
+
+          const isConfirmedByCR = trackConfirmed;
 
           const shareRecord: AttendanceShareHistoryDoc = {
             id: shareId,

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -56,6 +56,15 @@ interface CRSmartAttendanceReviewCardProps {
   refreshTrigger?: number;
 }
 
+const SMART_ATTENDANCE_CACHE_TTL_MS = 5 * 60 * 1000;
+interface SmartAttendanceCardCacheEntry {
+  fetchedAt: number;
+  ctx: LiveAttendanceContextResponse;
+  rev: CRAttendanceReviewResponse;
+  ws: AttendanceWorkspaceResponse;
+}
+const smartAttendanceCardCache = new Map<string, SmartAttendanceCardCacheEntry>();
+
 export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardProps> = ({
   currentUser,
   assignedClass,
@@ -93,55 +102,118 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
 
-  const loadAll = useCallback(async () => {
-    if (!assignedClass) return;
-    setIsLoading(true);
-    setBannerError(null);
-    try {
-      const [ctx, rev, ws] = await Promise.all([
-        fetchLiveAttendanceContext({ date: attendanceDate, classId: assignedClass, sectionId }),
-        fetchCRAttendanceReview({ date: attendanceDate, classId: assignedClass }),
-        fetchAttendanceWorkspace({ date: attendanceDate, classId: assignedClass, sectionId }),
-      ]);
+  const cacheKey = `${assignedClass}::${sectionId || ''}::${attendanceDate}::${resolvedGenderScope}`;
+
+  const applyBundle = useCallback(
+    (bundle: SmartAttendanceCardCacheEntry) => {
+      const { ctx, rev, ws } = bundle;
       setLiveContext(ctx);
       setReviewData(rev);
       setWorkspace(ws);
       setDraftStatuses({});
 
-      if (ws.dailyRecord.workflowStatus === 'awaiting_cr_review') {
+      const scopedTrack =
+        resolvedGenderScope === 'female' ? ws.dailyRecord.femaleTrack : ws.dailyRecord.maleTrack;
+      const scopedWorkflowStatus =
+        scopedTrack?.workflowStatus ||
+        (!isGR && !ws.dailyRecord.femaleTrack ? ws.dailyRecord.workflowStatus : 'draft');
+
+      if (scopedWorkflowStatus === 'awaiting_cr_review') {
         setIsExpanded(true);
       }
 
       if (ws.shareHistory.length > 0) {
-        const latest = ws.shareHistory[0];
+        const scopedShares = ws.shareHistory.filter((s) =>
+          resolvedGenderScope === 'female'
+            ? s.sharingActorRole === 'gr' || s.sharingActorRole === 'assistant'
+            : true
+        );
+        const latest = scopedShares[0] || ws.shareHistory[0];
         if (latest.shareStatus === 'whatsapp_opened' || latest.shareStatus === 'share_prepared') {
           setPendingShare(latest);
         } else {
           setPendingShare(null);
         }
       }
+    },
+    [resolvedGenderScope, isGR]
+  );
 
-      if (ws.attendanceRecordId) {
-        resolveScheduledTeacherShareTarget({
-          attendanceRecordId: ws.attendanceRecordId,
-          scheduledSessionId:
-            ctx.timetable.liveSession?.scheduledSessionId ||
-            ctx.timetable.previousPendingSession?.scheduledSessionId ||
-            null,
-        })
-          .then((t) => setShareTarget(t))
-          .catch(() => setShareTarget(null));
+  const loadAll = useCallback(
+    async (forceRefresh = false) => {
+      if (!assignedClass) return;
+
+      const cached = smartAttendanceCardCache.get(cacheKey);
+      if (
+        cached &&
+        !forceRefresh &&
+        Date.now() - cached.fetchedAt < SMART_ATTENDANCE_CACHE_TTL_MS
+      ) {
+        applyBundle(cached);
+        setIsLoading(false);
+        return;
       }
-    } catch (err: any) {
-      setBannerError(err?.message || 'Unable to synchronize live smart attendance state.');
-    } finally {
-      setIsLoading(false);
-    }
-  }, [assignedClass, sectionId, attendanceDate]);
+
+      setIsLoading(true);
+      setBannerError(null);
+      try {
+        const [ctx, rev, ws] = await Promise.all([
+          fetchLiveAttendanceContext({ date: attendanceDate, classId: assignedClass, sectionId }),
+          fetchCRAttendanceReview({ date: attendanceDate, classId: assignedClass }),
+          fetchAttendanceWorkspace({ date: attendanceDate, classId: assignedClass, sectionId }),
+        ]);
+        const nextEntry: SmartAttendanceCardCacheEntry = {
+          fetchedAt: Date.now(),
+          ctx,
+          rev,
+          ws,
+        };
+        smartAttendanceCardCache.set(cacheKey, nextEntry);
+        applyBundle(nextEntry);
+      } catch (err: any) {
+        setBannerError(err?.message || 'Unable to synchronize live smart attendance state.');
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [assignedClass, sectionId, attendanceDate, cacheKey, applyBundle]
+  );
+
+  const lastRefreshTriggerRef = useRef<number>(refreshTrigger);
 
   useEffect(() => {
-    void loadAll();
+    const triggerIncreased = refreshTrigger > lastRefreshTriggerRef.current;
+    lastRefreshTriggerRef.current = refreshTrigger;
+    void loadAll(triggerIncreased);
   }, [loadAll, refreshTrigger]);
+
+  // Lazy-resolve scheduled teacher WhatsApp target only when the review panel is expanded
+  useEffect(() => {
+    if (!isExpanded || !workspace?.attendanceRecordId || shareTarget) return;
+    let cancelled = false;
+    resolveScheduledTeacherShareTarget({
+      attendanceRecordId: workspace.attendanceRecordId,
+      scheduledSessionId:
+        liveContext?.timetable.liveSession?.scheduledSessionId ||
+        liveContext?.timetable.previousPendingSession?.scheduledSessionId ||
+        null,
+    })
+      .then((t) => {
+        if (!cancelled) setShareTarget(t);
+      })
+      .catch(() => {
+        if (!cancelled) setShareTarget(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isExpanded,
+    workspace?.attendanceRecordId,
+    liveContext?.timetable.liveSession?.scheduledSessionId,
+    liveContext?.timetable.previousPendingSession?.scheduledSessionId,
+    shareTarget,
+  ]);
 
   const effectiveRows = useMemo<AttendanceWorkspaceRow[]>(() => {
     if (!workspace) return [];
@@ -176,8 +248,18 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
     [draftStatuses]
   );
 
+  const activeTrackState =
+    resolvedGenderScope === 'female'
+      ? workspace?.dailyRecord.femaleTrack
+      : workspace?.dailyRecord.maleTrack;
+  const isTrackConfirmed = activeTrackState
+    ? Boolean(activeTrackState.finalized || activeTrackState.workflowStatus === 'confirmed')
+    : !isGR &&
+      !workspace?.dailyRecord.femaleTrack &&
+      Boolean(workspace?.dailyRecord.finalized || workspace?.dailyRecord.workflowStatus === 'confirmed');
+
   const handleToggleRow = (row: AttendanceWorkspaceRow, nextStatus: AttendanceEntryStatus) => {
-    if (workspace?.dailyRecord.finalized) return;
+    if (isTrackConfirmed) return;
     setBannerError(null);
     setBannerSuccess(null);
     const serverRow = workspace?.rows.find((r) => r.studentUid === row.studentUid);
@@ -224,6 +306,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
           : prev
       );
       setDraftStatuses({});
+      smartAttendanceCardCache.delete(cacheKey);
       setBannerSuccess(`Saved ${res.savedCount} ${repShort} attendance correction(s).`);
     } catch (err: any) {
       setBannerError(err?.message || 'Failed to save attendance edits.');
@@ -252,7 +335,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
       setBannerSuccess(
         `Official ${groupLabel.toLowerCase()} attendance confirmed by ${currentUser.name} (${res.counts.present} Present, ${res.counts.absent} Absent).`
       );
-      await loadAll();
+      await loadAll(true);
     } catch (err: any) {
       if (
         err instanceof SmartAttendanceApiError &&
@@ -285,8 +368,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
       });
       setShareTarget(target);
 
-      const isConfirmed =
-        workspace.dailyRecord.workflowStatus === 'confirmed' || workspace.dailyRecord.finalized;
+      const isConfirmed = isTrackConfirmed;
       const images = await generatePaginatedAttendanceImages({
         attendanceRecordId: workspace.attendanceRecordId,
         className: workspace.dailyRecord.className || assignedClass,
@@ -300,11 +382,13 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
         teacherName: target.teacherName || activeSession?.teacherName,
         room: activeSession?.room || workspace.dailyRecord.sourceRoom,
         displayTime: target.scheduledTime || activeSession?.displayTime,
-        crName: workspace.dailyRecord.confirmedByName || currentUser.name,
+        crName: activeTrackState?.confirmedByName || workspace.dailyRecord.confirmedByName || currentUser.name,
+        representativeMode,
+        genderScope: resolvedGenderScope,
         assistantName: workspace.latestTask?.assistantName || null,
         assistantRollNumber: workspace.latestTask?.assistantRollNumber || null,
         isConfirmedByCR: isConfirmed,
-        confirmedAt: workspace.dailyRecord.confirmedAt,
+        confirmedAt: activeTrackState?.confirmedAt || workspace.dailyRecord.confirmedAt,
         entries: effectiveRows,
       });
 
@@ -385,8 +469,13 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
     isAttendanceAssistantTaskEffectivelyActive(reviewData.activeTodayTask)
       ? reviewData.activeTodayTask
       : null;
-  const workflowStatus = workspace?.dailyRecord.workflowStatus || 'draft';
-  const isConfirmed = workflowStatus === 'confirmed' || Boolean(workspace?.dailyRecord.finalized);
+  const workflowStatus =
+    activeTrackState?.workflowStatus ||
+    (!isGR && !workspace?.dailyRecord.femaleTrack
+      ? workspace?.dailyRecord.workflowStatus
+      : 'draft') ||
+    'draft';
+  const isConfirmed = isTrackConfirmed;
   const isAwaitingReview = workflowStatus === 'awaiting_cr_review';
   const activeSession = timetable?.liveSession || timetable?.previousPendingSession || null;
 
@@ -420,7 +509,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
           </button>
           <button
             type="button"
-            onClick={() => void loadAll()}
+            onClick={() => void loadAll(true)}
             disabled={isLoading}
             className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl border border-[#E6D8C7] bg-[#FFF9F1] hover:bg-[#EFE3D3] text-[#493222] cursor-pointer"
             title="Refresh live attendance status"

@@ -54,6 +54,7 @@ import {
   normalizeWhatsAppNumber,
 } from '../../lib/teacherInvitationService';
 import { AdminUser, BrandingConfig, StudentGender, UserRole } from '../../data/adminData';
+import { setSharedCacheUserScope } from '../../lib/firestoreSharedCache';
 
 interface LoginScreenProps {
   onLoginSuccess: (
@@ -62,11 +63,13 @@ interface LoginScreenProps {
     resolutionMeta?: { isRevokedTeacher?: boolean; revocationDetails?: any }
   ) => void;
   onRequireEmailVerification?: (email: string, context?: PendingVerificationContext) => void;
+  onPreloadRole?: (role: UserRole, mode?: 'student' | 'cr') => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
   onLoginSuccess,
   onRequireEmailVerification,
+  onPreloadRole,
 }) => {
   // Top Entry Mode: 'account' (Student/Admin/Teacher standard login) vs 'teacher_invitation' (Join as Subject Teacher)
   const [portalEntryMode, setPortalEntryMode] = useState<'account' | 'teacher_invitation'>('account');
@@ -453,7 +456,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         `Welcome, ${cleanName}! You are registered as the managing teacher for ${verifiedSubject?.code || ''} ${verifiedSubject?.name || 'your subject'}. Opening your Teacher Workspace...`
       );
 
-      const resolution = await resolveUserRole(cleanEmail, teacherPassword, effectiveUid);
+      const resolution = await resolveUserRole(cleanEmail, teacherPassword, effectiveUid, { checkTeacherInvite: true });
       if (resolution.isRevokedTeacher || resolution.user?.teacherStatus === 'revoked') {
         const revokedUser: AdminUser = {
           ...(resolution.user || {
@@ -563,7 +566,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
       setSuccessMessage(`Welcome, ${cleanName}! Opening your Teacher Workspace...`);
 
-      const resolution = await resolveUserRole(cleanEmail, teacherPassword, auth.currentUser.uid);
+      const resolution = await resolveUserRole(cleanEmail, teacherPassword, auth.currentUser.uid, { checkTeacherInvite: true });
       if (resolution.isRevokedTeacher || resolution.user?.teacherStatus === 'revoked') {
         const revokedUser: AdminUser = {
           ...(resolution.user || {
@@ -661,9 +664,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
     const cleanIdentifier = studentId.trim();
     const cleanPassword = password.trim();
+    const isEmailIdentifier = cleanIdentifier.includes('@');
 
-    // 0. Check if input is a teacher invitation code (e.g. contains hyphen or verifies successfully)
-    if (cleanIdentifier.includes('-') || cleanIdentifier.length >= 6) {
+    // 0. Check if input is a teacher invitation code ONLY when identifier is not an email address
+    if (!isEmailIdentifier && (cleanIdentifier.includes('-') || cleanIdentifier.length >= 6)) {
       try {
         const inviteRes = await verifyTeacherInvitation({
           invitationCode: cleanIdentifier.toUpperCase(),
@@ -691,16 +695,36 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           );
           return;
         }
+
+        const lifecycleCodes = new Set([
+          'LEGACY_INVITATION_REGENERATE_REQUIRED',
+          'INVITATION_REVOKED',
+          'INVITATION_EXPIRED',
+          'INVITATION_EXHAUSTED',
+          'INVITATION_RESERVED',
+          'INVITATION_EMAIL_MISMATCH',
+          'RATE_LIMITED',
+        ]);
+        if (inviteRes.code && lifecycleCodes.has(inviteRes.code)) {
+          setIsLoading(false);
+          setErrorMessage(
+            inviteRes.error || 'This invitation cannot be redeemed. Please contact the Master Administrator.'
+          );
+          return;
+        }
       } catch (e) {
         // Not a teacher invitation, proceed to standard account login below
       }
     }
 
     const isMasterAdmin = cleanIdentifier.toLowerCase() === 'hasnainbuilds724656@gmail.com';
+    if (isMasterAdmin) {
+      onPreloadRole?.('master_admin', 'student');
+    }
     let authVerifiedUid: string | undefined = undefined;
 
     // 1. Authenticate email accounts strictly through Firebase Authentication (fail-closed)
-    if (cleanIdentifier.includes('@')) {
+    if (isEmailIdentifier) {
       if (!auth) {
         setIsLoading(false);
         setErrorMessage('Authentication service is currently unavailable. Please reload and try again.');
@@ -711,6 +735,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         const cred = await signInWithEmailAndPassword(auth, cleanIdentifier, password);
         if (cred?.user?.uid) {
           authVerifiedUid = cred.user.uid;
+          setSharedCacheUserScope(cred.user.uid);
         }
       } catch (authErr: any) {
         const code = authErr?.code || '';
@@ -775,6 +800,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       }
 
       if (resolution.user && resolution.role) {
+        onPreloadRole?.(resolution.role, 'student');
+
         // Save session if rememberMe is enabled
         if (rememberMe && typeof window !== 'undefined') {
           try {

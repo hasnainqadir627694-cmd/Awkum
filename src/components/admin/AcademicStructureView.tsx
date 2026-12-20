@@ -15,7 +15,9 @@ import {
   ShieldAlert,
   Trash2,
   Unlock,
+  UserCheck,
   Users,
+  UserX,
   X,
 } from 'lucide-react';
 import {
@@ -23,19 +25,29 @@ import {
   AcademicSection,
   AdminUser,
   isUserCR,
+  isUserGR,
+  normalizeStudentGender,
   RegistrationStatus,
   StudentEnrollment,
 } from '../../data/adminData';
 import {
+  appointSectionCR,
+  appointSectionGR,
   createAcademicClass,
   createAcademicSection,
+  revokeSectionCR,
+  revokeSectionGR,
   subscribeToAcademicClasses,
   subscribeToAcademicSections,
   subscribeToStudentEnrollments,
   updateAcademicClass,
   updateAcademicSection,
 } from '../../lib/academicStructureService';
-import { filterStudentsStrictlyForSection } from '../../lib/academicStructurePolicy';
+import {
+  buildActiveEnrollmentByUidMap,
+  filterStudentsStrictlyForSection,
+  normalizeAcademicKey,
+} from '../../lib/academicStructurePolicy';
 import {
   AcademicClassDeletionAuditResponse,
   SectionDeletionAuditResponse,
@@ -46,6 +58,7 @@ import {
   getAdminReauthCapabilities,
 } from '../../lib/academicDeletionService';
 import { formatTeacherClassSectionBadge } from '../../lib/multiSubjectTeachingPolicy';
+import { computeSectionRepresentativeCoverage } from '../../lib/smartAttendancePolicy';
 
 interface AcademicStructureViewProps {
   users?: AdminUser[];
@@ -65,6 +78,10 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
   const [sections, setSections] = useState<AcademicSection[]>([]);
   const [enrollments, setEnrollments] = useState<StudentEnrollment[]>([]);
   const [rosterSection, setRosterSection] = useState<AcademicSection | null>(null);
+  const [repModalSectionId, setRepModalSectionId] = useState<string | null>(null);
+  const [repModalTab, setRepModalTab] = useState<'cr' | 'gr'>('cr');
+  const [repActionBusy, setRepActionBusy] = useState<string | null>(null);
+  const [repModalError, setRepModalError] = useState<string | null>(null);
 
   // Hierarchy navigation: null = Classes list, string = Child Sections inside selected Class
   const [selectedClassId, setSelectedClassId] = useState<string | null>(null);
@@ -161,14 +178,35 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
 
   const sectionsByClassId = useMemo(() => {
     const map = new Map<string, AcademicSection[]>();
-    sections.forEach((sec) => {
-      const existing = map.get(sec.classId) || [];
-      existing.push(sec);
-      map.set(sec.classId, existing);
-    });
-    map.forEach((arr) => arr.sort((a, b) => a.name.localeCompare(b.name)));
+    for (const cls of classes) {
+      const clsKey = normalizeAcademicKey(cls.id);
+      const nameKey = normalizeAcademicKey(cls.name);
+      const fullKey = cls.fullName ? normalizeAcademicKey(cls.fullName) : '';
+
+      const matched = sections.filter((sec) => {
+        if (sec.classId === cls.id) return true;
+        const secClassKey = normalizeAcademicKey(sec.classId);
+        if (secClassKey && (secClassKey === clsKey || secClassKey === nameKey || (fullKey && secClassKey === fullKey))) {
+          return true;
+        }
+        if (sec.className) {
+          const secNameKey = normalizeAcademicKey(sec.className);
+          if (secNameKey === nameKey || (fullKey && secNameKey === fullKey) || secNameKey === clsKey) {
+            return true;
+          }
+        }
+        return false;
+      });
+      matched.sort((a, b) => a.name.localeCompare(b.name));
+      map.set(cls.id, matched);
+    }
     return map;
-  }, [sections]);
+  }, [classes, sections]);
+
+  const activeEnrollmentByUid = useMemo(
+    () => buildActiveEnrollmentByUidMap(enrollments),
+    [enrollments]
+  );
 
   const studentsBySectionId = useMemo(() => {
     const map = new Map<string, AdminUser[]>();
@@ -189,6 +227,159 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
     }
     return map;
   }, [sections, safeUsers, enrollments]);
+
+  const sectionRepSummaryBySectionId = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        boys: AdminUser[];
+        girls: AdminUser[];
+        cr: { uid: string; name: string; email: string } | null;
+        gr: { uid: string; name: string; email: string } | null;
+      }
+    >();
+
+    for (const sec of sections) {
+      const secStudents = studentsBySectionId.get(sec.id) || [];
+      const boys: AdminUser[] = [];
+      const girls: AdminUser[] = [];
+      for (const stu of secStudents) {
+        const enr = stu.uid ? activeEnrollmentByUid.get(stu.uid) : undefined;
+        const g = normalizeStudentGender(stu.gender ?? enr?.gender, 'male');
+        if (g === 'female') girls.push(stu);
+        else boys.push(stu);
+      }
+
+      const crEmailKey = normalizeAcademicKey(sec.assignedCREmail);
+      const crUid = String(sec.assignedCRUid || '').trim();
+      const matchedCR =
+        boys.find(
+          (u) =>
+            (crUid && (u.uid === crUid || u.id === crUid)) ||
+            (crEmailKey && normalizeAcademicKey(u.email) === crEmailKey)
+        ) ||
+        boys.find((u) => isUserCR(u)) ||
+        safeUsers.find(
+          (u) =>
+            isUserCR(u) &&
+            ((crUid && (u.uid === crUid || u.id === crUid)) ||
+              (crEmailKey && normalizeAcademicKey(u.email) === crEmailKey))
+        );
+
+      const grEmailKey = normalizeAcademicKey(sec.assignedGREmail);
+      const grUid = String(sec.assignedGRUid || '').trim();
+      const matchedGR =
+        girls.find(
+          (u) =>
+            (grUid && (u.uid === grUid || u.id === grUid)) ||
+            (grEmailKey && normalizeAcademicKey(u.email) === grEmailKey)
+        ) ||
+        girls.find((u) => isUserGR(u)) ||
+        safeUsers.find(
+          (u) =>
+            isUserGR(u) &&
+            ((grUid && (u.uid === grUid || u.id === grUid)) ||
+              (grEmailKey && normalizeAcademicKey(u.email) === grEmailKey))
+        );
+
+      const cr = matchedCR
+        ? {
+            uid: String(matchedCR.uid || matchedCR.id),
+            name: matchedCR.name,
+            email: matchedCR.email,
+          }
+        : crUid || sec.assignedCRName || sec.assignedCREmail
+        ? {
+            uid: crUid || String(sec.assignedCREmail || ''),
+            name: String(sec.assignedCRName || sec.assignedCREmail || 'Active CR'),
+            email: String(sec.assignedCREmail || ''),
+          }
+        : null;
+
+      const gr = matchedGR
+        ? {
+            uid: String(matchedGR.uid || matchedGR.id),
+            name: matchedGR.name,
+            email: matchedGR.email,
+          }
+        : grUid || sec.assignedGRName || sec.assignedGREmail
+        ? {
+            uid: grUid || String(sec.assignedGREmail || ''),
+            name: String(sec.assignedGRName || sec.assignedGREmail || 'Active GR'),
+            email: String(sec.assignedGREmail || ''),
+          }
+        : null;
+
+      map.set(sec.id, { boys, girls, cr, gr });
+    }
+    return map;
+  }, [sections, studentsBySectionId, activeEnrollmentByUid, safeUsers]);
+
+  const repModalSection = useMemo(
+    () => (repModalSectionId ? sections.find((s) => s.id === repModalSectionId) || null : null),
+    [sections, repModalSectionId]
+  );
+
+  const handleAppointRepFromSection = async (
+    sec: AcademicSection,
+    role: 'cr' | 'gr',
+    stu: AdminUser
+  ) => {
+    const stuUid = String(stu.uid || stu.id || '').trim();
+    if (!stuUid) {
+      setRepModalError('Selected student does not have a valid account UID.');
+      return;
+    }
+    setRepModalError(null);
+    setRepActionBusy(`${role}:${stuUid}`);
+    try {
+      const res =
+        role === 'gr'
+          ? await appointSectionGR(sec.id, stuUid)
+          : await appointSectionCR(sec.id, stuUid);
+      if (!res.success) {
+        setRepModalError(res.error || `Failed to appoint Section ${role.toUpperCase()}.`);
+        return;
+      }
+      showBanner(
+        'success',
+        `Appointed ${stu.name} as ${role === 'gr' ? 'Girls GR' : 'Boys CR'} for ${formatTeacherClassSectionBadge({
+          className: sec.className,
+          sectionName: sec.name,
+        })}.`
+      );
+    } catch (err: any) {
+      setRepModalError(err?.message || `Error appointing Section ${role.toUpperCase()}.`);
+    } finally {
+      setRepActionBusy(null);
+    }
+  };
+
+  const handleRevokeRepFromSection = async (sec: AcademicSection, role: 'cr' | 'gr') => {
+    setRepModalError(null);
+    setRepActionBusy(`revoke:${role}`);
+    try {
+      const res =
+        role === 'gr'
+          ? await revokeSectionGR(sec.id, 'Revoked via Classes & Sections')
+          : await revokeSectionCR(sec.id, 'Revoked via Classes & Sections');
+      if (!res.success) {
+        setRepModalError(res.error || `Failed to revoke Section ${role.toUpperCase()}.`);
+        return;
+      }
+      showBanner(
+        'success',
+        `Revoked ${role.toUpperCase()} assignment for ${formatTeacherClassSectionBadge({
+          className: sec.className,
+          sectionName: sec.name,
+        })}.`
+      );
+    } catch (err: any) {
+      setRepModalError(err?.message || `Error revoking Section ${role.toUpperCase()}.`);
+    } finally {
+      setRepActionBusy(null);
+    }
+  };
 
   const filteredClasses = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -351,6 +542,7 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
           })
         : await createAcademicSection({
             classId: selectedClass.id,
+            className: selectedClass.name,
             name: secName.trim(),
             sectionCode: secCode.trim(),
             registrationStatus: secRegStatus,
@@ -700,11 +892,41 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
                       </span>
                     </div>
 
-                    {childSections.length > 0 && (
-                      <p className="text-[11px] text-[#806A56] truncate">
-                        Sections: {childSections.map((s) => s.name).join(', ')}
-                      </p>
-                    )}
+                    {childSections.length > 0 && (() => {
+                      const crCount = childSections.filter((s) => Boolean(sectionRepSummaryBySectionId.get(s.id)?.cr)).length;
+                      const grCount = childSections.filter((s) => Boolean(sectionRepSummaryBySectionId.get(s.id)?.gr)).length;
+                      const missingCR = childSections.length - crCount;
+                      const missingGR = childSections.length - grCount;
+                      return (
+                        <div className="space-y-1.5">
+                          <p className="text-[11px] text-[#806A56] truncate">
+                            Sections: {childSections.map((s) => s.name).join(', ')}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`px-2 py-0.5 text-[10px] font-bold rounded-md border ${
+                                missingCR === 0
+                                  ? 'bg-[#EAF2E9] text-[#4E694C] border-[#C5DEC3]'
+                                  : 'bg-[#FFF3CD] text-[#856404] border-[#F0D597]'
+                              }`}
+                            >
+                              CR: {crCount}/{childSections.length}
+                              {missingCR > 0 ? ` (${missingCR} Missing)` : ''}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 text-[10px] font-bold rounded-md border ${
+                                missingGR === 0
+                                  ? 'bg-[#EAF2E9] text-[#4E694C] border-[#C5DEC3]'
+                                  : 'bg-[#FFF3CD] text-[#856404] border-[#F0D597]'
+                              }`}
+                            >
+                              GR: {grCount}/{childSections.length}
+                              {missingGR > 0 ? ` (${missingGR} Missing)` : ''}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Focused Class Controls: Open Sections, Edit, Reg Toggle, Permanent Delete */}
@@ -835,37 +1057,91 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
                   sectionName: sec.name,
                 });
 
+                const repSummary = sectionRepSummaryBySectionId.get(sec.id);
+                const cov = computeSectionRepresentativeCoverage({
+                  hasCR: Boolean(repSummary?.cr),
+                  hasGR: Boolean(repSummary?.gr),
+                });
+
                 return (
                   <div
                     key={sec.id}
                     className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 flex flex-col justify-between gap-4"
                   >
-                    <div className="space-y-1.5">
-                      <h3 className="text-base font-bold text-[#38271C]">{displayLabel}</h3>
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#806A56]">
-                        <span>Section {sec.name}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums font-semibold text-[#38271C]">
-                          {secStudents.length} {secStudents.length === 1 ? 'Student' : 'Students'}
-                        </span>
-                        {sec.sectionCode && (
-                          <>
+                    <div className="space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <h3 className="text-base font-bold text-[#38271C]">{displayLabel}</h3>
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#806A56] mt-0.5">
+                            <span>Section {sec.name}</span>
                             <span aria-hidden="true">·</span>
-                            <span className="font-mono">{sec.sectionCode}</span>
-                          </>
+                            <span className="font-mono tabular-nums font-semibold text-[#38271C]">
+                              {repSummary?.boys.length || 0} Boys · {repSummary?.girls.length || 0} Girls
+                            </span>
+                            {sec.sectionCode && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono">{sec.sectionCode}</span>
+                              </>
+                            )}
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={
+                                isOpen ? 'text-[#668064] font-semibold' : 'text-[#C84B31] font-semibold'
+                              }
+                            >
+                              {isOpen ? 'Reg Open' : 'Reg Closed'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* CR & GR Coverage + Missing Warnings */}
+                      <div className="space-y-1.5 pt-1 text-xs">
+                        {(cov.missingCR || cov.missingGR) && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {cov.missingCR && (
+                              <span className="px-2 py-0.5 bg-[#FFF3CD] text-[#856404] border border-[#F0D597] text-[10px] font-bold rounded-md inline-flex items-center gap-1">
+                                <AlertTriangle className="w-3 h-3" /> Missing CR
+                              </span>
+                            )}
+                            {cov.missingGR && (
+                              <span className="px-2 py-0.5 bg-[#FFF3CD] text-[#856404] border border-[#F0D597] text-[10px] font-bold rounded-md inline-flex items-center gap-1">
+                                <AlertTriangle className="w-3 h-3" /> Missing GR
+                              </span>
+                            )}
+                          </div>
                         )}
-                        <span aria-hidden="true">·</span>
-                        <span
-                          className={
-                            isOpen ? 'text-[#668064] font-semibold' : 'text-[#C84B31] font-semibold'
-                          }
-                        >
-                          {isOpen ? 'Registration Open' : 'Registration Closed'}
-                        </span>
+
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="px-1.5 py-0.5 bg-[#493222] text-[#FFF9F1] text-[9px] font-bold rounded shrink-0">
+                            CR
+                          </span>
+                          {repSummary?.cr ? (
+                            <span className="font-semibold text-[#38271C] truncate">
+                              {repSummary.cr.name}
+                            </span>
+                          ) : (
+                            <span className="text-[#856404] font-medium">Unassigned (Boys)</span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="px-1.5 py-0.5 bg-[#668064] text-[#FFF9F1] text-[9px] font-bold rounded shrink-0">
+                            GR
+                          </span>
+                          {repSummary?.gr ? (
+                            <span className="font-semibold text-[#38271C] truncate">
+                              {repSummary.gr.name}
+                            </span>
+                          ) : (
+                            <span className="text-[#856404] font-medium">Unassigned (Girls)</span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
-                    <div className="pt-3 border-t border-[#E6D8C7]/80 flex items-center justify-between gap-2">
+                    <div className="pt-3 border-t border-[#E6D8C7]/80 flex flex-wrap items-center justify-between gap-2">
                       <button
                         type="button"
                         disabled={isToggling}
@@ -881,6 +1157,21 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
                       </button>
 
                       <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRepModalError(null);
+                            setRepModalTab(!repSummary?.cr ? 'cr' : !repSummary?.gr ? 'gr' : 'cr');
+                            setRepModalSectionId(sec.id);
+                          }}
+                          aria-label={`Select CR and GR for ${displayLabel}`}
+                          title="Assign or review Boys CR & Girls GR"
+                          className="min-h-[38px] px-2.5 flex items-center justify-center gap-1 rounded-lg border border-[#493222]/30 bg-[#EFE3D3]/60 hover:bg-[#493222] text-[#493222] hover:text-[#FFF9F1] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <UserCheck className="w-3.5 h-3.5" />
+                          <span>CR &amp; GR</span>
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => setRosterSection(sec)}
@@ -1222,6 +1513,9 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
                     <div>
                       Active CRs: <strong className="text-[#38271C]">{deleteAudit.activeCRCount}</strong>
                     </div>
+                    <div>
+                      Active GRs: <strong className="text-[#38271C]">{deleteAudit.activeGRCount ?? 0}</strong>
+                    </div>
                   </div>
                   <p className="text-[11px] text-[#C84B31] pt-1">
                     Deleting this {deleteTarget.kind} permanently removes all listed linked records,
@@ -1352,37 +1646,264 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
                   </p>
                 </div>
               ) : (
-                (studentsBySectionId.get(rosterSection.id) || []).map((stu) => (
-                  <div
-                    key={stu.id}
-                    className="px-4 py-3 bg-white border border-[#E6D8C7] rounded-xl flex items-center justify-between gap-3 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-bold text-[#38271C] truncate">
-                        {stu.name}
-                        {isUserCR(stu) && (
-                          <span className="ml-2 text-[#668064] font-bold">· CR</span>
-                        )}
-                      </div>
-                      <div className="font-mono text-[11px] text-[#806A56] truncate">
-                        {stu.studentId ? `${stu.studentId} · ` : ''}
-                        {stu.email}
-                      </div>
-                    </div>
-                    <span
-                      className={`font-semibold text-[11px] shrink-0 ${
-                        stu.status === 'suspended' ? 'text-[#C84B31]' : 'text-[#668064]'
-                      }`}
+                (studentsBySectionId.get(rosterSection.id) || []).map((stu) => {
+                  const enr = stu.uid ? activeEnrollmentByUid.get(stu.uid) : undefined;
+                  const g = normalizeStudentGender(stu.gender ?? enr?.gender, 'male');
+                  return (
+                    <div
+                      key={stu.id}
+                      className="px-4 py-3 bg-white border border-[#E6D8C7] rounded-xl flex items-center justify-between gap-3 text-xs"
                     >
-                      {stu.status === 'suspended' ? 'Suspended' : 'Active'}
-                    </span>
-                  </div>
-                ))
+                      <div className="min-w-0">
+                        <div className="font-bold text-[#38271C] truncate">
+                          {stu.name}
+                          <span className="ml-2 text-[10px] font-semibold text-[#806A56]">
+                            ({g === 'female' ? 'Girl' : 'Boy'})
+                          </span>
+                          {isUserCR(stu) && (
+                            <span className="ml-2 text-[#668064] font-bold">· CR</span>
+                          )}
+                          {isUserGR(stu) && (
+                            <span className="ml-2 text-[#4E694C] font-bold">· GR</span>
+                          )}
+                        </div>
+                        <div className="font-mono text-[11px] text-[#806A56] truncate">
+                          {stu.studentId ? `${stu.studentId} · ` : ''}
+                          {stu.email}
+                        </div>
+                      </div>
+                      <span
+                        className={`font-semibold text-[11px] shrink-0 ${
+                          stu.status === 'suspended' ? 'text-[#C84B31]' : 'text-[#668064]'
+                        }`}
+                      >
+                        {stu.status === 'suspended' ? 'Suspended' : 'Active'}
+                      </span>
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>
         </div>
       )}
+
+      {/* INLINE SECTION CR & GR APPOINTMENT MODAL */}
+      {repModalSection && (() => {
+        const summary = sectionRepSummaryBySectionId.get(repModalSection.id);
+        const boys = summary?.boys || [];
+        const girls = summary?.girls || [];
+        const activeCR = summary?.cr || null;
+        const activeGR = summary?.gr || null;
+        const activeRep = repModalTab === 'gr' ? activeGR : activeCR;
+        const candidates = repModalTab === 'gr' ? girls : boys;
+        const sectionTitle = formatTeacherClassSectionBadge({
+          className: repModalSection.className,
+          sectionName: repModalSection.name,
+        });
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#38271C]/60 backdrop-blur-xs"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !repActionBusy) setRepModalSectionId(null);
+            }}
+          >
+            <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl w-full max-w-2xl shadow-2xl overflow-hidden max-h-[88vh] flex flex-col">
+              <div className="px-6 py-4 border-b border-[#E6D8C7] flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-[#38271C]">
+                    {sectionTitle} — CR &amp; GR Representatives
+                  </h2>
+                  <p className="text-xs text-[#806A56]">
+                    Boys CR marks Boys attendance · Girls GR marks Girls attendance
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => !repActionBusy && setRepModalSectionId(null)}
+                  disabled={Boolean(repActionBusy)}
+                  aria-label="Close section representative modal"
+                  className="p-1.5 rounded-lg text-[#806A56] hover:text-[#38271C] hover:bg-[#EFE3D3] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 overflow-y-auto flex-1 space-y-4">
+                {/* Current CR + GR Paired Status */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="bg-white border border-[#E6D8C7] rounded-2xl p-3.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="px-2 py-0.5 bg-[#493222] text-[#FFF9F1] text-[10px] font-bold rounded uppercase">
+                        Boys CR
+                      </span>
+                      {activeCR ? (
+                        <button
+                          type="button"
+                          disabled={Boolean(repActionBusy)}
+                          onClick={() => handleRevokeRepFromSection(repModalSection, 'cr')}
+                          className="text-[11px] font-bold text-[#C84B31] hover:underline cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <UserX className="w-3 h-3" /> Revoke
+                        </button>
+                      ) : (
+                        <span className="px-2 py-0.5 bg-[#FFF3CD] text-[#856404] text-[10px] font-bold rounded">
+                          Missing CR
+                        </span>
+                      )}
+                    </div>
+                    {activeCR ? (
+                      <div className="text-xs">
+                        <p className="font-bold text-[#38271C] truncate">{activeCR.name}</p>
+                        <p className="font-mono text-[11px] text-[#806A56] truncate">{activeCR.email}</p>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#806A56]">No Boys CR assigned yet.</p>
+                    )}
+                  </div>
+
+                  <div className="bg-white border border-[#E6D8C7] rounded-2xl p-3.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="px-2 py-0.5 bg-[#668064] text-[#FFF9F1] text-[10px] font-bold rounded uppercase">
+                        Girls GR
+                      </span>
+                      {activeGR ? (
+                        <button
+                          type="button"
+                          disabled={Boolean(repActionBusy)}
+                          onClick={() => handleRevokeRepFromSection(repModalSection, 'gr')}
+                          className="text-[11px] font-bold text-[#C84B31] hover:underline cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <UserX className="w-3 h-3" /> Revoke
+                        </button>
+                      ) : (
+                        <span className="px-2 py-0.5 bg-[#FFF3CD] text-[#856404] text-[10px] font-bold rounded">
+                          Missing GR
+                        </span>
+                      )}
+                    </div>
+                    {activeGR ? (
+                      <div className="text-xs">
+                        <p className="font-bold text-[#38271C] truncate">{activeGR.name}</p>
+                        <p className="font-mono text-[11px] text-[#806A56] truncate">{activeGR.email}</p>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#806A56]">No Girls GR assigned yet.</p>
+                    )}
+                  </div>
+                </div>
+
+                {repModalError && (
+                  <div className="p-3 rounded-xl bg-[#FDE8E4] border border-[#F2C0B6] text-xs font-semibold text-[#A73B24]">
+                    {repModalError}
+                  </div>
+                )}
+
+                {/* Segmented Boys / Girls Selector */}
+                <div className="flex items-center gap-2 bg-[#EFE3D3]/60 p-1 rounded-xl border border-[#E6D8C7] w-fit">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRepModalError(null);
+                      setRepModalTab('cr');
+                    }}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                      repModalTab === 'cr'
+                        ? 'bg-[#493222] text-[#FFF9F1]'
+                        : 'text-[#806A56] hover:text-[#38271C]'
+                    }`}
+                  >
+                    Boys · CR ({boys.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRepModalError(null);
+                      setRepModalTab('gr');
+                    }}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                      repModalTab === 'gr'
+                        ? 'bg-[#493222] text-[#FFF9F1]'
+                        : 'text-[#806A56] hover:text-[#38271C]'
+                    }`}
+                  >
+                    Girls · GR ({girls.length})
+                  </button>
+                </div>
+
+                {/* Candidate Roster */}
+                {candidates.length === 0 ? (
+                  <div className="p-8 text-center bg-white border border-[#E6D8C7] rounded-2xl text-xs text-[#806A56]">
+                    No registered {repModalTab === 'gr' ? 'female' : 'male'} students enrolled in{' '}
+                    {sectionTitle} yet.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {candidates.map((stu) => {
+                      const stuUid = String(stu.uid || stu.id || '').trim();
+                      const isCurrent = Boolean(
+                        activeRep &&
+                          (activeRep.uid === stuUid ||
+                            normalizeAcademicKey(activeRep.email) === normalizeAcademicKey(stu.email))
+                      );
+                      const isSuspended = stu.status === 'suspended';
+                      const busyThis = repActionBusy === `${repModalTab}:${stuUid}`;
+                      return (
+                        <div
+                          key={stu.id}
+                          className={`px-4 py-3 rounded-xl border flex items-center justify-between gap-3 text-xs ${
+                            isCurrent
+                              ? 'bg-[#EAF2E9]/60 border-[#C5DEC3]'
+                              : 'bg-white border-[#E6D8C7]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-bold text-[#38271C] truncate">
+                              {stu.name}
+                              {isCurrent && (
+                                <span className="ml-2 text-[#4E694C]">
+                                  · Active {repModalTab.toUpperCase()}
+                                </span>
+                              )}
+                            </div>
+                            <div className="font-mono text-[11px] text-[#806A56] truncate">
+                              {stu.studentId ? `${stu.studentId} · ` : ''}
+                              {stu.email}
+                            </div>
+                          </div>
+                          {isCurrent ? (
+                            <span className="px-2.5 py-1 bg-[#EAF2E9] text-[#4E694C] text-[11px] font-bold rounded-lg shrink-0">
+                              Assigned
+                            </span>
+                          ) : isSuspended ? (
+                            <span className="text-[11px] text-[#C84B31] font-semibold shrink-0">
+                              Suspended
+                            </span>
+                          ) : activeRep ? (
+                            <span className="text-[11px] text-[#806A56] shrink-0">
+                              Revoke {repModalTab.toUpperCase()} first
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={Boolean(repActionBusy)}
+                              onClick={() => handleAppointRepFromSection(repModalSection, repModalTab, stu)}
+                              className="px-3 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-lg cursor-pointer disabled:opacity-50 shrink-0"
+                            >
+                              {busyThis ? 'Appointing...' : `Appoint ${repModalTab.toUpperCase()}`}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

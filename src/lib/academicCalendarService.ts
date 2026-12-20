@@ -5,8 +5,8 @@
  * tokens, Master Admin authorization, date/scope validation, and server-side author
  * attribution are enforced.
  *
- * Read subscriptions provide real-time Firestore updates for Master Admin, CR Panel
- * (read-only conflict context), and Student Portal live schedule state.
+ * Read helpers load calendar settings, institutional events, and non-urgent notices once
+ * on session boot and refresh on the 6-hour heartbeat or explicit manual refresh.
  */
 
 import { auth, db } from './firebase';
@@ -18,7 +18,13 @@ import {
   onSnapshot,
   query,
   where,
+  limit,
 } from 'firebase/firestore';
+import {
+  isSnapshotFromCache,
+  recordListenerStart,
+  recordOneShotRead,
+} from './clientFirestoreMetrics';
 import {
   ACADEMIC_CALENDAR_TIMEZONE,
   type AcademicCalendarEntry,
@@ -34,7 +40,13 @@ import {
   extractActiveWeekdays,
   normalizeWeekday,
 } from './scheduleEngine';
-import { createSharedSubscription } from './firestoreSharedCache';
+import {
+  createSharedSubscription,
+  getCachedOrFetch,
+  invalidateSharedCache,
+  waitForFirebaseAuthReady,
+} from './firestoreSharedCache';
+import { HEARTBEAT_INTERVAL_MS } from './heartbeatSync';
 
 async function getAuthHeaders(): Promise<Record<string, string> | null> {
   const user = auth?.currentUser;
@@ -168,7 +180,18 @@ export async function fetchAcademicCalendarSettings(): Promise<{
   }
 
   try {
+    const startedAt = Date.now();
     const snap = await getDoc(doc(db, 'academicCalendarSettings', 'default'));
+    recordOneShotRead({
+      collection: 'academicCalendarSettings',
+      label: 'academic_calendar_settings_oneshot',
+      source: 'academicCalendarService.fetchAcademicCalendarSettings',
+      operation: 'getDoc',
+      docCount: snap.exists() ? 1 : 0,
+      fromCache: isSnapshotFromCache(snap),
+      durationMs: Date.now() - startedAt,
+      fetchMode: 'initial',
+    });
     const settings = mapSettingsDoc(snap.exists() ? snap.data() : null);
     return {
       success: true,
@@ -212,6 +235,7 @@ export async function saveAcademicCalendarSettings(payload: {
         error: parsed.data?.error || 'Failed to save academic calendar settings.',
       };
     }
+    invalidateAcademicCalendarCache();
     return {
       success: true,
       settings: mapSettingsDoc(parsed.data.settings),
@@ -284,7 +308,19 @@ export async function fetchAcademicCalendarEntries(filters?: {
   }
 
   try {
-    const snap = await getDocs(collection(db, 'academicCalendar'));
+    const startedAt = Date.now();
+    const boundedLimit = Math.max(1, Math.min(150, Number(filters?.pageSize || 150)));
+    const snap = await getDocs(query(collection(db, 'academicCalendar'), limit(boundedLimit)));
+    recordOneShotRead({
+      collection: 'academicCalendar',
+      label: 'academic_calendar_entries_oneshot_150',
+      source: 'academicCalendarService.fetchAcademicCalendarEntries',
+      operation: 'getDocs',
+      docCount: snap.size,
+      fromCache: isSnapshotFromCache(snap),
+      durationMs: Date.now() - startedAt,
+      fetchMode: 'initial',
+    });
     const list: AcademicCalendarEntry[] = [];
     snap.forEach((docSnap) => {
       const mapped = mapEntryDoc(docSnap.id, docSnap.data());
@@ -339,6 +375,7 @@ export async function createAcademicCalendarEntry(payload: {
         error: parsed.data?.error || 'Failed to create calendar entry.',
       };
     }
+    invalidateAcademicCalendarCache();
     const mapped = parsed.data?.entry ? mapEntryDoc(parsed.data.entry.id, parsed.data.entry) : null;
     return { success: true, entry: mapped || undefined };
   } catch (err: any) {
@@ -378,6 +415,7 @@ export async function updateAcademicCalendarEntry(
         error: parsed.data?.error || 'Failed to update calendar entry.',
       };
     }
+    invalidateAcademicCalendarCache();
     const mapped = parsed.data?.entry ? mapEntryDoc(parsed.data.entry.id, parsed.data.entry) : null;
     return { success: true, entry: mapped || undefined };
   } catch (err: any) {
@@ -405,69 +443,127 @@ export async function deleteAcademicCalendarEntry(
         error: parsed.data?.error || 'Failed to delete calendar entry.',
       };
     }
+    invalidateAcademicCalendarCache();
     return { success: true };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Network error while deleting calendar entry.' };
   }
 }
 
-export function subscribeToAcademicCalendarSettings(
-  onUpdate: (settings: AcademicCalendarSettings | null) => void
-): () => void {
-  return createSharedSubscription<AcademicCalendarSettings | null>(
-    'academicCalendarSettings:default',
-    (emit) => {
-      try {
-        const ref = doc(db, 'academicCalendarSettings', 'default');
-        return onSnapshot(
-          ref,
-          (snap) => {
-            if (!snap.exists()) {
-              emit(null);
-              return;
-            }
-            emit(mapSettingsDoc(snap.data()));
-          },
-          (err) => {
-            console.info('[Academic Calendar] Settings listener notice:', err.message);
-          }
-        );
-      } catch {
-        return () => {};
-      }
+const ACADEMIC_CALENDAR_BUNDLE_CACHE_KEY = 'academicCalendar:bundle';
+const INSTITUTIONAL_NOTICES_CACHE_KEY = 'institutionalNotices:list';
+
+export interface AcademicCalendarBundle {
+  success: boolean;
+  configured: boolean;
+  settings: AcademicCalendarSettings | null;
+  entries: AcademicCalendarEntry[];
+  syncedAt: number;
+  error?: string;
+}
+
+export interface InstitutionalNoticeItem {
+  id: string;
+  title: string;
+  body: string;
+  category?: string;
+  createdAt?: string;
+  createdBy?: string;
+  status?: string;
+}
+
+export function invalidateAcademicCalendarCache(): void {
+  invalidateSharedCache('academicCalendar:');
+}
+
+export function invalidateInstitutionalNoticesCache(): void {
+  invalidateSharedCache('institutionalNotices:');
+}
+
+/**
+ * Loads institutional calendar settings and entries once on boot and caches them
+ * for the 6-hour heartbeat sync interval. Pass `{ forceRefresh: true }` on heartbeat
+ * checkpoints or explicit manual Refresh actions.
+ */
+export async function fetchAcademicCalendarBundle(options?: {
+  forceRefresh?: boolean;
+}): Promise<AcademicCalendarBundle> {
+  if (options?.forceRefresh) {
+    invalidateAcademicCalendarCache();
+  }
+
+  return getCachedOrFetch<AcademicCalendarBundle>(
+    ACADEMIC_CALENDAR_BUNDLE_CACHE_KEY,
+    async () => {
+      const [settingsRes, entriesRes] = await Promise.all([
+        fetchAcademicCalendarSettings(),
+        fetchAcademicCalendarEntries({ status: 'all', pageSize: 150 }),
+      ]);
+      const ok = settingsRes.success || entriesRes.success;
+      return {
+        success: ok,
+        configured: settingsRes.configured,
+        settings: settingsRes.success ? settingsRes.settings : null,
+        entries: entriesRes.success ? entriesRes.entries : [],
+        syncedAt: Date.now(),
+        error: settingsRes.error || entriesRes.error,
+      };
     },
-    onUpdate
+    HEARTBEAT_INTERVAL_MS
   );
 }
 
-export function subscribeToAcademicCalendarEntries(
-  onUpdate: (entries: AcademicCalendarEntry[]) => void
-): () => void {
-  return createSharedSubscription<AcademicCalendarEntry[]>(
-    'academicCalendar:entries',
-    (emit) => {
+/**
+ * Loads non-urgent institutional notices once on boot and refreshes via the
+ * 6-hour heartbeat sync (never via a persistent onSnapshot listener).
+ */
+export async function fetchInstitutionalNoticesOnce(options?: {
+  forceRefresh?: boolean;
+}): Promise<InstitutionalNoticeItem[]> {
+  if (!db) return [];
+  if (options?.forceRefresh) {
+    invalidateInstitutionalNoticesCache();
+  }
+
+  return getCachedOrFetch<InstitutionalNoticeItem[]>(
+    INSTITUTIONAL_NOTICES_CACHE_KEY,
+    async () => {
       try {
-        const colRef = collection(db, 'academicCalendar');
-        return onSnapshot(
-          colRef,
-          (snap) => {
-            const list: AcademicCalendarEntry[] = [];
-            snap.forEach((docSnap) => {
-              const mapped = mapEntryDoc(docSnap.id, docSnap.data());
-              if (mapped) list.push(mapped);
-            });
-            list.sort((a, b) => compareIsoDates(a.startDate, b.startDate));
-            emit(list);
-          },
-          (err) => {
-            console.info('[Academic Calendar] Entries listener notice:', err.message);
-          }
-        );
+        const startedAt = Date.now();
+        const snap = await getDocs(query(collection(db, 'notices'), limit(30)));
+        recordOneShotRead({
+          collection: 'notices',
+          label: 'institutional_notices_oneshot_30',
+          source: 'academicCalendarService.fetchInstitutionalNoticesOnce',
+          operation: 'getDocs',
+          docCount: snap.size,
+          fromCache: isSnapshotFromCache(snap),
+          durationMs: Date.now() - startedAt,
+          fetchMode: options?.forceRefresh ? 'manual' : 'initial',
+        });
+        const items: InstitutionalNoticeItem[] = [];
+        snap.forEach((docSnap) => {
+          const data = docSnap.data();
+          const title = String(data?.title || '').trim();
+          const body = String(data?.body || data?.message || '').trim();
+          if (!title && !body) return;
+          items.push({
+            id: docSnap.id,
+            title,
+            body,
+            category: data?.category ? String(data.category) : undefined,
+            createdAt: data?.createdAt ? String(data.createdAt) : undefined,
+            createdBy: data?.createdBy ? String(data.createdBy) : undefined,
+            status: data?.status ? String(data.status) : undefined,
+          });
+        });
+        items.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+        return items;
       } catch {
-        return () => {};
+        return [];
       }
     },
-    onUpdate
+    HEARTBEAT_INTERVAL_MS
   );
 }
 
@@ -478,11 +574,71 @@ export function subscribeToAcademicCalendarEntries(
 export function subscribeToPublishedSchedulesReadOnly(
   onUpdate: (schedules: RecurringSchedule[]) => void
 ): () => void {
-  try {
-    const q = query(collection(db, 'schedules'), where('status', '==', 'published'));
-    return onSnapshot(
-      q,
-      (snap) => {
+  return createSharedSubscription<RecurringSchedule[]>(
+    'schedules:published_readonly_bounded60',
+    (emit) => {
+      try {
+        const tracker = recordListenerStart({
+          collection: 'schedules',
+          label: 'published_schedules_readonly_60',
+          source: 'academicCalendarService.subscribeToPublishedSchedulesReadOnly',
+        });
+        const q = query(
+          collection(db, 'schedules'),
+          where('status', '==', 'published'),
+          limit(60)
+        );
+        const unsub = onSnapshot(
+          q,
+          (snap) => {
+            tracker.recordSnapshot(snap.size, isSnapshotFromCache(snap));
+            const list: RecurringSchedule[] = [];
+            snap.forEach((docSnap) => {
+              const data = docSnap.data();
+              if (data?.status !== 'published' || !Array.isArray(data?.items)) return;
+              const items = data.items.map((it: any) => ({
+                ...it,
+                day: normalizeWeekday(it.day),
+              }));
+              list.push({
+                id: docSnap.id,
+                classId: String(data.classId || docSnap.id.replace(/^schedule_/, '')),
+                semester: data.semester || undefined,
+                startDate: data.startDate || undefined,
+                endDate: data.endDate || undefined,
+                status: 'published',
+                publishedVersion: data.publishedVersion || 1,
+                publishedAt: data.publishedAt || undefined,
+                publishedBy: data.publishedBy || undefined,
+                items,
+                activeDays: extractActiveWeekdays(items),
+              });
+            });
+            list.sort((a, b) => a.classId.localeCompare(b.classId));
+            emit(list);
+          },
+          (err) => {
+            console.info('[Academic Calendar] Read-only published schedules listener notice:', err.message);
+          }
+        );
+        return () => {
+          unsub();
+          tracker.recordEnd();
+        };
+      } catch {
+        return () => {};
+      }
+    },
+    onUpdate,
+    {
+      fetchOnce: async () => {
+        await waitForFirebaseAuthReady(auth);
+        const qSched = query(
+          collection(db, 'schedules'),
+          where('status', '==', 'published'),
+          limit(60)
+        );
+        const snap = await getDocs(qSched);
         const list: RecurringSchedule[] = [];
         snap.forEach((docSnap) => {
           const data = docSnap.data();
@@ -506,13 +662,13 @@ export function subscribeToPublishedSchedulesReadOnly(
           });
         });
         list.sort((a, b) => a.classId.localeCompare(b.classId));
-        onUpdate(list);
+        return list;
       },
-      (err) => {
-        console.info('[Academic Calendar] Read-only published schedules listener notice:', err.message);
-      }
-    );
-  } catch {
-    return () => {};
-  }
+      metrics: {
+        collection: 'schedules',
+        label: 'published_schedules_readonly_60',
+        source: 'academicCalendarService.subscribeToPublishedSchedulesReadOnly',
+      },
+    }
+  );
 }

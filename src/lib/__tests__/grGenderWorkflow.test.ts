@@ -25,12 +25,6 @@ import {
   isStudentEligibleForSectionCR,
   isStudentEligibleForSectionGR,
 } from '../academicStructurePolicy';
-import {
-  canRolePublishAnnouncement,
-  isAnnouncementTargetedToViewer,
-  normalizeAnnouncementGenderTarget,
-  resolveTeacherAudienceRoles,
-} from '../announcementPolicy';
 import type { RecurringSchedule } from '../scheduleEngine';
 import { getDeterministicDailyAttendanceId } from '../smartAttendancePolicy';
 import { partitionRecordsByGender } from '../../components/common/StudentGenderIcon';
@@ -340,8 +334,6 @@ async function startHarness(
     academicStructureNowOverride: getNow,
     attendanceDbOverride: adapter,
     attendanceNowOverride: getNow,
-    quizDbOverride: adapter,
-    quizNowOverride: getNow,
     verifyCallerOverride: async (req) => {
       const auth = String(req.headers.authorization || '');
       const match = auth.match(/^Bearer\s+(.+)$/i);
@@ -954,102 +946,9 @@ test('Dual-Track Attendance & Assistants: CR marks Boys only, GR marks Girls onl
 });
 
 // ===========================================================================
-// 4. ANNOUNCEMENTS & FIRESTORE SECURITY RULES INVARIANTS
+// 4. GR & GENDER FIRESTORE SECURITY RULES INVARIANTS
 // ===========================================================================
-test('Announcements & Security Rules: gender targeting (Whole Section / Boys Only / Girls Only), GR authoring, Teacher GR targeting & firestore.rules guards', () => {
-  // Authoring RBAC
-  assert.equal(canRolePublishAnnouncement('gr'), true);
-  assert.equal(canRolePublishAnnouncement('cr'), true);
-  assert.equal(canRolePublishAnnouncement('student'), false);
-
-  // Gender normalization defaults to 'all'
-  assert.equal(normalizeAnnouncementGenderTarget(undefined), 'all');
-  assert.equal(normalizeAnnouncementGenderTarget('male'), 'male');
-  assert.equal(normalizeAnnouncementGenderTarget('female'), 'female');
-
-  // Teacher audience modes default to enrolled students while preserving historical CR/GR-only reader compatibility
-  assert.deepEqual(resolveTeacherAudienceRoles('enrolled_students'), ['student']);
-  assert.deepEqual(resolveTeacherAudienceRoles('students_and_cr'), ['student']);
-  assert.deepEqual(resolveTeacherAudienceRoles('cr_and_gr_only'), ['cr', 'gr']);
-  assert.deepEqual(resolveTeacherAudienceRoles('cr_only'), ['cr']);
-  assert.deepEqual(resolveTeacherAudienceRoles('gr_only'), ['gr']);
-
-  const maleStudent = {
-    uid: 'u_boy',
-    role: 'student' as const,
-    roles: ['student'] as ('student' | 'cr' | 'gr' | 'teacher' | 'master_admin')[],
-    gender: 'male' as const,
-    sectionId: 'sec_3a',
-    assignedClass: 'BSCS 3A',
-    portalContext: 'student' as const,
-  };
-  const femaleStudent = {
-    uid: 'u_girl',
-    role: 'student' as const,
-    roles: ['student'] as ('student' | 'cr' | 'gr' | 'teacher' | 'master_admin')[],
-    gender: 'female' as const,
-    sectionId: 'sec_3a',
-    assignedClass: 'BSCS 3A',
-    portalContext: 'student' as const,
-  };
-  const activeGR = {
-    uid: 'u_gr',
-    role: 'gr' as const,
-    roles: ['student', 'gr'] as ('student' | 'cr' | 'gr' | 'teacher' | 'master_admin')[],
-    isGR: true,
-    grStatus: 'active' as const,
-    gender: 'female' as const,
-    sectionId: 'sec_3a',
-    assignedClass: 'BSCS 3A',
-    portalContext: 'gr' as const,
-  };
-
-  // GR announcement targeting Girls Only reaches Female student, hides from Male student
-  const girlsOnlyAnnouncement = {
-    id: 'ann_girls',
-    title: 'Girls Common Room Briefing',
-    content: 'Meet at 11:00 AM',
-    authorRole: 'gr' as const,
-    authorUid: 'u_gr',
-    scope: 'class' as const,
-    sectionId: 'sec_3a',
-    targetClass: 'BSCS 3A',
-    audienceRoles: ['student', 'cr', 'gr'] as ('student' | 'cr' | 'gr' | 'teacher')[],
-    targetGender: 'female' as const,
-    status: 'published' as const,
-  };
-  assert.equal(isAnnouncementTargetedToViewer(girlsOnlyAnnouncement, femaleStudent), true);
-  assert.equal(isAnnouncementTargetedToViewer(girlsOnlyAnnouncement, maleStudent), false);
-
-  // CR announcement targeting Whole Section reaches BOTH Male and Female students
-  const wholeSectionAnnouncement = {
-    ...girlsOnlyAnnouncement,
-    id: 'ann_all',
-    authorRole: 'cr' as const,
-    authorUid: 'u_cr',
-    targetGender: 'all' as const,
-  };
-  assert.equal(isAnnouncementTargetedToViewer(wholeSectionAnnouncement, femaleStudent), true);
-  assert.equal(isAnnouncementTargetedToViewer(wholeSectionAnnouncement, maleStudent), true);
-
-  // Teacher GR-only directive reaches Active GR and hides from regular Male/Female students
-  const teacherGrOnly = {
-    id: 'ann_t_gr',
-    title: 'GR Attendance Follow-up',
-    content: 'Please confirm girls roster.',
-    authorRole: 'teacher' as const,
-    authorUid: 'u_teacher',
-    scope: 'subject' as const,
-    sectionId: 'sec_3a',
-    targetClass: 'BSCS 3A',
-    audienceRoles: ['gr'] as ('student' | 'cr' | 'gr' | 'teacher')[],
-    teacherAudienceMode: 'gr_only' as const,
-    status: 'published' as const,
-  };
-  assert.equal(isAnnouncementTargetedToViewer(teacherGrOnly, activeGR), true);
-  assert.equal(isAnnouncementTargetedToViewer(teacherGrOnly, femaleStudent), false);
-  assert.equal(isAnnouncementTargetedToViewer(teacherGrOnly, maleStudent), false);
-
+test('GR & Gender Security Rules: firestore.rules guards for GR assignments, gender attributes, and rep scopes', () => {
   // Static assertions on firestore.rules GR & gender invariants
   const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
   assert.match(rulesText, /function isActiveGR\(\)/);
@@ -1058,14 +957,12 @@ test('Announcements & Security Rules: gender targeting (Whole Section / Boys Onl
   assert.match(rulesText, /'isGR'/);
   assert.match(rulesText, /'grStatus'/);
   assert.match(rulesText, /'gender'/);
-  assert.match(rulesText, /get\('authorRole', 'gr'\) == 'gr'/);
 });
 
 // ===========================================================================
-// 5. TEACHER PANEL — Non-Mixed Gender Partitioning & Gender-Agnostic Quiz Assistant
+// 5. TEACHER PANEL — Non-Mixed Gender Partitioning
 // ===========================================================================
-test('Teacher Panel: strictly partitions Boys & Girls submissions while allowing any Male or Female student as Quiz Assistant with gender/isGR metadata', async () => {
-  // 1. Pure partitioning never mixes Male and Female records and defaults legacy records to male
+test('Teacher Panel: strictly partitions Boys & Girls submissions by student gender', () => {
   const mixedSubmissions = [
     { id: 's1', name: 'Bilal', gender: 'male' as const },
     { id: 's2', name: 'Sara', gender: 'female' as const },
@@ -1089,236 +986,6 @@ test('Teacher Panel: strictly partitions Boys & Girls submissions while allowing
     partitioned.female.some((s) => s.gender !== 'female'),
     false
   );
-
-  // 2. Teacher Quiz API exposes BOTH Male and Female students together with gender + isGR metadata
-  //    and allows assigning a Female student (and Male student) as Quiz Mark-Entry Assistant
-  const h = await startHarness(
-    {
-      users: {
-        uid_teacher_1: {
-          uid: 'uid_teacher_1',
-          name: 'Dr. Kamran Khan',
-          email: 'dr.khan@awkum.edu.pk',
-          role: 'teacher',
-          teacherStatus: 'active',
-          status: 'active',
-        },
-        uid_male_cr: {
-          uid: 'uid_male_cr',
-          name: 'Hamza CR',
-          email: 'hamza.cr@awkum.edu.pk',
-          studentId: 'AWKUM-CS-001',
-          role: 'cr',
-          roles: ['student', 'cr'],
-          isCR: true,
-          crStatus: 'active',
-          gender: 'male',
-          status: 'active',
-          classId: 'cls_bscs3',
-          sectionId: 'sec_3a',
-          assignedClass: 'BSCS 3A',
-        },
-        uid_female_gr: {
-          uid: 'uid_female_gr',
-          name: 'Ayesha GR',
-          email: 'ayesha.gr@awkum.edu.pk',
-          studentId: 'AWKUM-CS-002',
-          role: 'gr',
-          roles: ['student', 'gr'],
-          isGR: true,
-          grStatus: 'active',
-          gender: 'female',
-          status: 'active',
-          classId: 'cls_bscs3',
-          sectionId: 'sec_3a',
-          assignedClass: 'BSCS 3A',
-        },
-        uid_girl_1: {
-          uid: 'uid_girl_1',
-          name: 'Sara Noor',
-          email: 'sara@awkum.edu.pk',
-          studentId: 'AWKUM-CS-020',
-          role: 'student',
-          roles: ['student'],
-          gender: 'female',
-          status: 'active',
-          classId: 'cls_bscs3',
-          sectionId: 'sec_3a',
-          assignedClass: 'BSCS 3A',
-        },
-        uid_boy_1: {
-          uid: 'uid_boy_1',
-          name: 'Bilal Ahmad',
-          email: 'bilal@awkum.edu.pk',
-          studentId: 'AWKUM-CS-010',
-          role: 'student',
-          roles: ['student'],
-          gender: 'male',
-          status: 'active',
-          classId: 'cls_bscs3',
-          sectionId: 'sec_3a',
-          assignedClass: 'BSCS 3A',
-        },
-      },
-      studentEnrollments: {
-        enr_cr: {
-          studentUid: 'uid_male_cr',
-          studentName: 'Hamza CR',
-          rollNumber: 'AWKUM-CS-001',
-          classId: 'cls_bscs3',
-          className: 'BSCS 3rd',
-          sectionId: 'sec_3a',
-          sectionName: 'A',
-          assignedClass: 'BSCS 3A',
-          academicSession: 'Fall 2026',
-          status: 'active',
-        },
-        enr_gr: {
-          studentUid: 'uid_female_gr',
-          studentName: 'Ayesha GR',
-          rollNumber: 'AWKUM-CS-002',
-          classId: 'cls_bscs3',
-          className: 'BSCS 3rd',
-          sectionId: 'sec_3a',
-          sectionName: 'A',
-          assignedClass: 'BSCS 3A',
-          academicSession: 'Fall 2026',
-          status: 'active',
-        },
-        enr_girl1: {
-          studentUid: 'uid_girl_1',
-          studentName: 'Sara Noor',
-          rollNumber: 'AWKUM-CS-020',
-          classId: 'cls_bscs3',
-          className: 'BSCS 3rd',
-          sectionId: 'sec_3a',
-          sectionName: 'A',
-          assignedClass: 'BSCS 3A',
-          academicSession: 'Fall 2026',
-          status: 'active',
-        },
-        enr_boy1: {
-          studentUid: 'uid_boy_1',
-          studentName: 'Bilal Ahmad',
-          rollNumber: 'AWKUM-CS-010',
-          classId: 'cls_bscs3',
-          className: 'BSCS 3rd',
-          sectionId: 'sec_3a',
-          sectionName: 'A',
-          assignedClass: 'BSCS 3A',
-          academicSession: 'Fall 2026',
-          status: 'active',
-        },
-      },
-      subjects: {
-        subj_dsa: {
-          id: 'subj_dsa',
-          name: 'Data Structures & Algorithms',
-          code: 'CS-301',
-          classId: 'cls_bscs3',
-          className: 'BSCS 3rd',
-          sectionId: 'sec_3a',
-          sectionName: 'A',
-          assignedClass: 'BSCS 3A',
-          academicSession: 'Fall 2026',
-          isActive: true,
-          status: 'Assigned',
-        },
-      },
-      subjectTeacherAssignments: {
-        asg_t1: {
-          id: 'asg_t1',
-          teacherUid: 'uid_teacher_1',
-          teacherEmail: 'dr.khan@awkum.edu.pk',
-          teacherName: 'Dr. Kamran Khan',
-          subjectOfferingId: 'subj_dsa',
-          subjectId: 'subj_dsa',
-          subjectName: 'Data Structures & Algorithms',
-          subjectCode: 'CS-301',
-          classId: 'cls_bscs3',
-          className: 'BSCS 3rd',
-          sectionId: 'sec_3a',
-          sectionName: 'A',
-          assignedClass: 'BSCS 3A',
-          academicSession: 'Fall 2026',
-          status: 'active',
-        },
-      },
-    },
-    () => pktMs('10:00')
-  );
-
-  try {
-    const createRes = await h.api('POST', '/api/quizzes', 'tok_teacher', {
-      teacherAssignmentId: 'asg_t1',
-      quizName: 'Quiz 1 — Trees & Heaps',
-      quizNumber: 1,
-      questionCount: 10,
-      quizDate: TEST_DATE,
-      totalMarks: 20,
-    });
-    assert.equal(createRes.status, 201);
-    const quizId = createRes.data.quiz.id;
-
-    // Quiz detail returns ALL 4 students together (Male + Female) with authoritative gender metadata
-    const detailRes = await h.api('GET', `/api/quizzes/${encodeURIComponent(quizId)}`, 'tok_teacher');
-    assert.equal(detailRes.status, 200);
-    assert.equal(detailRes.data.students.length, 4);
-    const byUid = new Map<string, any>(detailRes.data.students.map((r: any) => [r.studentUid, r]));
-    assert.equal(byUid.get('uid_male_cr')?.gender, 'male');
-    assert.equal(byUid.get('uid_boy_1')?.gender, 'male');
-    assert.equal(byUid.get('uid_female_gr')?.gender, 'female');
-    assert.equal(byUid.get('uid_girl_1')?.gender, 'female');
-
-    // Eligible Quiz Assistants include BOTH Male and Female students (including CR and GR)
-    const eligibleRes = await h.api(
-      'GET',
-      `/api/quizzes/${encodeURIComponent(quizId)}/eligible-assistants`,
-      'tok_teacher'
-    );
-    assert.equal(eligibleRes.status, 200);
-    assert.equal(eligibleRes.data.candidates.length, 4);
-    const candMap = new Map<string, any>(eligibleRes.data.candidates.map((c: any) => [c.studentUid, c]));
-    assert.equal(candMap.get('uid_female_gr')?.gender, 'female');
-    assert.equal(candMap.get('uid_female_gr')?.isGR, true);
-    assert.equal(candMap.get('uid_male_cr')?.gender, 'male');
-    assert.equal(candMap.get('uid_male_cr')?.isCR, true);
-    assert.equal(candMap.get('uid_girl_1')?.gender, 'female');
-    assert.equal(candMap.get('uid_boy_1')?.gender, 'male');
-
-    // Teacher can assign a Female GR as Quiz Assistant (no gender restriction)
-    const assignFemaleRes = await h.api(
-      'POST',
-      `/api/quizzes/${encodeURIComponent(quizId)}/assistant`,
-      'tok_teacher',
-      {
-        helperUid: 'uid_female_gr',
-        expiryHours: 12,
-      }
-    );
-    assert.equal(assignFemaleRes.status, 201);
-    assert.equal(assignFemaleRes.data.task.helperUid, 'uid_female_gr');
-    assert.equal(assignFemaleRes.data.task.helperGender, 'female');
-    assert.equal(assignFemaleRes.data.task.helperIsGR, true);
-
-    // Teacher can also replace with a Male student seamlessly
-    const assignMaleRes = await h.api(
-      'POST',
-      `/api/quizzes/${encodeURIComponent(quizId)}/assistant`,
-      'tok_teacher',
-      {
-        helperUid: 'uid_boy_1',
-        expiryHours: 12,
-        replaceExisting: true,
-      }
-    );
-    assert.equal(assignMaleRes.status, 201);
-    assert.equal(assignMaleRes.data.task.helperUid, 'uid_boy_1');
-    assert.equal(assignMaleRes.data.task.helperGender, 'male');
-    assert.equal(assignMaleRes.data.task.helperIsGR, false);
-  } finally {
-    await h.close();
-  }
 });
 
 // ===========================================================================
@@ -1347,7 +1014,6 @@ test('UI Contracts: dedicated GR Portal branding (no CR leakage for GR) and Teac
   assert.match(genderIconSrc, /text-pink-600/);
 
   assert.match(readSrc('src/components/teacher/TeacherStudentsView.tsx'), /StudentGenderIcon/);
-  assert.match(readSrc('src/components/teacher/TeacherQuizWorkspaceView.tsx'), /StudentGenderIcon/);
 
   const onlineSubSrc = readSrc('src/components/teacher/TeacherSubmissionsView.tsx');
   assert.match(onlineSubSrc, /StudentGenderIcon/);

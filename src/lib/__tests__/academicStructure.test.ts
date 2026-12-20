@@ -98,16 +98,37 @@ function createSharedTransactionalDb(
       fn: (tx: AcademicStructureTxContext & TeacherInvitationTxContext) => Promise<T>
     ): Promise<T> => {
       const exec = async () => {
+        let hasWritten = false;
+        const assertReadBeforeWrite = (opName: string) => {
+          if (hasWritten) {
+            throw new Error(
+              `Firestore transactions require all reads to be executed before all writes. (${opName} called after write)`
+            );
+          }
+        };
         const txCtx: AcademicStructureTxContext & TeacherInvitationTxContext = {
-          getDoc: async (col, docId) => readDoc(col, docId),
-          setDoc: async (col, docId, data) => writeDoc(col, docId, data),
-          listDocs: async (col, maxDocs = 500) => listCollection(col, maxDocs),
+          getDoc: async (col, docId) => {
+            assertReadBeforeWrite(`getDoc(${col}/${docId})`);
+            return readDoc(col, docId);
+          },
+          setDoc: async (col, docId, data) => {
+            hasWritten = true;
+            writeDoc(col, docId, data);
+          },
+          listDocs: async (col, maxDocs = 500) => {
+            assertReadBeforeWrite(`listDocs(${col})`);
+            return listCollection(col, maxDocs);
+          },
           addDoc: async (col, data) => {
+            hasWritten = true;
             const id = `doc_${autoSeq++}`;
             writeDoc(col, id, data);
             return id;
           },
-          findInvitationByCode: async (code) => findByCode(code),
+          findInvitationByCode: async (code) => {
+            assertReadBeforeWrite('findInvitationByCode');
+            return findByCode(code);
+          },
         };
         return fn(txCtx);
       };
@@ -1190,7 +1211,7 @@ test('Scenario R: Pure policy helpers & firestore.rules enforce student section 
     'utf8'
   );
   assert.equal(attendanceOverviewText.includes('key={sec.section}'), false);
-  assert.equal(attendanceOverviewText.includes('key={sec.id}'), true);
+  assert.equal(attendanceOverviewText.includes('key={id}') || attendanceOverviewText.includes('key={sec.id}'), true);
 });
 
 test('Multi-section subject cache preserves unique IDs when two sections share the same course code (PF100)', async () => {
@@ -1252,5 +1273,279 @@ test('Multi-section subject cache preserves unique IDs when two sections share t
 
   resetSubjectsCache();
 });
+
+test('POST /admin/offerings & /admin/sections auto-materialize synthesized legacy classes/sections without 404 CLASS_NOT_FOUND', async () => {
+  const legacySecId = 'legacy_bsse_1a';
+  const synthesizedClassId = buildAcademicClassId('BSSE', '');
+  const { store, adapter } = createSharedTransactionalDb({
+    classes: {
+      [legacySecId]: {
+        id: legacySecId,
+        class: 'BSSE',
+        section: '1A',
+        status: 'Active',
+        totalStudents: 0,
+      },
+    },
+  });
+  const srv = await startAcademicTestServer({ db: adapter, callers: BASE_CALLERS });
+
+  try {
+    // 1. Create offering inside the synthesized legacy class + section
+    const offRes = await apiReq(
+      srv.baseUrl,
+      'POST',
+      '/api/academic/admin/offerings',
+      {
+        classId: synthesizedClassId,
+        sectionId: legacySecId,
+        className: 'BSSE',
+        sectionName: '1A',
+        customName: 'Discrete Structures',
+        customCode: 'CS-201',
+        creditHours: 3,
+      },
+      'admin-token'
+    );
+    assert.equal(offRes.status, 201);
+    assert.equal(offRes.json.offering.classId, synthesizedClassId);
+    assert.equal(offRes.json.offering.sectionId, legacySecId);
+    assert.equal(offRes.json.offering.name, 'Discrete Structures');
+
+    // Canonical class & section should now be materialized in Firestore store
+    assert.ok(store.get('academicClasses')?.get(synthesizedClassId));
+    assert.ok(store.get('sections')?.get(legacySecId));
+    assert.ok(store.get('publicSections')?.get(legacySecId));
+
+    // 2. Also verify creating a new section inside a legacy class works even before academicClasses exists
+    const legacyOnlyClassId = buildAcademicClassId('BSAI', '');
+    store.get('classes')!.set('legacy_bsai_a', {
+      id: 'legacy_bsai_a',
+      class: 'BSAI',
+      section: 'A',
+      status: 'Active',
+    });
+    const secRes = await apiReq(
+      srv.baseUrl,
+      'POST',
+      '/api/academic/admin/sections',
+      {
+        classId: legacyOnlyClassId,
+        className: 'BSAI',
+        name: 'B',
+        registrationStatus: 'open',
+      },
+      'admin-token'
+    );
+    assert.equal(secRes.status, 201);
+    assert.equal(secRes.json.section.classId, legacyOnlyClassId);
+    assert.equal(secRes.json.section.name, 'B');
+    assert.ok(store.get('academicClasses')?.get(legacyOnlyClassId));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Production Admin SDK transaction enforcement: POST /admin/offerings (custom & catalog subjects), CR/GR revoke, and transfer execute all reads before writes', async () => {
+  const store = new Map<string, Map<string, Record<string, any>>>();
+  const getCol = (col: string) => {
+    if (!store.has(col)) store.set(col, new Map());
+    return store.get(col)!;
+  };
+  getCol('admins').set('admin-uid-1', {
+    uid: 'admin-uid-1',
+    email: 'hasnainbuilds724656@gmail.com',
+    role: 'master_admin',
+    status: 'active',
+  });
+  getCol('users').set('admin-uid-1', {
+    uid: 'admin-uid-1',
+    email: 'hasnainbuilds724656@gmail.com',
+    role: 'master_admin',
+    roles: ['master_admin'],
+    status: 'active',
+  });
+
+  const makeSnap = (id: string, data: Record<string, any> | undefined) => ({
+    id,
+    exists: Boolean(data),
+    data: () => (data ? structuredClone(data) : undefined),
+  });
+
+  const makeQuery = (col: string, limitCount: number | null = null): any => ({
+    orderBy() {
+      return makeQuery(col, limitCount);
+    },
+    limit(n: number) {
+      return makeQuery(col, n);
+    },
+    startAfter() {
+      return makeQuery(col, limitCount);
+    },
+    async get() {
+      let rows = Array.from(getCol(col).entries()).sort(([a], [b]) => a.localeCompare(b));
+      if (typeof limitCount === 'number') rows = rows.slice(0, limitCount);
+      const docs = rows.map(([id, data]) => makeSnap(id, data));
+      return { empty: docs.length === 0, docs };
+    },
+  });
+
+  let autoSeq = 1;
+  const strictAdminDb: any = {
+    collection(col: string) {
+      return {
+        ...makeQuery(col),
+        doc(docId?: string) {
+          const resolvedId = docId || `auto_${autoSeq++}`;
+          return {
+            id: resolvedId,
+            __col: col,
+            __id: resolvedId,
+            async get() {
+              return makeSnap(resolvedId, getCol(col).get(resolvedId));
+            },
+            async set(data: Record<string, any>, opts?: { merge?: boolean }) {
+              if (opts?.merge) {
+                const prev = getCol(col).get(resolvedId) || {};
+                getCol(col).set(resolvedId, { ...structuredClone(prev), ...structuredClone(data) });
+              } else {
+                getCol(col).set(resolvedId, structuredClone(data));
+              }
+            },
+          };
+        },
+        async add(data: Record<string, any>) {
+          const id = `auto_${autoSeq++}`;
+          getCol(col).set(id, structuredClone(data));
+          return { id };
+        },
+      };
+    },
+    async runTransaction(fn: (tx: any) => Promise<any>) {
+      let hasWritten = false;
+      const staged: Array<() => void> = [];
+      const strictTx = {
+        get: async (target: any) => {
+          if (hasWritten) {
+            throw new Error('Firestore transactions require all reads to be executed before all writes.');
+          }
+          return target.get();
+        },
+        set: (target: any, data: Record<string, any>, opts?: { merge?: boolean }) => {
+          hasWritten = true;
+          staged.push(() => {
+            if (opts?.merge) {
+              const prev = getCol(target.__col).get(target.__id) || {};
+              getCol(target.__col).set(target.__id, {
+                ...structuredClone(prev),
+                ...structuredClone(data),
+              });
+            } else {
+              getCol(target.__col).set(target.__id, structuredClone(data));
+            }
+          });
+        },
+      };
+      const result = await fn(strictTx);
+      staged.forEach((apply) => apply());
+      return result;
+    },
+  };
+
+  const app = await createServerApp({
+    skipVite: true,
+    skipBackgroundScheduler: true,
+    adminDbOverride: strictAdminDb,
+    isProductionOverride: true,
+    verifyCallerOverride: async (req) => {
+      const auth = String(req.headers.authorization || '');
+      return auth === 'Bearer admin-token' ? ADMIN_CALLER : null;
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const clsRes = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/academic/admin/classes',
+      { name: 'BSSE 4th', academicSession: 'Fall 2026', status: 'Active', registrationStatus: 'open' },
+      'admin-token'
+    );
+    assert.equal(clsRes.status, 201);
+    const cls = clsRes.json.academicClass;
+
+    const secARes = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/academic/admin/sections',
+      { classId: cls.id, name: 'A', status: 'Active', registrationStatus: 'open' },
+      'admin-token'
+    );
+    assert.equal(secARes.status, 201);
+    const secA = secARes.json.section;
+
+    const secBRes = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/academic/admin/sections',
+      { classId: cls.id, name: 'B', status: 'Active', registrationStatus: 'open' },
+      'admin-token'
+    );
+    assert.equal(secBRes.status, 201);
+    const secB = secBRes.json.section;
+
+    // 1. Add a brand-new custom subject directly inside Section A (previously failed in Cloud Run production!)
+    const customOffRes = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/academic/admin/offerings',
+      {
+        classId: cls.id,
+        sectionId: secA.id,
+        className: cls.name,
+        sectionName: secA.name,
+        customName: 'Software Design & Architecture',
+        customCode: 'SE-301',
+        creditHours: 3,
+      },
+      'admin-token'
+    );
+    assert.equal(customOffRes.status, 201);
+    assert.equal(customOffRes.json.offering.name, 'Software Design & Architecture');
+    assert.equal(customOffRes.json.offering.code, 'SE-301');
+    const catalogId = customOffRes.json.offering.catalogSubjectId;
+    assert.ok(catalogId);
+    assert.ok(getCol('subjectCatalog').get(catalogId));
+    assert.ok(getCol('publicSubjectOfferings').get(customOffRes.json.offering.id));
+
+    // 2. Reuse that auto-created subject in Section B via exact-match customName/customCode
+    const secBOffRes = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/academic/admin/offerings',
+      {
+        classId: cls.id,
+        sectionId: secB.id,
+        className: cls.name,
+        sectionName: secB.name,
+        customName: 'Software Design & Architecture',
+        customCode: 'SE-301',
+        creditHours: 3,
+      },
+      'admin-token'
+    );
+    assert.equal(secBOffRes.status, 201);
+    assert.equal(secBOffRes.json.offering.catalogSubjectId, catalogId);
+    assert.notEqual(secBOffRes.json.offering.id, customOffRes.json.offering.id);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 
 

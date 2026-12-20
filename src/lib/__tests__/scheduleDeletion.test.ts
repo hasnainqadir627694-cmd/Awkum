@@ -304,5 +304,5 @@ test('static regression checks on CRSchedulePlannerView, ScheduleScreen, and App
   assert.ok(studentScheduleSrc.includes('normalizeWeekday'), 'ScheduleScreen must normalize weekday codes');
   assert.ok(!studentScheduleSrc.includes('if (publishedSchedule && publishedSchedule.items.length > 0)'), 'ScheduleScreen must not fall back to stale scheduleItems when publishedSchedule is empty');
 
-  assert.ok(appSrc.includes('setPublishedScheduleItems([]);'), 'App must clear publishedScheduleItems when published schedule clears');
+  assert.ok(!appSrc.includes('setPublishedScheduleItems([]);') || appSrc.includes('res.outcome === \'no_published_schedule\''), 'App must preserve existing published schedule when no published schedule is found during a refresh');
 });

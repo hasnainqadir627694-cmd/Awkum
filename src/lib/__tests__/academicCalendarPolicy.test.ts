@@ -1052,7 +1052,7 @@ test('Case 19: API RBAC — Only Master Admin may write calendar settings/events
   const nowMs = new Date('2026-10-10T10:00:00+05:00').getTime();
   const { db } = createInMemoryDb({
     users: {
-      'admin-1': { uid: 'admin-1', email: 'admin@awkum.edu.pk', role: 'master_admin', roles: ['master_admin'], status: 'active' },
+      'admin-1': { uid: 'admin-1', email: 'hasnainbuilds724656@gmail.com', role: 'master_admin', roles: ['master_admin'], status: 'active' },
       'cr-1': { uid: 'cr-1', email: 'cr@awkum.edu.pk', role: 'student', roles: ['student', 'cr'], isCR: true, crStatus: 'active', status: 'active' },
       'teacher-1': { uid: 'teacher-1', email: 'teacher@awkum.edu.pk', role: 'teacher', roles: ['teacher'], teacherStatus: 'active', status: 'active' },
       'student-1': { uid: 'student-1', email: 'student@awkum.edu.pk', role: 'student', roles: ['student'], status: 'active' },
@@ -1070,7 +1070,7 @@ test('Case 19: API RBAC — Only Master Admin may write calendar settings/events
     db,
     nowMs: () => nowMs,
     tokens: {
-      adminTok: { uid: 'admin-1', email: 'admin@awkum.edu.pk' },
+      adminTok: { uid: 'admin-1', email: 'hasnainbuilds724656@gmail.com' },
       crTok: { uid: 'cr-1', email: 'cr@awkum.edu.pk' },
       teacherTok: { uid: 'teacher-1', email: 'teacher@awkum.edu.pk' },
       studentTok: { uid: 'student-1', email: 'student@awkum.edu.pk' },
@@ -1193,7 +1193,7 @@ test('Case 20: API GET /api/academic/calendar supports filtering and cursor pagi
   const nowMs = new Date('2026-10-10T10:00:00+05:00').getTime();
   const { db } = createInMemoryDb({
     users: {
-      'admin-1': { uid: 'admin-1', email: 'admin@awkum.edu.pk', role: 'master_admin', status: 'active' },
+      'admin-1': { uid: 'admin-1', email: 'hasnainbuilds724656@gmail.com', role: 'master_admin', status: 'active' },
     },
     academicCalendar: {
       e1: { id: 'e1', title: 'Holiday 1', type: 'holiday', startDate: '2026-10-12', endDate: '2026-10-12', scope: 'institution', status: 'active' },
@@ -1205,7 +1205,7 @@ test('Case 20: API GET /api/academic/calendar supports filtering and cursor pagi
   const srv = await startTestServer({
     db,
     nowMs: () => nowMs,
-    tokens: { adminTok: { uid: 'admin-1', email: 'admin@awkum.edu.pk' } },
+    tokens: { adminTok: { uid: 'admin-1', email: 'hasnainbuilds724656@gmail.com' } },
   });
 
   try {

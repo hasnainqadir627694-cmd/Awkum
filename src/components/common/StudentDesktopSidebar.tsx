@@ -10,8 +10,8 @@ import {
   Shield,
   ShieldCheck,
   ChevronRight,
-  Megaphone,
-  MessageSquare,
+  Activity,
+  Code2,
 } from 'lucide-react';
 import { AwkumEmblem } from './AwkumLogo';
 import { StudentProfile } from '../../data/portalData';
@@ -28,24 +28,19 @@ interface StudentDesktopSidebarProps {
   onChangeTab: (tab: TabType) => void;
   student: StudentProfile;
   viewer?: AdminUser | null;
-  unreadAnnouncementsCount?: number;
   pendingAssignmentsCount: number;
-  showAllAnnouncements?: boolean;
-  onOpenAllAnnouncements?: () => void;
-  showCoordinationHub?: boolean;
-  onOpenCoordinationHub?: () => void;
   showProfile: boolean;
   onOpenProfile: () => void;
   isCR?: boolean;
   isGR?: boolean;
   assignedClass?: string;
   onOpenCRPanel?: () => void;
-  activeQuizTasksCount?: number;
-  showManageQuiz?: boolean;
-  onOpenManageQuiz?: () => void;
   activeAssistantTask?: AttendanceAssistantTaskDoc | null;
   showAttendanceAssistant?: boolean;
   onOpenAttendanceAssistant?: () => void;
+  showAboutDeveloper?: boolean;
+  onOpenAboutDeveloper?: () => void;
+  onOpenFirestoreDiagnostics?: () => void;
   onLogout: () => void;
 }
 
@@ -54,24 +49,19 @@ export const StudentDesktopSidebar: React.FC<StudentDesktopSidebarProps> = ({
   onChangeTab,
   student,
   viewer,
-  unreadAnnouncementsCount = 0,
   pendingAssignmentsCount,
-  showAllAnnouncements = false,
-  onOpenAllAnnouncements,
-  showCoordinationHub = false,
-  onOpenCoordinationHub,
   showProfile,
   onOpenProfile,
   isCR = false,
   isGR = false,
   assignedClass,
   onOpenCRPanel,
-  activeQuizTasksCount = 0,
-  showManageQuiz = false,
-  onOpenManageQuiz,
   activeAssistantTask = null,
   showAttendanceAssistant = false,
   onOpenAttendanceAssistant,
+  showAboutDeveloper = false,
+  onOpenAboutDeveloper,
+  onOpenFirestoreDiagnostics,
   onLogout,
 }) => {
   const hasRepAccess = Boolean(isCR || isGR);
@@ -128,7 +118,7 @@ export const StudentDesktopSidebar: React.FC<StudentDesktopSidebarProps> = ({
       : 'Student';
 
   return (
-    <aside className="w-68 xl:w-72 shrink-0 bg-[#FFFDF9] border-r border-[#E6D8C7] flex flex-col h-screen sticky top-0 select-none z-30 shadow-2xs">
+    <aside className="w-60 lg:w-68 xl:w-72 shrink-0 bg-[#FFFDF9] border-r border-[#E6D8C7] flex flex-col h-screen sticky top-0 select-none z-30 shadow-2xs">
       {/* Brand Header */}
       <div className="p-5 border-b border-[#E6D8C7] bg-[#F8F0E5]/70">
         <div className="flex items-center gap-3">
@@ -227,10 +217,8 @@ export const StudentDesktopSidebar: React.FC<StudentDesktopSidebarProps> = ({
         {navItems.map((item) => {
           const Icon = item.icon;
           const isActive =
-            !showAllAnnouncements &&
-            !showCoordinationHub &&
             !showProfile &&
-            !showManageQuiz &&
+            !showAboutDeveloper &&
             !showAttendanceAssistant &&
             activeTab === item.id;
 
@@ -279,45 +267,6 @@ export const StudentDesktopSidebar: React.FC<StudentDesktopSidebarProps> = ({
             </button>
           );
         })}
-
-        {activeQuizTasksCount > 0 && onOpenManageQuiz && (
-          <button
-            type="button"
-            onClick={onOpenManageQuiz}
-            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-left transition-all cursor-pointer border ${
-              showManageQuiz
-                ? 'bg-[#493222] text-[#FFF9F1] border-[#493222] font-bold shadow-xs'
-                : 'bg-amber-50 hover:bg-amber-100 text-[#38271C] border-amber-300 font-bold'
-            }`}
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <ClipboardCheck
-                className={`w-4 h-4 shrink-0 ${
-                  showManageQuiz ? 'text-amber-300' : 'text-[#493222]'
-                }`}
-              />
-              <div className="flex flex-col min-w-0 leading-tight">
-                <span className={`text-xs truncate ${showManageQuiz ? 'text-[#FFF9F1]' : 'text-[#38271C]'}`}>
-                  Manage Quiz
-                </span>
-                <span
-                  className={`text-[10px] truncate ${
-                    showManageQuiz ? 'text-[#E6D8C7]' : 'text-[#806A56]'
-                  }`}
-                >
-                  Temporary Marks Entry
-                </span>
-              </div>
-            </div>
-            <span
-              className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full shrink-0 ${
-                showManageQuiz ? 'bg-amber-300 text-[#38271C]' : 'bg-[#493222] text-[#FFF9F1]'
-              }`}
-            >
-              {activeQuizTasksCount}
-            </span>
-          </button>
-        )}
 
         {activeAssistantTask &&
           isAttendanceAssistantTaskEffectivelyActive(activeAssistantTask) &&
@@ -369,88 +318,8 @@ export const StudentDesktopSidebar: React.FC<StudentDesktopSidebarProps> = ({
 
         <div className="pt-2 space-y-1">
           <span className="px-3 text-[10px] font-extrabold uppercase tracking-wider text-[#806A56] block mb-1">
-            Communication &amp; Account
+            Account &amp; Profile
           </span>
-
-          {/* All Announcements Broadsheet */}
-          {onOpenAllAnnouncements && (
-            <button
-              type="button"
-              onClick={onOpenAllAnnouncements}
-              className={`w-full min-h-[44px] flex items-center justify-between px-3 py-2.5 rounded-xl text-left transition-all cursor-pointer group ${
-                showAllAnnouncements
-                  ? 'bg-[#493222] text-[#FFF9F1] font-bold shadow-xs'
-                  : 'bg-[#F8F0E5]/80 text-[#38271C] hover:bg-[#EFE3D3] border border-[#E6D8C7]/80 font-semibold'
-              }`}
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <Megaphone
-                  className={`w-4 h-4 shrink-0 transition-transform ${
-                    showAllAnnouncements
-                      ? 'text-[#FFF9F1] stroke-[2.2]'
-                      : 'text-[#493222] stroke-[2]'
-                  }`}
-                />
-                <div className="flex flex-col min-w-0 leading-tight">
-                  <span className={`text-xs truncate ${showAllAnnouncements ? 'text-[#FFF9F1]' : 'text-[#38271C]'}`}>
-                    All Announcements
-                  </span>
-                  <span
-                    className={`text-[10px] truncate ${
-                      showAllAnnouncements ? 'text-[#E6D8C7]' : 'text-[#806A56]'
-                    }`}
-                  >
-                    CR/GR, Teachers &amp; Admin
-                  </span>
-                </div>
-              </div>
-
-              {unreadAnnouncementsCount > 0 && (
-                <span
-                  className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full shrink-0 tabular-nums ${
-                    showAllAnnouncements ? 'bg-white text-[#C84B31]' : 'bg-[#C84B31] text-white'
-                  }`}
-                >
-                  {unreadAnnouncementsCount}
-                </span>
-              )}
-            </button>
-          )}
-
-          {/* Coordination Hub & Q&A */}
-          {onOpenCoordinationHub && (
-            <button
-              type="button"
-              onClick={onOpenCoordinationHub}
-              className={`w-full min-h-[44px] flex items-center justify-between px-3 py-2.5 rounded-xl text-left transition-all cursor-pointer group ${
-                showCoordinationHub
-                  ? 'bg-[#493222] text-[#FFF9F1] font-bold shadow-xs'
-                  : 'text-[#493222] hover:bg-[#F8F0E5] font-medium'
-              }`}
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <MessageSquare
-                  className={`w-4 h-4 shrink-0 transition-transform ${
-                    showCoordinationHub
-                      ? 'text-[#FFF9F1] stroke-[2.2]'
-                      : 'text-[#806A56] group-hover:text-[#493222] stroke-[1.8]'
-                  }`}
-                />
-                <div className="flex flex-col min-w-0 leading-tight">
-                  <span className={`text-xs truncate ${showCoordinationHub ? 'text-[#FFF9F1]' : 'text-[#38271C]'}`}>
-                    Coordination Hub
-                  </span>
-                  <span
-                    className={`text-[10px] truncate ${
-                      showCoordinationHub ? 'text-[#E6D8C7]' : 'text-[#806A56]'
-                    }`}
-                  >
-                    Class Q&amp;A &amp; Updates
-                  </span>
-                </div>
-              </div>
-            </button>
-          )}
 
           {/* Student Profile / Settings */}
           <button
@@ -484,6 +353,43 @@ export const StudentDesktopSidebar: React.FC<StudentDesktopSidebarProps> = ({
               </div>
             </div>
           </button>
+
+          {/* About Developer */}
+          {onOpenAboutDeveloper && (
+            <button
+              type="button"
+              onClick={onOpenAboutDeveloper}
+              className={`w-full min-h-[44px] flex items-center justify-between px-3 py-2.5 rounded-xl text-left transition-all cursor-pointer group ${
+                showAboutDeveloper
+                  ? 'bg-[#493222] text-[#FFF9F1] font-bold shadow-xs'
+                  : 'text-[#493222] hover:bg-[#F8F0E5] font-medium'
+              }`}
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <Code2
+                  className={`w-4 h-4 shrink-0 transition-transform ${
+                    showAboutDeveloper
+                      ? 'text-[#FFF9F1] stroke-[2.2]'
+                      : 'text-[#806A56] group-hover:text-[#493222] stroke-[1.8]'
+                  }`}
+                />
+                <div className="flex flex-col min-w-0 leading-tight">
+                  <span
+                    className={`text-xs truncate ${showAboutDeveloper ? 'text-[#FFF9F1]' : 'text-[#38271C]'}`}
+                  >
+                    About Developer
+                  </span>
+                  <span
+                    className={`text-[10px] truncate ${
+                      showAboutDeveloper ? 'text-[#E6D8C7]' : 'text-[#806A56]'
+                    }`}
+                  >
+                    Creator &amp; Portfolio
+                  </span>
+                </div>
+              </div>
+            </button>
+          )}
         </div>
       </div>
 
@@ -493,6 +399,17 @@ export const StudentDesktopSidebar: React.FC<StudentDesktopSidebarProps> = ({
           <span className="font-semibold text-[#38271C] block">Abdul Wali Khan University</span>
           <span>Garden Campus, Mardan · KP</span>
         </div>
+
+        {onOpenFirestoreDiagnostics && (
+          <button
+            type="button"
+            onClick={onOpenFirestoreDiagnostics}
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-[#38271C] bg-[#FFF9F1] hover:bg-[#EFE3D3] rounded-xl border border-[#E6D8C7] transition-colors cursor-pointer"
+          >
+            <Activity className="w-3.5 h-3.5 text-[#493222]" />
+            <span>Firestore Diagnostics</span>
+          </button>
+        )}
 
         <button
           type="button"

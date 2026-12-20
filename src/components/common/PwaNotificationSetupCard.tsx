@@ -14,7 +14,6 @@ import {
   CheckCircle2,
   Download,
   Loader2,
-  Megaphone,
   CalendarX2,
   ClipboardList,
   Award,
@@ -24,14 +23,17 @@ import {
   MoreVertical,
   AlertCircle,
   Smartphone,
+  Monitor,
   Send,
   RefreshCw,
   ChevronDown,
   ChevronUp,
   HelpCircle,
+  WifiOff,
 } from 'lucide-react';
 import type { PwaNotificationPreferences } from '../../data/adminData';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
+import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 import {
   canTriggerSelfTestPush,
   DEFAULT_PWA_NOTIFICATION_PREFS,
@@ -83,12 +85,6 @@ const CATEGORY_OPTIONS: Array<{
     icon: CalendarX2,
   },
   {
-    key: 'announcements',
-    label: 'Live Announcements',
-    description: 'Updates from CR/GR, Teachers, and Master Admin',
-    icon: Megaphone,
-  },
-  {
     key: 'assignments',
     label: 'New Assignments',
     description: 'Online & physical tasks published by faculty',
@@ -97,7 +93,7 @@ const CATEGORY_OPTIONS: Array<{
   {
     key: 'marks',
     label: 'Published Marks & Results',
-    description: 'Assignment grades, physical marks, and quiz results',
+    description: 'Assignment grades and physical marks',
     icon: Award,
   },
   {
@@ -145,7 +141,9 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
   assignedClass,
   compact = false,
 }) => {
-  const { isInstallable, isInstalled, isIOS, isAndroid, install } = usePWAInstall();
+  const { isInstallable, isInstalled, isIOS, isAndroid, isDesktop, desktopPlatform, install } =
+    usePWAInstall();
+  const isOnline = useOnlineStatus();
   const [isInstalling, setIsInstalling] = useState(false);
   const [showManualInstallGuide, setShowManualInstallGuide] = useState(false);
   const [showTroubleshooting, setShowTroubleshooting] = useState(false);
@@ -161,18 +159,44 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
   const [isBusy, setIsBusy] = useState(false);
   const [isSendingTest, setIsSendingTest] = useState(false);
   const [testResult, setTestResult] = useState<SelfTestPushResult | null>(null);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
 
-  const refreshDiagnostics = useCallback(async () => {
+  const refreshDiagnostics = useCallback(async (force = false) => {
     setIsCheckingStatus(true);
     try {
-      const next = await inspectPushSubscriptionLifecycle({ verifyWithServer: true });
+      const next = await inspectPushSubscriptionLifecycle({ verifyWithServer: true, force });
       setDiagnostics(next);
       setPermission(next.permission);
+      if (next.status === 'offline_paused') {
+        setFeedback((prev) => (prev?.type === 'error' ? null : prev));
+      }
     } finally {
       setIsCheckingStatus(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!isOnline) {
+      setFeedback((prev) => (prev?.type === 'error' ? null : prev));
+      setDiagnostics((prev) =>
+        prev.permission === 'granted' && prev.supported
+          ? {
+              ...prev,
+              status: 'offline_paused',
+              statusLabel: getPushSubscriptionStatusLabel('offline_paused'),
+              serverSynced: false,
+              error: undefined,
+              errorCode: undefined,
+              failureStage: undefined,
+              httpStatus: undefined,
+              retryAfterSeconds: undefined,
+            }
+          : prev
+      );
+      return;
+    }
+    void refreshDiagnostics(false);
+  }, [isOnline, refreshDiagnostics]);
 
   useEffect(() => {
     let active = true;
@@ -180,14 +204,44 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
     loadPwaNotificationPreferences(uid).then((loaded) => {
       if (active) setPrefs(loaded);
     });
-    void refreshDiagnostics();
+    void refreshDiagnostics(false);
 
     const handleSync = (evt: Event) => {
-      const custom = evt as CustomEvent<{ uid?: string; prefs?: PwaNotificationPreferences }>;
-      if (custom.detail?.prefs && (!uid || custom.detail.uid === uid)) {
-        setPrefs(custom.detail.prefs);
+      const custom = evt as CustomEvent<{
+        uid?: string;
+        prefs?: PwaNotificationPreferences;
+        pushSubscribed?: boolean;
+        skipServerCheck?: boolean;
+      }>;
+      const detail = custom.detail;
+      if (detail?.uid && uid && detail.uid !== uid) return;
+
+      if (detail?.prefs) {
+        setPrefs(detail.prefs);
       }
-      void refreshDiagnostics();
+      if (detail?.pushSubscribed === true) {
+        setPermission('granted');
+        setDiagnostics((prev) => ({
+          ...prev,
+          status: 'active_synced',
+          statusLabel: getPushSubscriptionStatusLabel('active_synced'),
+          supported: true,
+          permission: 'granted',
+          swReady: true,
+          hasBrowserSubscription: true,
+          serverSynced: true,
+          activeDeviceCount: Math.max(1, prev.activeDeviceCount),
+          error: undefined,
+          errorCode: undefined,
+          failureStage: undefined,
+          httpStatus: undefined,
+        }));
+        return;
+      }
+      if (detail?.skipServerCheck) {
+        return;
+      }
+      void refreshDiagnostics(false);
     };
     window.addEventListener('classhub_pwa_prefs_changed', handleSync);
     return () => {
@@ -226,6 +280,7 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
       errorCode: undefined,
       failureStage: undefined,
       httpStatus: undefined,
+      retryAfterSeconds: undefined,
     }));
     try {
       const res = await enablePwaDeviceNotifications({
@@ -258,25 +313,35 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
           errorCode: undefined,
           failureStage: undefined,
           httpStatus: undefined,
+          retryAfterSeconds: undefined,
         }));
         setFeedback({
           type: 'success',
           text: 'Operating-system push notifications are active and synchronized for this device.',
         });
-        setIsCheckingStatus(true);
-        try {
-          const verified = await inspectPushSubscriptionLifecycle({ verifyWithServer: true });
-          if (verified.status === 'active_synced') {
-            setDiagnostics(verified);
-            setPermission(verified.permission);
-          }
-        } finally {
-          setIsCheckingStatus(false);
-        }
+      } else if (res.pushStatus === 'offline_paused') {
+        setPrefs((prev) => ({ ...prev, enabled: true }));
+        setDiagnostics((prev) => ({
+          ...prev,
+          status: 'offline_paused',
+          statusLabel: getPushSubscriptionStatusLabel('offline_paused'),
+          permission: res.permission,
+          serverSynced: false,
+          error: undefined,
+          errorCode: undefined,
+          failureStage: undefined,
+          httpStatus: undefined,
+          retryAfterSeconds: undefined,
+        }));
+        setFeedback({
+          type: 'info',
+          text: 'Notification sync is paused while offline and will resume automatically with missed alerts once you are back online.',
+        });
       } else {
         const errDetail = [
           res.errorCode,
           typeof res.httpStatus === 'number' ? `HTTP ${res.httpStatus}` : null,
+          typeof res.retryAfterSeconds === 'number' ? `Retry in ${res.retryAfterSeconds}s` : null,
         ]
           .filter(Boolean)
           .join(' · ');
@@ -292,6 +357,7 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
           error: baseMsg,
           errorCode: res.errorCode,
           httpStatus: res.httpStatus,
+          retryAfterSeconds: res.retryAfterSeconds,
         }));
         setFeedback({
           type: 'error',
@@ -350,19 +416,23 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
     }
   };
 
+  const isOfflinePaused = diagnostics.status === 'offline_paused' || (!isOnline && permission === 'granted');
   const notificationsActive =
-    diagnostics.status === 'active_synced' && permission === 'granted' && prefs.enabled;
+    diagnostics.status === 'active_synced' && permission === 'granted' && prefs.enabled && !isOfflinePaused;
   const needsSyncRepair =
+    !isOfflinePaused &&
     permission === 'granted' &&
     (diagnostics.status === 'granted_no_subscription' || diagnostics.status === 'sync_failed');
-  const canSendTestPush = canTriggerSelfTestPush(diagnostics, prefs);
+  const canSendTestPush = !isOfflinePaused && canTriggerSelfTestPush(diagnostics, prefs);
 
   const statusToneClass =
-    diagnostics.status === 'active_synced' && prefs.enabled
-      ? 'bg-[#EAF2E9] text-[#2F4F2E] border-[#C5DEC3]'
-      : diagnostics.status === 'permission_denied' || diagnostics.status === 'sync_failed'
-        ? 'bg-[#FDE8E4] text-[#C84B31] border-[#F5C2B8]'
-        : 'bg-[#F8F0E5] text-[#6A5645] border-[#E6D8C7]';
+    isOfflinePaused
+      ? 'bg-[#F8F0E5] text-[#6A5645] border-[#D8C7B4]'
+      : diagnostics.status === 'active_synced' && prefs.enabled
+        ? 'bg-[#EAF2E9] text-[#2F4F2E] border-[#C5DEC3]'
+        : diagnostics.status === 'permission_denied' || diagnostics.status === 'sync_failed'
+          ? 'bg-[#FDE8E4] text-[#C84B31] border-[#F5C2B8]'
+          : 'bg-[#F8F0E5] text-[#6A5645] border-[#E6D8C7]';
 
   return (
     <section
@@ -375,14 +445,14 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-[#EFE3D3]">
         <div className="flex items-start gap-3">
           <div className="w-10 h-10 rounded-2xl bg-[#F8F0E5] border border-[#E6D8C7] flex items-center justify-center shrink-0 text-[#493222]">
-            <Smartphone className="w-5 h-5" />
+            {isDesktop ? <Monitor className="w-5 h-5" /> : <Smartphone className="w-5 h-5" />}
           </div>
           <div>
             <h3 className="font-serif text-base font-bold text-[#38271C]">
-              App Installation &amp; Phone Push Alerts
+              App Installation &amp; Device Push Alerts
             </h3>
             <p className="text-xs text-[#7A6452] mt-0.5 leading-relaxed">
-              Standard Web Push delivers OS notifications on Android Chrome and desktop browsers whenever your device is online, even when the tab is closed.
+              Standard Web Push delivers OS notifications on Android Chrome and desktop browsers (Windows, macOS, Linux) whenever your device is online, even when the tab or app window is closed.
             </p>
           </div>
         </div>
@@ -416,13 +486,21 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
       {!isInstalled && showManualInstallGuide && (
         <div className="p-3.5 bg-[#F8F0E5] border border-[#E6D8C7] rounded-2xl text-xs text-[#38271C] space-y-1.5">
           <div className="font-bold flex items-center gap-1.5 text-[#493222]">
-            {isIOS ? <Share className="w-4 h-4" /> : <MoreVertical className="w-4 h-4" />}
+            {isIOS ? (
+              <Share className="w-4 h-4" />
+            ) : isAndroid ? (
+              <MoreVertical className="w-4 h-4" />
+            ) : (
+              <Monitor className="w-4 h-4" />
+            )}
             <span>
               {isIOS
                 ? 'Install on iPhone / iPad (Safari)'
                 : isAndroid
                   ? 'Optional: Add to Home Screen on Android (Chrome)'
-                  : 'Install from Browser Menu'}
+                  : desktopPlatform === 'mac'
+                    ? 'Install on Mac Laptop / Desktop (Chrome, Edge or Safari)'
+                    : 'Install on PC / Laptop (Chrome or Edge)'}
             </span>
           </div>
           {isIOS ? (
@@ -431,11 +509,28 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
               <li>Choose <strong>Add to Home Screen</strong>, then tap <strong>Add</strong>.</li>
               <li>Open the installed app to enable push notifications.</li>
             </ol>
-          ) : (
+          ) : isAndroid ? (
             <ol className="list-decimal pl-4 space-y-1 text-[#6A5645]">
-              <li>Open your browser menu (three dots or address bar install icon).</li>
+              <li>Open your browser menu (three dots).</li>
               <li>Select <strong>Install app</strong> or <strong>Add to Home screen</strong>.</li>
               <li>On Android Chrome, OS push notifications work in normal browser tabs too—installing is optional.</li>
+            </ol>
+          ) : (
+            <ol className="list-decimal pl-4 space-y-1 text-[#6A5645]">
+              <li>
+                In <strong>Chrome</strong> or <strong>Edge</strong>, click the{' '}
+                <strong>Install AWKUM ClassHub</strong> icon in the address bar (or Menu →{' '}
+                <strong>Cast, save, and share</strong> / <strong>Apps</strong> →{' '}
+                <strong>Install</strong>).
+              </li>
+              {desktopPlatform === 'mac' && (
+                <li>
+                  In <strong>macOS Safari</strong>, click <strong>File → Add to Dock</strong>.
+                </li>
+              )}
+              <li>
+                Once installed, open AWKUM ClassHub from your Desktop, Start Menu, or Dock—offline access works automatically.
+              </li>
             </ol>
           )}
         </div>
@@ -447,11 +542,15 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
           className={`p-3 rounded-xl text-xs font-medium flex items-center gap-2 border ${
             feedback.type === 'success'
               ? 'bg-[#EAF2E9] border-[#C5DEC3] text-[#2F4F2E]'
-              : 'bg-[#FDE8E4] border-[#F5C2B8] text-[#C84B31]'
+              : feedback.type === 'info'
+                ? 'bg-[#F8F0E5] border-[#D8C7B4] text-[#493222]'
+                : 'bg-[#FDE8E4] border-[#F5C2B8] text-[#C84B31]'
           }`}
         >
           {feedback.type === 'success' ? (
             <CheckCircle2 className="w-4 h-4 shrink-0" />
+          ) : feedback.type === 'info' ? (
+            <WifiOff className="w-4 h-4 shrink-0" />
           ) : (
             <AlertCircle className="w-4 h-4 shrink-0" />
           )}
@@ -470,7 +569,13 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
                   : 'bg-[#EFE3D3] text-[#6A5645]'
               }`}
             >
-              {notificationsActive ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
+              {isOfflinePaused ? (
+                <WifiOff className="w-4 h-4" />
+              ) : notificationsActive ? (
+                <Bell className="w-4 h-4" />
+              ) : (
+                <BellOff className="w-4 h-4" />
+              )}
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-2">
@@ -480,26 +585,40 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
                 >
                   {isCheckingStatus && <Loader2 className="w-3 h-3 animate-spin" />}
                   <span>
-                    {diagnostics.status === 'active_synced' && !prefs.enabled
-                      ? 'Paused on this device'
-                      : diagnostics.statusLabel}
+                    {isOfflinePaused
+                      ? getPushSubscriptionStatusLabel('offline_paused')
+                      : diagnostics.status === 'active_synced' && !prefs.enabled
+                        ? 'Paused on this device'
+                        : diagnostics.statusLabel}
                   </span>
                 </span>
               </div>
               <p className="text-[11px] text-[#7A6452] mt-1 leading-relaxed">
-                {diagnostics.error ? (
+                {isOfflinePaused ? (
+                  'Notifications are paused while your device is offline. Once internet connectivity returns, synchronization will resume and any unread alerts from the last 24 hours will be delivered automatically.'
+                ) : diagnostics.error ? (
                   <>
                     <span>{diagnostics.error}</span>
-                    {(diagnostics.errorCode || diagnostics.httpStatus) && (
+                    {(diagnostics.errorCode || diagnostics.httpStatus || diagnostics.retryAfterSeconds) && (
                       <span className="ml-1.5 font-mono text-[10px] font-bold text-[#9E3520]">
-                        [{[diagnostics.errorCode, diagnostics.httpStatus ? `HTTP ${diagnostics.httpStatus}` : null].filter(Boolean).join(' · ')}]
+                        [
+                        {[
+                          diagnostics.errorCode,
+                          diagnostics.httpStatus ? `HTTP ${diagnostics.httpStatus}` : null,
+                          typeof diagnostics.retryAfterSeconds === 'number'
+                            ? `Retry in ${diagnostics.retryAfterSeconds}s`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                        ]
                       </span>
                     )}
                   </>
                 ) : notificationsActive ? (
                   `Active on this device${diagnostics.activeDeviceCount > 1 ? ` (${diagnostics.activeDeviceCount} registered devices on your account)` : ''}. Close the tab (do not force-stop Chrome) to receive background OS notifications.`
                 ) : (
-                  'Allow browser notifications to register this device for operating-system push alerts for schedules, 30m class reminders, cancellations, announcements, assignments, marks, and attendance.'
+                  'Allow browser notifications to register this device for operating-system push alerts for schedules, 30m class reminders, cancellations, assignments, marks, and attendance.'
                 )}
               </p>
             </div>
@@ -508,9 +627,9 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              disabled={isBusy || diagnostics.status === 'unsupported'}
+              disabled={isBusy || isOfflinePaused || diagnostics.status === 'unsupported'}
               onClick={handleToggleMasterNotifications}
-              className={`min-h-[44px] px-4 py-2 rounded-xl text-xs font-bold transition-colors shrink-0 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 ${
+              className={`min-h-[44px] px-4 py-2 rounded-xl text-xs font-bold transition-colors shrink-0 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                 notificationsActive
                   ? 'bg-[#EFE3D3] hover:bg-[#E5D3BE] text-[#38271C] border border-[#D8C7B4]'
                   : 'bg-[#668064] hover:bg-[#526950] text-white'
@@ -518,6 +637,8 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
             >
               {isBusy ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
+              ) : isOfflinePaused ? (
+                <WifiOff className="w-4 h-4" />
               ) : notificationsActive ? (
                 <BellOff className="w-4 h-4" />
               ) : needsSyncRepair ? (
@@ -526,11 +647,13 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
                 <Bell className="w-4 h-4" />
               )}
               <span>
-                {notificationsActive
-                  ? 'Pause Alerts'
-                  : needsSyncRepair
-                    ? 'Sync Subscription'
-                    : 'Allow Notifications'}
+                {isOfflinePaused
+                  ? 'Paused Offline'
+                  : notificationsActive
+                    ? 'Pause Alerts'
+                    : needsSyncRepair
+                      ? 'Sync Subscription'
+                      : 'Allow Notifications'}
               </span>
             </button>
           </div>
@@ -540,13 +663,15 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
         {diagnostics.supported && (
           <div className="pt-3 border-t border-[#EFE3D3] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div className="text-[11px] text-[#7A6452]">
-              Verify that this phone receives operating-system notifications using your active push subscription.
+              {isOfflinePaused
+                ? 'Reconnect to the internet to verify sync status or send a test notification.'
+                : 'Verify that this device receives operating-system notifications using your active push subscription.'}
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 disabled={isCheckingStatus}
-                onClick={() => void refreshDiagnostics()}
+                onClick={() => void refreshDiagnostics(true)}
                 className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#D8C7B4] bg-white hover:bg-[#F8F0E5] text-[#493222] text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isCheckingStatus ? 'animate-spin' : ''}`} />
@@ -679,7 +804,11 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
           >
             <span className="flex items-center gap-2">
               <HelpCircle className="w-4 h-4 text-[#493222]" />
-              <span>Android &amp; Browser Notification Checklist</span>
+              {isDesktop ? (
+                <span>Desktop &amp; Browser Notification Checklist</span>
+              ) : (
+                <span>Android &amp; Browser Notification Checklist</span>
+              )}
             </span>
             {showTroubleshooting ? (
               <ChevronUp className="w-4 h-4 text-[#806A56]" />
@@ -689,11 +818,11 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
           </button>
           {showTroubleshooting && (
             <ul className="px-4 pb-4 pt-1 space-y-1.5 text-[11px] text-[#6A5645] list-disc pl-8 border-t border-[#EFE3D3]">
-              <li>Ensure your phone has an active internet connection and is opening the HTTPS origin (<code className="font-mono">https://awkumclass.ai.studio</code>).</li>
-              <li>Use Chrome or another Web Push–compatible mobile browser (not an in-app social media WebView).</li>
-              <li>Allow site notification permission in Chrome Site Settings and verify Chrome app notifications are enabled in Android Settings → Apps → Chrome → Notifications.</li>
+              <li>Ensure your device has an active internet connection and is opening the HTTPS origin (<code className="font-mono">https://awkumclass.ai.studio</code>).</li>
+              <li>Use Chrome, Edge, or another Web Push–compatible browser (avoid in-app social media WebViews).</li>
+              <li>Allow site notification permission in Browser Site Settings and verify system notifications are enabled for your browser in Android/Windows/macOS settings.</li>
               <li>Confirm status above shows <strong>Subscription active and synchronized</strong> and your alert categories are not turned off.</li>
-              <li>Do not force-stop Chrome and check Android battery optimization / background data restrictions (especially on Samsung, Xiaomi/MIUI, Oppo, Vivo, or Realme devices) so background push wakes the service worker.</li>
+              <li>On Android, do not force-stop Chrome and check battery optimization / background data restrictions so background push wakes the service worker.</li>
             </ul>
           )}
         </div>

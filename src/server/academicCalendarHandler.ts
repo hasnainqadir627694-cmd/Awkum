@@ -35,7 +35,10 @@ import {
   validateAcademicCalendarEntryInput,
   validateAcademicCalendarSettingsInput,
 } from '../lib/academicCalendarPolicy';
-import { isMasterAdminEmailPolicy } from '../lib/systemResetPolicy';
+import {
+  requireMasterAdminRequest,
+  sendSanitizedApiError,
+} from './masterAdminAuth';
 
 export interface AcademicCalendarMutationEvent {
   action: 'settings_updated' | 'entry_created' | 'entry_updated' | 'entry_deleted';
@@ -60,30 +63,19 @@ function cleanStr(val: unknown): string {
   return String(val ?? '').trim();
 }
 
-function normalizeRoleList(userDoc: Record<string, any> | null | undefined): string[] {
-  const list = Array.isArray(userDoc?.roles)
-    ? userDoc!.roles.map((r: any) => cleanStr(r).toLowerCase()).filter(Boolean)
-    : [];
-  const primary = cleanStr(userDoc?.role).toLowerCase();
-  if (primary && !list.includes(primary)) list.push(primary);
-  return list;
-}
-
-function isAccountBlocked(userDoc: Record<string, any> | null | undefined): boolean {
+function isAccountBlocked(userDoc: Record<string, any> | null): boolean {
   if (!userDoc) return false;
   const status = cleanStr(userDoc.status || 'active').toLowerCase();
-  return status === 'suspended' || status === 'deleted' || userDoc.isDeleted === true;
+  return (
+    status === 'suspended' ||
+    status === 'deleted' ||
+    status === 'inactive' ||
+    userDoc.deleted === true ||
+    userDoc.isDeleted === true
+  );
 }
 
-function isMasterAdminUser(
-  caller: InvitationVerifiedCaller,
-  userDoc: Record<string, any> | null | undefined
-): boolean {
-  if (isAccountBlocked(userDoc)) return false;
-  if (isMasterAdminEmailPolicy(caller.email)) return true;
-  const roles = normalizeRoleList(userDoc);
-  return roles.includes('master_admin') || roles.includes('admin');
-}
+// Master Admin verification uses canonical requireMasterAdminRequest from ./masterAdminAuth
 
 function isEntityArchived(docData: Record<string, any> | null | undefined): boolean {
   if (!docData) return true;
@@ -272,7 +264,9 @@ export function createAcademicCalendarRouter(options: AcademicCalendarHandlerOpt
       };
     }
 
-    const sectionDoc = await db.getDoc('sections', params.sectionId, params.idToken).catch(() => null);
+    const sectionDoc =
+      (await db.getDoc('publicSections', params.sectionId, params.idToken).catch(() => null)) ||
+      (await db.getDoc('sections', params.sectionId, params.idToken).catch(() => null));
     if (!sectionDoc || isEntityArchived(sectionDoc)) {
       return {
         ok: false,
@@ -365,27 +359,30 @@ export function createAcademicCalendarRouter(options: AcademicCalendarHandlerOpt
         },
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to load academic calendar settings.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academic_calendar.get_settings',
+        fallbackCode: 'CALENDAR_SETTINGS_FETCH_FAILED',
+        fallbackMessage: 'Failed to load academic calendar settings.',
+      });
     }
   });
 
   // 2. PUT /api/academic/calendar/settings (Master Admin Only)
   router.put('/settings', async (req: Request, res: Response) => {
-    const caller = await authenticate(req);
-    if (!caller) {
-      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
-      return;
-    }
+    const caller = await requireMasterAdminRequest({
+      req,
+      res,
+      authenticate,
+      getDoc: db.getDoc,
+      options: {
+        forbiddenMessage: 'Only authorized Master Admin can update institutional academic calendar settings.',
+      },
+    });
+    if (!caller) return;
 
     try {
-      const userDoc = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
-      if (!isMasterAdminUser(caller, userDoc)) {
-        res.status(403).json({
-          error: 'Only authorized Master Admin can update institutional academic calendar settings.',
-          code: 'FORBIDDEN_ADMIN_ONLY',
-        });
-        return;
-      }
 
       const validation = validateAcademicCalendarSettingsInput({
         activeAcademicSession: req.body?.activeAcademicSession,
@@ -471,7 +468,13 @@ export function createAcademicCalendarRouter(options: AcademicCalendarHandlerOpt
 
       res.json({ success: true, settings: payload });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to update academic calendar settings.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academic_calendar.update_settings',
+        fallbackCode: 'CALENDAR_SETTINGS_UPDATE_FAILED',
+        fallbackMessage: 'Failed to update academic calendar settings.',
+      });
     }
   });
 
@@ -485,7 +488,11 @@ export function createAcademicCalendarRouter(options: AcademicCalendarHandlerOpt
 
     try {
       const userDoc = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
-      if (isAccountBlocked(userDoc)) {
+      const userStatus = cleanStr(userDoc?.status || 'active').toLowerCase();
+      if (
+        userDoc &&
+        (userStatus === 'suspended' || userStatus === 'deleted' || userDoc.isDeleted === true)
+      ) {
         res.status(403).json({ error: 'Inactive or suspended accounts cannot access calendar data.', code: 'FORBIDDEN' });
         return;
       }
@@ -545,27 +552,30 @@ export function createAcademicCalendarRouter(options: AcademicCalendarHandlerOpt
         hasMore,
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to load academic calendar entries.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academic_calendar.list',
+        fallbackCode: 'CALENDAR_LIST_FAILED',
+        fallbackMessage: 'Failed to load academic calendar entries.',
+      });
     }
   });
 
   // 4. POST /api/academic/calendar (Master Admin Only)
   router.post('/', async (req: Request, res: Response) => {
-    const caller = await authenticate(req);
-    if (!caller) {
-      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
-      return;
-    }
+    const caller = await requireMasterAdminRequest({
+      req,
+      res,
+      authenticate,
+      getDoc: db.getDoc,
+      options: {
+        forbiddenMessage: 'Only authorized Master Admin can create institutional academic calendar entries.',
+      },
+    });
+    if (!caller) return;
 
     try {
-      const userDoc = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
-      if (!isMasterAdminUser(caller, userDoc)) {
-        res.status(403).json({
-          error: 'Only authorized Master Admin can create institutional academic calendar entries.',
-          code: 'FORBIDDEN_ADMIN_ONLY',
-        });
-        return;
-      }
 
       const validation = validateAcademicCalendarEntryInput({
         title: req.body?.title,
@@ -656,27 +666,30 @@ export function createAcademicCalendarRouter(options: AcademicCalendarHandlerOpt
 
       res.status(201).json({ success: true, entry: entryDoc });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to create academic calendar entry.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academic_calendar.create',
+        fallbackCode: 'CALENDAR_CREATE_FAILED',
+        fallbackMessage: 'Failed to create academic calendar entry.',
+      });
     }
   });
 
   // 5. PATCH /api/academic/calendar/:entryId (Master Admin Only)
   router.patch('/:entryId', async (req: Request, res: Response) => {
-    const caller = await authenticate(req);
-    if (!caller) {
-      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
-      return;
-    }
+    const caller = await requireMasterAdminRequest({
+      req,
+      res,
+      authenticate,
+      getDoc: db.getDoc,
+      options: {
+        forbiddenMessage: 'Only authorized Master Admin can update institutional academic calendar entries.',
+      },
+    });
+    if (!caller) return;
 
     try {
-      const userDoc = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
-      if (!isMasterAdminUser(caller, userDoc)) {
-        res.status(403).json({
-          error: 'Only authorized Master Admin can update institutional academic calendar entries.',
-          code: 'FORBIDDEN_ADMIN_ONLY',
-        });
-        return;
-      }
 
       const entryId = cleanStr(req.params?.entryId);
       if (!VALID_DOC_ID_REGEX.test(entryId)) {
@@ -811,27 +824,30 @@ export function createAcademicCalendarRouter(options: AcademicCalendarHandlerOpt
 
       res.json({ success: true, entry: updatedDoc });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to update academic calendar entry.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academic_calendar.update',
+        fallbackCode: 'CALENDAR_UPDATE_FAILED',
+        fallbackMessage: 'Failed to update academic calendar entry.',
+      });
     }
   });
 
   // 6. DELETE /api/academic/calendar/:entryId (Master Admin Only)
   router.delete('/:entryId', async (req: Request, res: Response) => {
-    const caller = await authenticate(req);
-    if (!caller) {
-      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
-      return;
-    }
+    const caller = await requireMasterAdminRequest({
+      req,
+      res,
+      authenticate,
+      getDoc: db.getDoc,
+      options: {
+        forbiddenMessage: 'Only authorized Master Admin can delete institutional academic calendar entries.',
+      },
+    });
+    if (!caller) return;
 
     try {
-      const userDoc = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
-      if (!isMasterAdminUser(caller, userDoc)) {
-        res.status(403).json({
-          error: 'Only authorized Master Admin can delete institutional academic calendar entries.',
-          code: 'FORBIDDEN_ADMIN_ONLY',
-        });
-        return;
-      }
 
       const entryId = cleanStr(req.params?.entryId);
       if (!VALID_DOC_ID_REGEX.test(entryId)) {
@@ -880,7 +896,13 @@ export function createAcademicCalendarRouter(options: AcademicCalendarHandlerOpt
 
       res.json({ success: true, deletedId: entryId });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to delete academic calendar entry.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academic_calendar.delete',
+        fallbackCode: 'CALENDAR_DELETE_FAILED',
+        fallbackMessage: 'Failed to delete academic calendar entry.',
+      });
     }
   });
 

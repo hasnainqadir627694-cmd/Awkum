@@ -2,7 +2,7 @@ export type UserRole = 'master_admin' | 'teacher' | 'cr' | 'gr' | 'student';
 export type UserStatus = 'active' | 'pending' | 'suspended';
 export type StudentGender = 'male' | 'female';
 export type RepresentativeRoleType = 'cr' | 'gr';
-export type AnnouncementGenderTarget = 'all' | 'male' | 'female';
+export type BroadcastGenderTarget = 'all' | 'male' | 'female';
 
 export function parseExplicitStudentGender(value?: unknown): StudentGender | null {
   const clean = String(value || '').trim().toLowerCase();
@@ -148,6 +148,7 @@ export interface AdminUser {
   profileImage?: ProfileImageMetadata | null;
   assignedSubjects?: string[]; // e.g. ['PF Theory', 'PF Lab']
   assignedClasses?: string[]; // e.g. ['BSSE 1A'] for teacher storage rule scope checks
+  assignedSectionIds?: string[]; // Canonical section IDs for teacher section-scoped Firestore rules
   assignedClass?: string; // e.g. 'BSCS 3A'
   classId?: string;
   className?: string;
@@ -337,7 +338,7 @@ export interface SubjectInvitation {
   institutionId?: string;
   institutionName?: string;
   creditHours?: number;
-  invitationCode: string; // e.g. "PF-X7K9Q2"
+  invitationCode: string; // e.g. "K7M4-P9Q2"
   invitationCodeHash?: string; // SHA-256 hash of normalized invitationCode
   invitationPasswordHash?: string; // Salted scrypt hash (never plaintext in Firestore)
   invitationPassword?: string; // Returned ONLY once at creation response; never persisted in Firestore
@@ -423,50 +424,13 @@ export interface AuditLogItem {
   status: 'success' | 'warning' | 'error';
 }
 
-export type AnnouncementRoleTarget = 'student' | 'cr' | 'gr' | 'teacher';
-export type AnnouncementAuthorRole = 'admin' | 'teacher' | 'cr' | 'gr';
-export type TeacherAudienceMode = 'enrolled_students' | 'students_and_cr' | 'cr_and_gr_only' | 'cr_only' | 'gr_only';
-
 export interface PwaNotificationPreferences {
   enabled: boolean;
-  announcements: boolean;
   cancellations: boolean;
   assignments: boolean;
   marks: boolean;
   scheduleReminders?: boolean;
   attendance?: boolean;
-}
-
-export interface AnnouncementItem {
-  id: string;
-  title: string;
-  message: string;
-  targetAudience: 'all' | 'students' | 'teachers' | 'crs' | 'grs';
-  postedBy: string;
-  date: string;
-  urgent?: boolean;
-  authorUid?: string;
-  authorName?: string;
-  authorEmail?: string;
-  authorRole?: AnnouncementAuthorRole;
-  audienceRoles?: AnnouncementRoleTarget[];
-  targetGender?: AnnouncementGenderTarget;
-  teacherAudienceMode?: TeacherAudienceMode;
-  pinPriority?: 'cr_top' | 'normal';
-  scope?: 'institution' | 'class' | 'subject';
-  classId?: string | null;
-  className?: string | null;
-  sectionId?: string | null;
-  sectionName?: string | null;
-  targetClass?: string | null;
-  subjectId?: string | null;
-  subjectName?: string | null;
-  subjectCode?: string | null;
-  assignmentId?: string | null;
-  category?: string;
-  priority?: 'normal' | 'important' | 'urgent';
-  status?: 'published' | 'withdrawn';
-  createdAtMs?: number;
 }
 
 export interface BrandingConfig {
@@ -547,6 +511,3 @@ export const INITIAL_USERS: AdminUser[] = [
 
 // Initial Audit Logs (Empty - born fresh)
 export const INITIAL_AUDIT_LOGS: AuditLogItem[] = [];
-
-// Initial Announcements (Empty - born fresh)
-export const INITIAL_ANNOUNCEMENTS: AnnouncementItem[] = [];

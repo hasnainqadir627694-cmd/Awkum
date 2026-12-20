@@ -1,8 +1,12 @@
-const CACHE_NAME = 'awkum-classhub-cache-v8';
+const CACHE_NAME = 'awkum-classhub-cache-v10';
+const NOTES_CACHE_NAME = 'awkum-classhub-notes-v1';
+const SW_SCHEMA_VERSION = '2026-12-public-catalog-v1';
+const OFFLINE_NOTES_MAX_BYTES = 100 * 1024 * 1024; // 100 MB automatic LRU cap
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
   '/pwa-badge-96x96.png',
+  '/assets/developer-portrait.jpg',
 ];
 
 const DYNAMIC_PWA_BRANDING_PATHS = new Set([
@@ -47,22 +51,170 @@ function extractSameOriginShellAssets(htmlText) {
   return Array.from(assetSet);
 }
 
+async function broadcastAppUpdateMessage(type, payload = {}) {
+  try {
+    if (!self.clients || typeof self.clients.matchAll !== 'function') return;
+    const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of clients) {
+      if (client && typeof client.postMessage === 'function') {
+        client.postMessage({
+          type,
+          cacheName: CACHE_NAME,
+          schemaVersion: SW_SCHEMA_VERSION,
+          ...payload,
+        });
+      }
+    }
+  } catch {
+    // Non-fatal client notification failure
+  }
+}
+
+function isImmutableHashedAsset(url) {
+  if (!url || url.origin !== self.location.origin) return false;
+  return /^\/assets\/.+-[a-zA-Z0-9_-]{6,}\.(?:js|mjs|css|woff2?|png|jpe?g|webp|svg)$/i.test(
+    url.pathname
+  );
+}
+
+let activePrecachePromise = null;
+
+/**
+ * Downloads and caches all Vite-emitted chunks + static PWA assets listed in /app-precache-manifest.json
+ * in small batches so first visit or PWA installation warms 100% of portals/tabs for instant offline use.
+ */
+async function precacheAllAppAssets() {
+  if (activePrecachePromise) {
+    return activePrecachePromise;
+  }
+  activePrecachePromise = (async () => {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      const urlsToWarm = new Set([
+        ...ASSETS_TO_CACHE,
+        '/manifest.json',
+        '/pwa-192x192.png',
+        '/pwa-512x512.png',
+        '/pwa-maskable-512x512.png',
+        '/apple-touch-icon.png',
+        '/favicon.png',
+      ]);
+
+      try {
+        const manifestRes = await fetch('/app-precache-manifest.json', { cache: 'no-cache' });
+        if (manifestRes && manifestRes.ok) {
+          const manifestJson = await manifestRes.json().catch(() => null);
+          if (manifestJson && Array.isArray(manifestJson.assets)) {
+            for (const item of manifestJson.assets) {
+              if (typeof item === 'string' && item.startsWith('/')) {
+                urlsToWarm.add(item);
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal if precache manifest is unavailable in offline/test sandbox
+      }
+
+      let indexCached = await cache.match('/index.html');
+      if (!indexCached) {
+        try {
+          const freshIndex = await fetch('/index.html', { cache: 'no-cache' });
+          if (freshIndex && freshIndex.status === 200) {
+            await cache.put('/index.html', freshIndex.clone());
+            await cache.put('/', freshIndex.clone());
+            indexCached = freshIndex;
+          }
+        } catch {
+          // Non-fatal if offline during warmup
+        }
+      }
+      if (indexCached && typeof indexCached.clone === 'function') {
+        try {
+          const htmlText = await indexCached.clone().text();
+          for (const assetPath of extractSameOriginShellAssets(htmlText)) {
+            urlsToWarm.add(assetPath);
+          }
+          const brandingHrefRegex = /href=["'](\/(?:manifest\.json(?:\?[^"']*)?|api\/pwa-icons\/[^"']+))["']/gi;
+          let bMatch;
+          while ((bMatch = brandingHrefRegex.exec(htmlText)) !== null) {
+            if (bMatch[1]) {
+              urlsToWarm.add(bMatch[1]);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const targets = Array.from(urlsToWarm);
+      const BATCH_SIZE = 6;
+      let newlyCached = 0;
+
+      for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+        const batch = targets.slice(i, i + BATCH_SIZE);
+        await Promise.all(
+          batch.map(async (assetPath) => {
+            try {
+              const existing = await cache.match(assetPath);
+              if (existing) return;
+              const res = await fetch(assetPath);
+              if (res && res.status === 200) {
+                await cache.put(assetPath, res);
+                newlyCached += 1;
+              }
+            } catch {
+              // Non-fatal individual chunk warm failure
+            }
+          })
+        );
+      }
+
+      return { ok: true, total: targets.length, newlyCached };
+    } catch {
+      return { ok: false, total: 0, newlyCached: 0 };
+    } finally {
+      activePrecachePromise = null;
+    }
+  })();
+  return activePrecachePromise;
+}
+
 /**
  * Silently fetches fresh HTML + all newly referenced hashed JS/CSS chunks in the background,
  * then updates the cached app shell atomically so the NEXT launch opens the updated version
- * instantaneously without interrupting the current active session.
+ * instantaneously without interrupting the current active session, and notifies open clients
+ * when a new app bundle signature is ready.
  */
 async function revalidateAppShellInBackground(request) {
   try {
+    const cache = await caches.open(CACHE_NAME);
+    const prevCached = await cache.match('/index.html');
+    let prevHtml = '';
+    if (prevCached && typeof prevCached.clone === 'function') {
+      try {
+        prevHtml = await prevCached.clone().text();
+      } catch {
+        prevHtml = '';
+      }
+    } else if (prevCached && typeof prevCached.text === 'function') {
+      try {
+        prevHtml = await prevCached.text();
+      } catch {
+        prevHtml = '';
+      }
+    }
+    const prevAssetsSignature = prevHtml ? extractSameOriginShellAssets(prevHtml).join('|') : '';
+
     const networkResponse = await fetch('/index.html', { cache: 'no-cache' });
-    if (!networkResponse || networkResponse.status !== 200) {
+    if (!networkResponse || networkResponse.status !== 200 || networkResponse.redirected) {
       return null;
     }
 
     const responseForText = networkResponse.clone();
     const htmlText = await responseForText.text();
     const referencedAssets = extractSameOriginShellAssets(htmlText);
-    const cache = await caches.open(CACHE_NAME);
+    const nextAssetsSignature = referencedAssets.join('|');
 
     // Pre-warm all referenced JS/CSS chunks first so an immediate offline reopen never misses a bundle
     await Promise.all(
@@ -71,7 +223,7 @@ async function revalidateAppShellInBackground(request) {
           const existing = await cache.match(assetPath);
           if (existing) return;
           const assetRes = await fetch(assetPath);
-          if (assetRes && assetRes.status === 200) {
+          if (assetRes && assetRes.status === 200 && !assetRes.redirected) {
             await cache.put(assetPath, assetRes);
           }
         } catch {
@@ -85,6 +237,19 @@ async function revalidateAppShellInBackground(request) {
     if (request && request.url) {
       await cache.put(request, networkResponse.clone());
     }
+
+    const bundleChanged = Boolean(
+      prevHtml &&
+        ((prevAssetsSignature && nextAssetsSignature && nextAssetsSignature !== prevAssetsSignature) ||
+          (!prevAssetsSignature && !nextAssetsSignature && htmlText !== prevHtml))
+    );
+    if (bundleChanged) {
+      await precacheAllAppAssets().catch(() => {});
+      await broadcastAppUpdateMessage('APP_UPDATE_AVAILABLE', {
+        signature: nextAssetsSignature || String(htmlText.length),
+      });
+    }
+
     return networkResponse;
   } catch {
     return null;
@@ -115,9 +280,10 @@ async function purgePwaBrandingCacheEntries() {
 
 // IndexedDB configuration owned by the Service Worker for offline campus access
 const OFFLINE_DB_NAME = 'awkum-classhub-offline-db';
-const OFFLINE_DB_VERSION = 1;
+const OFFLINE_DB_VERSION = 2;
 const STORE_WEEKLY_SCHEDULES = 'weeklySchedules';
-const STORE_ANNOUNCEMENTS = 'announcements';
+const STORE_PENDING_ASSIGNMENTS = 'pendingAssignments';
+const STORE_DOWNLOADED_NOTES = 'downloadedNotes';
 const STORE_OFFLINE_META = 'offlineMeta';
 
 let dbPromise = null;
@@ -136,12 +302,20 @@ function openOfflineDatabase() {
           scheduleStore.createIndex('byUid', 'uid', { unique: false });
           scheduleStore.createIndex('byCachedAt', 'cachedAt', { unique: false });
         }
-        if (!db.objectStoreNames.contains(STORE_ANNOUNCEMENTS)) {
-          const announcementsStore = db.createObjectStore(STORE_ANNOUNCEMENTS, {
+        if (!db.objectStoreNames.contains(STORE_PENDING_ASSIGNMENTS)) {
+          const assignmentsStore = db.createObjectStore(STORE_PENDING_ASSIGNMENTS, {
             keyPath: 'scopeKey',
           });
-          announcementsStore.createIndex('byUid', 'uid', { unique: false });
-          announcementsStore.createIndex('byCachedAt', 'cachedAt', { unique: false });
+          assignmentsStore.createIndex('byUid', 'uid', { unique: false });
+          assignmentsStore.createIndex('byCachedAt', 'cachedAt', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_DOWNLOADED_NOTES)) {
+          const notesStore = db.createObjectStore(STORE_DOWNLOADED_NOTES, {
+            keyPath: 'noteKey',
+          });
+          notesStore.createIndex('byUid', 'uid', { unique: false });
+          notesStore.createIndex('byCachedAt', 'cachedAt', { unique: false });
+          notesStore.createIndex('byLastAccessedAt', 'lastAccessedAt', { unique: false });
         }
         if (!db.objectStoreNames.contains(STORE_OFFLINE_META)) {
           db.createObjectStore(STORE_OFFLINE_META, { keyPath: 'key' });
@@ -187,39 +361,275 @@ async function idbGet(storeName, key) {
   });
 }
 
-async function idbGetLatestByUid(storeName, uid) {
-  if (!uid) return null;
+async function idbDelete(storeName, key) {
+  const db = await openOfflineDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    tx.objectStore(storeName).delete(key);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error || new Error(`Failed deleting from ${storeName}`));
+  });
+}
+
+async function idbGetAllByUid(storeName, uid) {
+  if (!uid) return [];
   const db = await openOfflineDatabase();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readonly');
     const store = tx.objectStore(storeName);
     if (!store.indexNames.contains('byUid')) {
-      resolve(null);
+      resolve([]);
       return;
     }
     const req = store.index('byUid').getAll(uid);
     req.onsuccess = () => {
-      const results = Array.isArray(req.result) ? req.result : [];
-      if (results.length === 0) {
-        resolve(null);
-        return;
-      }
-      results.sort((a, b) => Number(b.cachedAt || 0) - Number(a.cachedAt || 0));
-      resolve(results[0]);
+      resolve(Array.isArray(req.result) ? req.result : []);
     };
     req.onerror = () => reject(req.error || new Error(`Failed querying ${storeName} by uid`));
   });
 }
 
-async function idbClearAll() {
+async function idbGetAll(storeName) {
   const db = await openOfflineDatabase();
   return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const req = tx.objectStore(storeName).getAll();
+    req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+    req.onerror = () => reject(req.error || new Error(`Failed listing ${storeName}`));
+  });
+}
+
+async function idbGetLatestByUid(storeName, uid) {
+  if (!uid) return null;
+  const results = await idbGetAllByUid(storeName, uid);
+  if (results.length === 0) return null;
+  results.sort((a, b) => Number(b.cachedAt || 0) - Number(a.cachedAt || 0));
+  return results[0];
+}
+
+function buildNoteKey(uid, docId) {
+  return `${String(uid || '').trim()}::${String(docId || '').trim()}`;
+}
+
+function buildVirtualNoteCacheUrl(uid, docId) {
+  const safeUid = encodeURIComponent(String(uid || '').trim());
+  const safeDocId = encodeURIComponent(String(docId || '').trim());
+  return `${self.location.origin}/__sw_cache__/note-file?uid=${safeUid}&docId=${safeDocId}`;
+}
+
+function isApprovedStudyMaterialUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl, self.location.origin);
+    if (parsed.origin === self.location.origin) {
+      if (
+        parsed.pathname.startsWith('/api/admin') ||
+        parsed.pathname.startsWith('/api/auth') ||
+        parsed.pathname.startsWith('/api/profile-image')
+      ) {
+        return false;
+      }
+      return true;
+    }
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'res.cloudinary.com' ||
+      host.endsWith('.cloudinary.com') ||
+      host === 'firebasestorage.googleapis.com' ||
+      host === 'storage.googleapis.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function computeNotesUsageStats(uid) {
+  const entries = uid
+    ? await idbGetAllByUid(STORE_DOWNLOADED_NOTES, String(uid))
+    : await idbGetAll(STORE_DOWNLOADED_NOTES);
+  const usedBytes = entries.reduce((sum, item) => sum + Math.max(0, Number(item.fileSizeBytes || 0)), 0);
+  entries.sort((a, b) => Number(b.lastAccessedAt || b.cachedAt || 0) - Number(a.lastAccessedAt || a.cachedAt || 0));
+  return {
+    entries,
+    usedBytes,
+    maxBytes: OFFLINE_NOTES_MAX_BYTES,
+    count: entries.length,
+  };
+}
+
+async function evictOfflineNotesToFit(incomingBytes, incomingNoteKey) {
+  const allEntries = await idbGetAll(STORE_DOWNLOADED_NOTES);
+  const filtered = allEntries.filter((e) => e.noteKey !== incomingNoteKey);
+  let totalBytes = filtered.reduce((sum, item) => sum + Math.max(0, Number(item.fileSizeBytes || 0)), 0);
+
+  if (totalBytes + incomingBytes <= OFFLINE_NOTES_MAX_BYTES) {
+    return;
+  }
+
+  // Evict least-recently-used unpinned auto-cached notes first, then pinned notes only if still over 100 MB
+  filtered.sort((a, b) => {
+    const pinA = a.pinnedOffline ? 1 : 0;
+    const pinB = b.pinnedOffline ? 1 : 0;
+    if (pinA !== pinB) return pinA - pinB;
+    return Number(a.lastAccessedAt || a.cachedAt || 0) - Number(b.lastAccessedAt || b.cachedAt || 0);
+  });
+
+  const notesCache = await caches.open(NOTES_CACHE_NAME);
+  for (const victim of filtered) {
+    if (totalBytes + incomingBytes <= OFFLINE_NOTES_MAX_BYTES) break;
+    await idbDelete(STORE_DOWNLOADED_NOTES, victim.noteKey).catch(() => {});
+    if (victim.cacheUrl) {
+      await notesCache.delete(victim.cacheUrl).catch(() => {});
+    }
+    totalBytes -= Math.max(0, Number(victim.fileSizeBytes || 0));
+  }
+}
+
+async function cacheNoteFileInSw(payload) {
+  const uid = String(payload.uid || '').trim();
+  const docId = String(payload.docId || '').trim();
+  const fileUrl = String(payload.fileUrl || '').trim();
+  if (!uid || !docId || !fileUrl) {
+    return { ok: false, error: 'Missing uid, docId, or fileUrl for offline note cache.' };
+  }
+  if (!isApprovedStudyMaterialUrl(fileUrl)) {
+    return { ok: false, error: 'This file URL is outside the approved study-material hosts.' };
+  }
+
+  let networkRes = null;
+  try {
+    networkRes = await fetch(fileUrl, { mode: 'cors', credentials: 'omit' });
+  } catch {
+    networkRes = null;
+  }
+
+  if (!networkRes || !networkRes.ok) {
+    return { ok: false, error: 'Unable to download study file for offline viewing.' };
+  }
+
+  const blob = await networkRes.clone().blob();
+  const actualBytes = blob.size || Math.max(0, Number(payload.estimatedBytes || 0));
+  if (actualBytes > OFFLINE_NOTES_MAX_BYTES) {
+    return { ok: false, error: 'File exceeds the 100 MB offline cache budget.' };
+  }
+
+  const noteKey = buildNoteKey(uid, docId);
+  const cacheUrl = buildVirtualNoteCacheUrl(uid, docId);
+  const existing = await idbGet(STORE_DOWNLOADED_NOTES, noteKey);
+
+  await evictOfflineNotesToFit(actualBytes, noteKey);
+
+  const headers = new Headers();
+  const rawType = (networkRes.headers.get('Content-Type') || blob.type || '').split(';')[0].trim().toLowerCase();
+  const extMatch = String(payload.fileName || payload.fileType || '').toLowerCase().match(/([a-z0-9]+)$/);
+  const ext = extMatch ? extMatch[1] : '';
+  const swMimeFallback = {
+    pdf: 'application/pdf',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    odt: 'application/vnd.oasis.opendocument.text',
+    ods: 'application/vnd.oasis.opendocument.spreadsheet',
+    odp: 'application/vnd.oasis.opendocument.presentation',
+    rtf: 'application/rtf',
+    csv: 'text/csv',
+    tsv: 'text/tab-separated-values',
+    txt: 'text/plain',
+    md: 'text/markdown',
+    json: 'application/json',
+    xml: 'application/xml',
+    html: 'text/html',
+    htm: 'text/html',
+    css: 'text/css',
+    js: 'text/javascript',
+    ts: 'text/typescript',
+    py: 'text/x-python',
+    cpp: 'text/x-c++src',
+    c: 'text/x-c',
+    java: 'text/x-java-source',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    svg: 'image/svg+xml',
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    ogg: 'audio/ogg',
+    m4a: 'audio/mp4',
+    mp4: 'video/mp4',
+    webm: 'video/webm',
+    zip: 'application/zip',
+    rar: 'application/vnd.rar',
+    '7z': 'application/x-7z-compressed',
+    tar: 'application/x-tar',
+    gz: 'application/gzip',
+  };
+  const contentType =
+    !rawType || rawType === 'application/octet-stream'
+      ? swMimeFallback[ext] || rawType || 'application/octet-stream'
+      : rawType;
+  const typedBlob = blob.type === contentType ? blob : new Blob([blob], { type: contentType });
+  headers.set('Content-Type', contentType);
+  headers.set('Content-Length', String(typedBlob.size));
+  headers.set('Cache-Control', 'private, max-age=31536000');
+  if (payload.fileName) {
+    const safeName = String(payload.fileName).replace(/["\r\n\\]/g, '_');
+    headers.set('Content-Disposition', `inline; filename="${safeName}"`);
+  }
+
+  const cacheResponse = new Response(typedBlob, {
+    status: 200,
+    headers,
+  });
+
+  const notesCache = await caches.open(NOTES_CACHE_NAME);
+  await notesCache.put(cacheUrl, cacheResponse);
+
+  const now = Date.now();
+  const record = {
+    noteKey,
+    uid,
+    docId,
+    subjectId: String(payload.subjectId || ''),
+    subjectName: String(payload.subjectName || ''),
+    title: String(payload.title || 'Course Material'),
+    fileName: String(payload.fileName || ''),
+    fileType: String(payload.fileType || 'pdf'),
+    fileUrl,
+    cacheUrl,
+    contentType,
+    fileSizeBytes: actualBytes,
+    sourceType: payload.sourceType === 'assignment_attachment' ? 'assignment_attachment' : 'document',
+    pinnedOffline:
+      typeof payload.pinnedOffline === 'boolean'
+        ? payload.pinnedOffline
+        : Boolean(existing?.pinnedOffline),
+    cachedAt: existing?.cachedAt || now,
+    lastAccessedAt: now,
+  };
+
+  await idbPut(STORE_DOWNLOADED_NOTES, record);
+  const stats = await computeNotesUsageStats(uid);
+  await broadcastCacheUpdate('downloadedNote', noteKey, now);
+  return { ok: true, data: { record, stats } };
+}
+
+async function idbClearAll() {
+  const db = await openOfflineDatabase();
+  await caches.delete(NOTES_CACHE_NAME).catch(() => {});
+  return new Promise((resolve, reject) => {
     const tx = db.transaction(
-      [STORE_WEEKLY_SCHEDULES, STORE_ANNOUNCEMENTS, STORE_OFFLINE_META],
+      [STORE_WEEKLY_SCHEDULES, STORE_PENDING_ASSIGNMENTS, STORE_DOWNLOADED_NOTES, STORE_OFFLINE_META],
       'readwrite'
     );
     tx.objectStore(STORE_WEEKLY_SCHEDULES).clear();
-    tx.objectStore(STORE_ANNOUNCEMENTS).clear();
+    tx.objectStore(STORE_PENDING_ASSIGNMENTS).clear();
+    tx.objectStore(STORE_DOWNLOADED_NOTES).clear();
     tx.objectStore(STORE_OFFLINE_META).clear();
     tx.oncomplete = () => resolve(true);
     tx.onerror = () => reject(tx.error || new Error('Failed clearing offline IndexedDB'));
@@ -257,6 +667,7 @@ self.addEventListener('install', (event) => {
         });
       }),
       revalidateAppShellInBackground(null).catch(() => {}),
+      precacheAllAppAssets().catch(() => {}),
       openOfflineDatabase().catch((err) => {
         console.info('ServiceWorker IndexedDB init notice:', err);
       }),
@@ -271,17 +682,26 @@ self.addEventListener('activate', (event) => {
       caches.keys().then((keys) => {
         return Promise.all(
           keys.map((key) => {
-            if (key !== CACHE_NAME) {
+            if (key !== CACHE_NAME && key !== NOTES_CACHE_NAME) {
               return caches.delete(key);
             }
             return Promise.resolve();
           })
         );
       }),
+      precacheAllAppAssets().catch(() => {}),
       openOfflineDatabase().catch(() => {}),
-    ])
+    ]).then(() => {
+      if (self.clients && typeof self.clients.claim === 'function') {
+        return Promise.resolve(self.clients.claim()).then(() =>
+          broadcastAppUpdateMessage('SW_ACTIVATED_NEW_VERSION', {
+            signature: CACHE_NAME,
+          })
+        );
+      }
+      return undefined;
+    })
   );
-  self.clients.claim();
 });
 
 // Handle structured IndexedDB persistence RPC calls from controlled client windows
@@ -316,41 +736,102 @@ self.addEventListener('message', (event) => {
 
       case 'GET_WEEKLY_SCHEDULE': {
         const payload = data.payload || {};
+        const hasRequestedScope = Boolean(payload.scopeKey || (payload.classId && String(payload.classId).trim()));
         let record = payload.scopeKey
           ? await idbGet(STORE_WEEKLY_SCHEDULES, String(payload.scopeKey))
           : null;
-        if (!record && payload.uid) {
+        if (!record && !hasRequestedScope && payload.uid) {
           record = await idbGetLatestByUid(STORE_WEEKLY_SCHEDULES, String(payload.uid));
         }
         return { ok: true, data: record };
       }
 
-      case 'CACHE_ANNOUNCEMENTS': {
+      case 'CACHE_PENDING_ASSIGNMENTS': {
         const payload = data.payload || {};
         if (!payload.scopeKey || !payload.uid) {
-          return { ok: false, error: 'Missing scopeKey or uid for announcements cache.' };
+          return { ok: false, error: 'Missing scopeKey or uid for pending assignments cache.' };
         }
         const record = {
           scopeKey: String(payload.scopeKey),
           uid: String(payload.uid),
           classId: String(payload.classId || ''),
-          items: Array.isArray(payload.items) ? payload.items : [],
+          assignments: Array.isArray(payload.assignments) ? payload.assignments : [],
           cachedAt: typeof payload.cachedAt === 'number' ? payload.cachedAt : Date.now(),
         };
-        await idbPut(STORE_ANNOUNCEMENTS, record);
-        await broadcastCacheUpdate('announcements', record.scopeKey, record.cachedAt);
+        await idbPut(STORE_PENDING_ASSIGNMENTS, record);
+        await broadcastCacheUpdate('pendingAssignments', record.scopeKey, record.cachedAt);
         return { ok: true, data: record };
       }
 
-      case 'GET_ANNOUNCEMENTS': {
+      case 'GET_PENDING_ASSIGNMENTS': {
         const payload = data.payload || {};
+        const hasRequestedScope = Boolean(payload.scopeKey || (payload.classId && String(payload.classId).trim()));
         let record = payload.scopeKey
-          ? await idbGet(STORE_ANNOUNCEMENTS, String(payload.scopeKey))
+          ? await idbGet(STORE_PENDING_ASSIGNMENTS, String(payload.scopeKey))
           : null;
-        if (!record && payload.uid) {
-          record = await idbGetLatestByUid(STORE_ANNOUNCEMENTS, String(payload.uid));
+        if (!record && !hasRequestedScope && payload.uid) {
+          record = await idbGetLatestByUid(STORE_PENDING_ASSIGNMENTS, String(payload.uid));
         }
         return { ok: true, data: record };
+      }
+
+      case 'CACHE_NOTE_FILE': {
+        return cacheNoteFileInSw(data.payload || {});
+      }
+
+      case 'LIST_DOWNLOADED_NOTES': {
+        const payload = data.payload || {};
+        const uid = String(payload.uid || '').trim();
+        if (!uid) {
+          return {
+            ok: true,
+            data: { entries: [], usedBytes: 0, maxBytes: OFFLINE_NOTES_MAX_BYTES, count: 0 },
+          };
+        }
+        const stats = await computeNotesUsageStats(uid);
+        return { ok: true, data: stats };
+      }
+
+      case 'GET_NOTE_FILE_META': {
+        const payload = data.payload || {};
+        const uid = String(payload.uid || '').trim();
+        const docId = String(payload.docId || '').trim();
+        if (!uid || !docId) return { ok: true, data: null };
+        const record = await idbGet(STORE_DOWNLOADED_NOTES, buildNoteKey(uid, docId));
+        return { ok: true, data: record };
+      }
+
+      case 'REMOVE_DOWNLOADED_NOTE': {
+        const payload = data.payload || {};
+        const uid = String(payload.uid || '').trim();
+        const docId = String(payload.docId || '').trim();
+        if (!uid || !docId) return { ok: false, error: 'Missing uid or docId.' };
+        const noteKey = buildNoteKey(uid, docId);
+        const existing = await idbGet(STORE_DOWNLOADED_NOTES, noteKey);
+        await idbDelete(STORE_DOWNLOADED_NOTES, noteKey);
+        const notesCache = await caches.open(NOTES_CACHE_NAME);
+        await notesCache.delete(existing?.cacheUrl || buildVirtualNoteCacheUrl(uid, docId));
+        const stats = await computeNotesUsageStats(uid);
+        return { ok: true, data: stats };
+      }
+
+      case 'CLEAR_DOWNLOADED_NOTES': {
+        const payload = data.payload || {};
+        const uid = String(payload.uid || '').trim();
+        const entries = uid
+          ? await idbGetAllByUid(STORE_DOWNLOADED_NOTES, uid)
+          : await idbGetAll(STORE_DOWNLOADED_NOTES);
+        const notesCache = await caches.open(NOTES_CACHE_NAME);
+        for (const item of entries) {
+          await idbDelete(STORE_DOWNLOADED_NOTES, item.noteKey).catch(() => {});
+          if (item.cacheUrl) {
+            await notesCache.delete(item.cacheUrl).catch(() => {});
+          }
+        }
+        return {
+          ok: true,
+          data: { entries: [], usedBytes: 0, maxBytes: OFFLINE_NOTES_MAX_BYTES, count: 0 },
+        };
       }
 
       case 'CACHE_OFFLINE_SESSION': {
@@ -394,6 +875,32 @@ self.addEventListener('message', (event) => {
         return { ok: true };
       }
 
+      case 'PRECACHE_FULL_APP': {
+        return precacheAllAppAssets();
+      }
+
+      case 'GET_SEEN_PUSH_EVENT_IDS': {
+        const existing = await idbGet(STORE_OFFLINE_META, 'seenPushEventIds').catch(() => null);
+        const ids = Array.isArray(existing?.ids) ? existing.ids.map(String) : [];
+        return { ok: true, data: ids };
+      }
+
+      case 'MARK_SEEN_PUSH_EVENT_IDS': {
+        const incoming = Array.isArray(data.payload?.eventIds) ? data.payload.eventIds : [];
+        const merged = await recordSeenNotificationEventIds(incoming);
+        return { ok: true, data: merged };
+      }
+
+      case 'CHECK_FOR_APP_UPDATE': {
+        const refreshed = await revalidateAppShellInBackground(null);
+        await precacheAllAppAssets().catch(() => {});
+        return {
+          ok: Boolean(refreshed),
+          cacheName: CACHE_NAME,
+          schemaVersion: SW_SCHEMA_VERSION,
+        };
+      }
+
       default:
         return null;
     }
@@ -421,24 +928,43 @@ self.addEventListener('fetch', (event) => {
   // Skip chrome-extension, non-http, or non-GET requests (Cache API strictly requires GET)
   if (!url.protocol.startsWith('http') || event.request.method !== 'GET') return;
 
-  // Virtual Service Worker IndexedDB endpoints for offline Weekly Schedule & Latest Announcements
+  // Virtual Service Worker IndexedDB & Note Cache endpoints
   if (url.origin === self.location.origin && url.pathname.startsWith('/__sw_cache__/')) {
     event.respondWith(
       (async () => {
         try {
           const scopeKey = url.searchParams.get('scopeKey') || '';
           const uid = url.searchParams.get('uid') || '';
-          let record = null;
+          const docId = url.searchParams.get('docId') || '';
 
+          if (url.pathname === '/__sw_cache__/note-file') {
+            if (!uid || !docId) {
+              return new Response('Missing uid or docId', { status: 400 });
+            }
+            const notesCache = await caches.open(NOTES_CACHE_NAME);
+            const virtualUrl = buildVirtualNoteCacheUrl(uid, docId);
+            const cachedFile = await notesCache.match(virtualUrl);
+            if (!cachedFile) {
+              return new Response('Note is not cached for offline reading.', { status: 404 });
+            }
+            const noteKey = buildNoteKey(uid, docId);
+            const meta = await idbGet(STORE_DOWNLOADED_NOTES, noteKey).catch(() => null);
+            if (meta) {
+              idbPut(STORE_DOWNLOADED_NOTES, { ...meta, lastAccessedAt: Date.now() }).catch(() => {});
+            }
+            return cachedFile;
+          }
+
+          let record = null;
           if (url.pathname === '/__sw_cache__/weekly-schedule') {
             record = scopeKey ? await idbGet(STORE_WEEKLY_SCHEDULES, scopeKey) : null;
             if (!record && uid) {
               record = await idbGetLatestByUid(STORE_WEEKLY_SCHEDULES, uid);
             }
-          } else if (url.pathname === '/__sw_cache__/announcements') {
-            record = scopeKey ? await idbGet(STORE_ANNOUNCEMENTS, scopeKey) : null;
+          } else if (url.pathname === '/__sw_cache__/pending-assignments') {
+            record = scopeKey ? await idbGet(STORE_PENDING_ASSIGNMENTS, scopeKey) : null;
             if (!record && uid) {
-              record = await idbGetLatestByUid(STORE_ANNOUNCEMENTS, uid);
+              record = await idbGetLatestByUid(STORE_PENDING_ASSIGNMENTS, uid);
             }
           } else {
             return new Response(JSON.stringify({ ok: false, error: 'Unknown cache endpoint' }), {
@@ -473,23 +999,43 @@ self.addEventListener('fetch', (event) => {
   }
 
   // Dynamic PWA Manifest & Branding Icons MUST always be Network-First (bypassing HTTP disk cache
-  // for /manifest.json & unversioned icons) so newly published logos take immediate real-time effect
+  // for /manifest.json & unversioned icons) so newly published logos take immediate real-time effect,
+  // while falling back cleanly to cached unversioned / static icons when opened offline on PC or mobile.
   if (isDynamicPwaBrandingRequest(url)) {
     const bypassHttpCache = url.pathname === '/manifest.json' || !url.searchParams.has('v');
     event.respondWith(
       fetch(event.request.url, bypassHttpCache ? { cache: 'no-store' } : undefined)
         .then((networkResponse) => {
           if (networkResponse && networkResponse.status === 200) {
-            const responseClone = networkResponse.clone();
+            const exactClone = networkResponse.clone();
+            const pathClone = networkResponse.clone();
             caches.open(CACHE_NAME).then((cache) => {
-              cache.put(event.request, responseClone);
+              cache.put(event.request, exactClone);
+              if (url.search) {
+                cache.put(url.pathname, pathClone);
+              }
             });
           }
           return networkResponse;
         })
         .catch(async () => {
-          const cached = await caches.match(event.request);
-          if (cached) return cached;
+          const exact = await caches.match(event.request);
+          if (exact) return exact;
+          const byPathname = await caches.match(url.pathname);
+          if (byPathname) return byPathname;
+          if (url.pathname.startsWith('/api/pwa-icons/')) {
+            const fallbackIconMap = {
+              '/api/pwa-icons/any-192.png': '/pwa-192x192.png',
+              '/api/pwa-icons/any-512.png': '/pwa-512x512.png',
+              '/api/pwa-icons/maskable-512.png': '/pwa-maskable-512x512.png',
+              '/api/pwa-icons/apple-touch-icon.png': '/apple-touch-icon.png',
+            };
+            const staticFallback = fallbackIconMap[url.pathname];
+            if (staticFallback) {
+              const staticHit = await caches.match(staticFallback);
+              if (staticHit) return staticHit;
+            }
+          }
           return new Response('', { status: 503, statusText: 'Offline' });
         })
     );
@@ -520,17 +1066,30 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Skip API endpoints, Vite dev/source modules, Cloudinary, and Firebase / Google API requests from SW HTTP caching
+  // Skip API endpoints, precache manifest, Vite dev/source modules, AI Studio preview/auth proxy routes,
+  // Cloudinary, and Firebase / Google API requests from SW HTTP caching
+  const isAiStudioPreviewHost = /^ais-dev-/i.test(url.hostname);
   if (
     url.pathname.startsWith('/api/') ||
     url.pathname === '/sw.js' ||
+    url.pathname === '/app-precache-manifest.json' ||
+    url.pathname === '/__cookie_check.html' ||
+    url.pathname === '/_aistudio-iframe.js' ||
+    url.pathname.startsWith('/__aistudio_') ||
+    url.pathname.startsWith('/__vite') ||
     url.pathname.startsWith('/src/') ||
     url.pathname.startsWith('/node_modules/') ||
     url.pathname.startsWith('/@') ||
+    url.searchParams.has('__session_index') ||
     url.hostname.includes('googleapis.com') ||
     url.hostname.includes('firebase') ||
     url.hostname.includes('cloudinary.com')
   ) {
+    return;
+  }
+
+  // Never intercept navigations on AI Studio dev preview hosts (Cloud Run proxy handles 302 auth/cookie redirects)
+  if (event.request.mode === 'navigate' && isAiStudioPreviewHost) {
     return;
   }
 
@@ -545,7 +1104,7 @@ self.addEventListener('fetch', (event) => {
           (await caches.match(event.request)) ||
           (await caches.match('/'));
 
-        if (cachedShell) {
+        if (cachedShell && !cachedShell.redirected) {
           const bgRevalidation = revalidateAppShellInBackground(event.request).catch(() => {});
           try {
             if (typeof event.waitUntil === 'function') {
@@ -559,10 +1118,14 @@ self.addEventListener('fetch', (event) => {
 
         // First-ever visit (cache cold): fetch live and warm shell + hashed chunks
         const fresh = await revalidateAppShellInBackground(event.request);
-        if (fresh) return fresh;
+        if (fresh && !fresh.redirected) return fresh;
 
         try {
           const direct = await fetch(event.request);
+          // Chrome rejects returning a `redirected: true` Response for `mode: 'navigate'` with ERR_FAILED.
+          if (direct && direct.redirected) {
+            return Response.redirect(direct.url, 302);
+          }
           if (direct && direct.status === 200) {
             const clone = direct.clone();
             caches.open(CACHE_NAME).then((cache) => {
@@ -582,33 +1145,41 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // For static assets (hashed JS/CSS chunks, local images): Cache-First with silent background revalidation
+  // For static assets: immutable content-hashed Vite bundles return immediately from Cache-First
+  // with zero redundant network traffic; non-hashed static assets also refresh silently in background.
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {
-      if (cachedResponse) {
-        const bgAssetUpdate = fetch(event.request)
-          .then((networkResponse) => {
-            if (networkResponse && networkResponse.status === 200) {
-              return caches.open(CACHE_NAME).then((cache) => {
-                return cache.put(event.request, networkResponse);
-              });
+      if (cachedResponse && !cachedResponse.redirected) {
+        if (!isImmutableHashedAsset(url)) {
+          const bgAssetUpdate = fetch(event.request)
+            .then((networkResponse) => {
+              if (networkResponse && networkResponse.status === 200 && !networkResponse.redirected) {
+                return caches.open(CACHE_NAME).then((cache) => {
+                  return cache.put(event.request, networkResponse);
+                });
+              }
+              return undefined;
+            })
+            .catch(() => {});
+          try {
+            if (typeof event.waitUntil === 'function') {
+              event.waitUntil(bgAssetUpdate);
             }
-            return undefined;
-          })
-          .catch(() => {});
-        try {
-          if (typeof event.waitUntil === 'function') {
-            event.waitUntil(bgAssetUpdate);
+          } catch {
+            // Non-fatal if waitUntil window already settled
           }
-        } catch {
-          // Non-fatal if waitUntil window already settled
         }
         return cachedResponse;
       }
 
       return fetch(event.request)
         .then((networkResponse) => {
-          if (!networkResponse || networkResponse.status !== 200 || networkResponse.type === 'error') {
+          if (
+            !networkResponse ||
+            networkResponse.status !== 200 ||
+            networkResponse.type === 'error' ||
+            networkResponse.redirected
+          ) {
             return networkResponse;
           }
           const responseToCache = networkResponse.clone();
@@ -660,9 +1231,8 @@ function parsePushEventPayload(event) {
     title: 'AWKUM ClassHub',
     body: 'You have a new campus update.',
     url: '/home',
-    category: 'announcements',
+    category: 'scheduleReminders',
     eventId: `push_${Date.now()}`,
-    announcementId: null,
     icon: '/pwa-192x192.png',
     badge: '/pwa-badge-96x96.png',
     tag: '',
@@ -719,10 +1289,6 @@ function parsePushEventPayload(event) {
     parsed.eventId ??
     (nestedData ? nestedData.eventId : undefined) ??
     fallback.eventId;
-  const rawAnnouncementId =
-    parsed.announcementId ??
-    (nestedData ? nestedData.announcementId : undefined) ??
-    null;
   const rawIcon = parsed.icon ?? (nestedNotif ? nestedNotif.icon : undefined);
   const rawBadge = parsed.badge ?? (nestedNotif ? nestedNotif.badge : undefined);
   const rawTag = parsed.tag ?? (nestedNotif ? nestedNotif.tag : undefined);
@@ -733,8 +1299,6 @@ function parsePushEventPayload(event) {
     typeof rawCategory === 'string' && rawCategory.trim() ? rawCategory.trim().slice(0, 40) : fallback.category;
   const eventId =
     typeof rawEventId === 'string' && rawEventId.trim() ? rawEventId.trim().slice(0, 120) : fallback.eventId;
-  const announcementId =
-    typeof rawAnnouncementId === 'string' && rawAnnouncementId.trim() ? rawAnnouncementId.trim().slice(0, 120) : null;
   const tag =
     typeof rawTag === 'string' && rawTag.trim()
       ? rawTag.trim().slice(0, 120)
@@ -746,11 +1310,33 @@ function parsePushEventPayload(event) {
     url: normalizeNotificationTargetUrl(rawUrl),
     category,
     eventId,
-    announcementId,
     icon: sanitizeSwAssetPath(rawIcon, fallback.icon),
     badge: sanitizeSwAssetPath(rawBadge, fallback.badge),
     tag,
   };
+}
+
+async function recordSeenNotificationEventIds(rawEventIds) {
+  const cleanIncoming = (Array.isArray(rawEventIds) ? rawEventIds : [])
+    .map((id) => (typeof id === 'string' || typeof id === 'number' ? String(id).trim() : ''))
+    .filter(Boolean);
+  if (cleanIncoming.length === 0) {
+    const cur = await idbGet(STORE_OFFLINE_META, 'seenPushEventIds').catch(() => null);
+    return Array.isArray(cur?.ids) ? cur.ids.map(String) : [];
+  }
+  const existing = await idbGet(STORE_OFFLINE_META, 'seenPushEventIds').catch(() => null);
+  const existingIds = Array.isArray(existing?.ids) ? existing.ids.map(String) : [];
+  const merged = existingIds.filter((id) => !cleanIncoming.includes(id));
+  for (const id of cleanIncoming) {
+    merged.push(id);
+  }
+  const trimmed = merged.slice(-250);
+  await idbPut(STORE_OFFLINE_META, {
+    key: 'seenPushEventIds',
+    ids: trimmed,
+    updatedAt: Date.now(),
+  }).catch(() => {});
+  return trimmed;
 }
 
 // Web Push Notification handler (background & closed-tab OS delivery)
@@ -759,19 +1345,21 @@ self.addEventListener('push', (event) => {
 
   const displayPromise = Promise.resolve()
     .then(() =>
-      self.registration.showNotification(payload.title, {
-        body: payload.body,
-        icon: payload.icon,
-        badge: payload.badge,
-        tag: payload.tag,
-        renotify: true,
-        data: {
-          url: payload.url,
-          category: payload.category,
-          eventId: payload.eventId,
-          announcementId: payload.announcementId,
-        },
-      })
+      Promise.all([
+        self.registration.showNotification(payload.title, {
+          body: payload.body,
+          icon: payload.icon,
+          badge: payload.badge,
+          tag: payload.tag,
+          renotify: true,
+          data: {
+            url: payload.url,
+            category: payload.category,
+            eventId: payload.eventId,
+          },
+        }),
+        recordSeenNotificationEventIds([payload.eventId, payload.tag]).catch(() => {}),
+      ])
     )
     .catch((err) => {
       console.error('[AWKUM SW] OS notification display error:', (err && err.message) || 'unknown');

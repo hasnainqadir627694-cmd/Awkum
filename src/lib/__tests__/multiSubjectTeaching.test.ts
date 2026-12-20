@@ -1028,15 +1028,25 @@ test('Regression: Subject creation & invitation generation handle corrupted _met
     db: wrappedAdapter,
     callers: {
       tok_admin_unverified: unverifiedAdminCaller,
+      tok_admin: ADMIN_CALLER,
     },
   });
 
   try {
-    const createRes = await apiPost(
+    const unverifiedRes = await apiPost(
       srv.baseUrl,
       '/api/teacher-invitations/create',
       { subjectId: 'subj_corrupt_ts', assignedClass: 'BSCS · Section A' },
       'tok_admin_unverified'
+    );
+    assert.equal(unverifiedRes.status, 403);
+    assert.equal(unverifiedRes.json.code, 'EMAIL_NOT_VERIFIED');
+
+    const createRes = await apiPost(
+      srv.baseUrl,
+      '/api/teacher-invitations/create',
+      { subjectId: 'subj_corrupt_ts', assignedClass: 'BSCS · Section A' },
+      'tok_admin'
     );
     assert.equal(createRes.status, 201);
     assert.equal(subjReadCount, 2, 'Should retry once after initial null subjectDoc read');
@@ -1619,8 +1629,6 @@ test('Strict Cross-Section Content Isolation (Identical Course Code/Name in Sect
   for (const formPath of [
     'src/components/teacher/TeacherDocumentsView.tsx',
     'src/components/teacher/TeacherAssignmentsView.tsx',
-    'src/components/teacher/TeacherNoticesView.tsx',
-    'src/components/common/CoordinationHubView.tsx',
   ]) {
     const text = fs.readFileSync(path.join(root, formPath), 'utf8');
     assert.equal(text.includes('formatTeacherClassSectionBadge'), true, `${formPath} must display active Class & Section badge`);

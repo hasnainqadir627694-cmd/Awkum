@@ -1,15 +1,25 @@
-import { db } from './firebase';
+import { auth, db } from './firebase';
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   doc,
   getDoc,
   setDoc,
+  runTransaction,
   collection,
   query,
   where,
+  limit,
+  orderBy,
   getDocs,
   onSnapshot,
   serverTimestamp,
 } from 'firebase/firestore';
+import { isSnapshotFromCache, recordListenerStart, recordOneShotRead } from './clientFirestoreMetrics';
+import {
+  bumpSectionContentSync,
+  resolveSyncTimestampForChannel,
+  subscribeToSectionContentSync,
+} from './sectionContentSyncService';
 import { recordAuditLog, verifyCROperationOnServer } from './authService';
 import { DailyAttendanceRecord, ScheduleItem } from '../data/portalData';
 import { ClassStudentItem } from '../data/classRosterData';
@@ -28,7 +38,12 @@ import {
   filterStudentsStrictlyForSection,
   normalizeAcademicKey,
 } from './academicStructurePolicy';
-import { createSharedSubscription, getCachedOrFetch } from './firestoreSharedCache';
+import {
+  createSharedSubscription,
+  getCachedOrFetch,
+  invalidateSharedChannels,
+  waitForFirebaseAuthReady,
+} from './firestoreSharedCache';
 
 export interface StudentAttendanceRecord {
   studentId: string;
@@ -37,7 +52,7 @@ export interface StudentAttendanceRecord {
   studentEmail?: string;
   rollNumber: string;
   gender?: StudentGender;
-  status: 'present' | 'absent';
+  status: 'present' | 'absent' | 'unmarked';
   notes?: string;
 }
 
@@ -54,6 +69,10 @@ export interface AttendanceCorrectionEntry {
 export interface AttendanceSession {
   id: string; // Deterministic: e.g. "BSCS_3A_2026-10-29_sub_pf_0900"
   classId: string; // e.g. "BSCS 3A"
+  assignedClass?: string; // Canonical section label matching users.assignedClass
+  sectionId?: string; // Canonical section ID matching users.sectionId
+  className?: string;
+  sectionName?: string;
   subjectId?: string; // Canonical subject ID
   subjectName?: string; // e.g. "Programming Fundamentals"
   subjectCode?: string; // e.g. "CS102"
@@ -75,10 +94,12 @@ export interface AttendanceSession {
   totalEnrolled: number;
   presentCount: number;
   absentCount: number;
+  unmarkedCount?: number;
   attendancePercentage: number;
   finalized: boolean;
   finalizedAt: string;
   records: Record<string, StudentAttendanceRecord>;
+  entries?: Record<string, any>;
   maleTrack?: AttendanceGenderTrackState;
   femaleTrack?: AttendanceGenderTrackState;
   pdfReportUrl?: string;
@@ -132,6 +153,227 @@ export interface StudentSubjectAttendanceSummary {
 // In-memory sessions store to guarantee responsive UI and offline resilience
 const sessionsStore: Map<string, AttendanceSession> = new Map();
 
+// Per-date batch query cache (5-minute TTL) to eliminate Admin N+1 per-class getDoc loops
+const DAILY_DATE_CACHE_TTL_MS = 5 * 60 * 1000;
+const dailySessionsByDateCache = new Map<
+  string,
+  { fetchedAt: number; sessions: AttendanceSession[] }
+>();
+
+export const ATTENDANCE_LIVE_WINDOW_DAYS = 14;
+const ATTENDANCE_ARCHIVE_STORAGE_PREFIX = 'awkum_att_archive_v1::';
+const ATTENDANCE_ARCHIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface PersistedAttendanceArchive {
+  v: number;
+  classKey: string;
+  cutoffDate: string;
+  revisedAtMs: number;
+  savedAt: number;
+  sessions: AttendanceSession[];
+}
+
+function getAttendanceArchiveStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const g = globalThis as { localStorage?: Storage };
+    if (g && g.localStorage && typeof g.localStorage.getItem === 'function') {
+      return g.localStorage;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function buildAttendanceArchiveStorageKey(classId: string): string {
+  const clean = normalizeClassKey(classId) || String(classId || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
+  return `${ATTENDANCE_ARCHIVE_STORAGE_PREFIX}${clean}`;
+}
+
+export function readPersistedAttendanceArchive(classId: string): PersistedAttendanceArchive | null {
+  const storage = getAttendanceArchiveStorage();
+  if (!storage || !classId) return null;
+  const key = buildAttendanceArchiveStorageKey(classId);
+  try {
+    const raw = storage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.sessions)) {
+      storage.removeItem(key);
+      return null;
+    }
+    return parsed as PersistedAttendanceArchive;
+  } catch {
+    return null;
+  }
+}
+
+export function writePersistedAttendanceArchive(
+  classId: string,
+  cutoffDate: string,
+  revisedAtMs: number,
+  sessions: AttendanceSession[]
+): void {
+  const storage = getAttendanceArchiveStorage();
+  if (!storage || !classId) return;
+  const key = buildAttendanceArchiveStorageKey(classId);
+  try {
+    const bounded = sessions.slice(0, 140);
+    const payload: PersistedAttendanceArchive = {
+      v: 1,
+      classKey: normalizeClassKey(classId),
+      cutoffDate,
+      revisedAtMs: Number.isFinite(revisedAtMs) ? revisedAtMs : 0,
+      savedAt: Date.now(),
+      sessions: bounded,
+    };
+    storage.setItem(key, JSON.stringify(payload));
+  } catch {
+    // non-fatal quota error
+  }
+}
+
+/**
+ * Computes the inclusive YYYY-MM-DD start date of the rolling live attendance window
+ * in Asia/Karachi calendar dates (default: last 14 days including today).
+ */
+export function getRollingAttendanceCutoffDateStr(
+  days: number = ATTENDANCE_LIVE_WINDOW_DAYS,
+  anchorDateStr?: string
+): string {
+  const baseDate = String(anchorDateStr || getKarachiDateTime().date || '').trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(baseDate);
+  if (!match) return baseDate;
+  const year = Number(match[1]);
+  const month = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const safeDays = Math.max(1, Math.floor(days));
+  const dt = new Date(Date.UTC(year, month, day));
+  dt.setUTCDate(dt.getUTCDate() - (safeDays - 1));
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Merges cached older attendance history (`< cutoffDate`) with live 14-day window sessions,
+ * deduplicating by `session.id` (live sessions always win) and sorting descending by date.
+ */
+export function mergeAttendanceSessionWindows(
+  archiveSessions: AttendanceSession[],
+  liveSessions: AttendanceSession[]
+): AttendanceSession[] {
+  const byId = new Map<string, AttendanceSession>();
+  if (Array.isArray(archiveSessions)) {
+    for (const item of archiveSessions) {
+      if (item && item.id) {
+        byId.set(item.id, item);
+      }
+    }
+  }
+  if (Array.isArray(liveSessions)) {
+    for (const item of liveSessions) {
+      if (item && item.id) {
+        byId.set(item.id, item);
+      }
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const cmp = String(b.date || '').localeCompare(String(a.date || ''));
+    if (cmp !== 0) return cmp;
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  });
+}
+
+function dateDiffDays(olderDateStr: string, newerDateStr: string): number {
+  const m1 = /^(\d{4})-(\d{2})-(\d{2})$/.exec(olderDateStr || '');
+  const m2 = /^(\d{4})-(\d{2})-(\d{2})$/.exec(newerDateStr || '');
+  if (!m1 || !m2) return 999;
+  const t1 = Date.UTC(Number(m1[1]), Number(m1[2]) - 1, Number(m1[3]));
+  const t2 = Date.UTC(Number(m2[1]), Number(m2[2]) - 1, Number(m2[3]));
+  return Math.round((t2 - t1) / (24 * 60 * 60 * 1000));
+}
+
+async function fetchClassAttendanceArchiveOnce(
+  cleanClass: string,
+  cutoffDate: string,
+  targetRevisionMs: number = 0
+): Promise<AttendanceSession[]> {
+  const cached = readPersistedAttendanceArchive(cleanClass);
+  const cacheExpired = !cached || Date.now() - cached.savedAt > ATTENDANCE_ARCHIVE_TTL_MS;
+  const revisionNewer = cached ? targetRevisionMs > cached.revisedAtMs : false;
+  const rolloverGapDays = cached ? dateDiffDays(cached.cutoffDate, cutoffDate) : 999;
+
+  if (cached && !cacheExpired && !revisionNewer && rolloverGapDays <= 3) {
+    return cached.sessions;
+  }
+
+  if (!db) {
+    return cached?.sessions || [];
+  }
+
+  const archiveCacheKey = `attArchive:${cleanClass.toLowerCase()}:${cutoffDate}:r${Math.max(
+    targetRevisionMs,
+    cached?.revisedAtMs || 0
+  )}`;
+
+  return getCachedOrFetch<AttendanceSession[]>(
+    archiveCacheKey,
+    async () => {
+      if (!db) return cached?.sessions || [];
+      try {
+        const startedAt = Date.now();
+        const q = query(
+          collection(db, 'attendanceSessions'),
+          where('classId', '==', cleanClass),
+          where('date', '<', cutoffDate),
+          orderBy('date', 'desc'),
+          limit(120)
+        );
+        const snap = await getDocs(q);
+        recordOneShotRead({
+          collection: 'attendanceSessions',
+          label: 'class_attendance_archive_120',
+          source: 'attendanceService.fetchClassAttendanceArchiveOnce',
+          operation: 'getDocs',
+          docCount: snap.size,
+          fromCache: isSnapshotFromCache(snap),
+          durationMs: Date.now() - startedAt,
+          fetchMode: 'initial',
+        });
+        const results: AttendanceSession[] = [];
+        snap.forEach((d) => {
+          const item = d.data() as AttendanceSession;
+          if (item && item.id) {
+            results.push(item);
+            sessionsStore.set(item.id, item);
+          }
+        });
+        results.sort((a, b) => b.date.localeCompare(a.date));
+        writePersistedAttendanceArchive(
+          cleanClass,
+          cutoffDate,
+          Math.max(targetRevisionMs, cached?.revisedAtMs || 0),
+          results
+        );
+        return results;
+      } catch (err) {
+        console.info('[Attendance Service] Archive fetch notice:', err);
+        return cached?.sessions || [];
+      }
+    },
+    10 * 60 * 1000
+  );
+}
+
 /**
  * Generates the stable unique document key for a class session on a date
  */
@@ -166,7 +408,8 @@ export function resolveScheduledSubjectSessions(
   classId: string,
   dateStr: string,
   scheduleItems: ScheduleItem[] | RecurringScheduleEntry[],
-  savedSessions: AttendanceSession[]
+  savedSessions: AttendanceSession[],
+  genderScope?: StudentGender
 ): AttendanceSession[] {
   const karachiTime = getKarachiDateTime();
   const todayDateStr = karachiTime.date;
@@ -217,7 +460,24 @@ export function resolveScheduledSubjectSessions(
           (!s.startTime || s.startTime === startTimeStr))
     );
 
-    if (matchedSaved && matchedSaved.finalized) {
+    const matchedTrackFinalized = matchedSaved
+      ? genderScope === 'female'
+        ? Boolean(
+            matchedSaved.femaleTrack?.finalized ||
+              (matchedSaved.finalized && !matchedSaved.maleTrack && !matchedSaved.femaleTrack)
+          )
+        : genderScope === 'male'
+          ? Boolean(
+              matchedSaved.maleTrack?.finalized ||
+                (matchedSaved.finalized && !matchedSaved.femaleTrack)
+            )
+          : Boolean(
+              matchedSaved.finalized ||
+                (matchedSaved.maleTrack?.finalized && matchedSaved.femaleTrack?.finalized)
+            )
+      : false;
+
+    if (matchedSaved && matchedTrackFinalized) {
       resultSessions.push({
         ...matchedSaved,
         id: sessionKey,
@@ -353,10 +613,449 @@ export async function getDailyAttendanceSession(
 }
 
 /**
+ * Fetches all attendance sessions across sections for a single calendar date in ONE Firestore query,
+ * replacing N+1 sequential per-class `getDoc` reads in the Master Admin Attendance Overview.
+ * Results (including empty dates) are cached for 5 minutes unless `forceRefresh: true` is passed.
+ */
+export async function fetchDailyAttendanceSessionsByDate(
+  date: string,
+  options?: { forceRefresh?: boolean }
+): Promise<AttendanceSession[]> {
+  const cleanDate = String(date || '').trim();
+  if (!cleanDate) return [];
+
+  const cached = dailySessionsByDateCache.get(cleanDate);
+  const now = Date.now();
+  if (cached && !options?.forceRefresh && now - cached.fetchedAt < DAILY_DATE_CACHE_TTL_MS) {
+    return cached.sessions;
+  }
+
+  if (!db) {
+    return Array.from(sessionsStore.values()).filter((s) => s.date === cleanDate);
+  }
+
+  const cacheKey = `attendanceSessions:byDate:${cleanDate}`;
+  if (options?.forceRefresh) {
+    invalidateSharedChannels(cacheKey);
+  }
+
+  const fetchBatch = async (): Promise<AttendanceSession[]> => {
+    await waitForFirebaseAuthReady(auth);
+    const startedAt = Date.now();
+    const q = query(
+      collection(db, 'attendanceSessions'),
+      where('date', '==', cleanDate),
+      limit(200)
+    );
+    const snap = await getDocs(q);
+    recordOneShotRead({
+      collection: 'attendanceSessions',
+      label: 'admin_daily_attendance_by_date',
+      source: 'attendanceService.fetchDailyAttendanceSessionsByDate',
+      operation: 'getDocs',
+      docCount: snap.size,
+      fromCache: isSnapshotFromCache(snap),
+      durationMs: Date.now() - startedAt,
+      fetchMode: options?.forceRefresh ? 'manual' : 'initial',
+    });
+
+    const results: AttendanceSession[] = [];
+    snap.forEach((docSnap) => {
+      const data = docSnap.data() as AttendanceSession;
+      if (data && (data.id || docSnap.id)) {
+        const normalized: AttendanceSession = {
+          ...data,
+          id: data.id || docSnap.id,
+        };
+        results.push(normalized);
+        sessionsStore.set(normalized.id, normalized);
+      }
+    });
+
+    dailySessionsByDateCache.set(cleanDate, {
+      fetchedAt: Date.now(),
+      sessions: results,
+    });
+    return results;
+  };
+
+  try {
+    return options?.forceRefresh
+      ? await fetchBatch()
+      : await getCachedOrFetch<AttendanceSession[]>(cacheKey, fetchBatch, DAILY_DATE_CACHE_TTL_MS);
+  } catch (err) {
+    console.info('[Attendance Service] Batch date fetch notice:', err);
+    return cached?.sessions || Array.from(sessionsStore.values()).filter((s) => s.date === cleanDate);
+  }
+}
+
+/**
+ * Matches a list of attendance sessions (from `fetchDailyAttendanceSessionsByDate`) to a section label.
+ */
+export function matchAttendanceSessionForSection(
+  sessions: AttendanceSession[],
+  classKey: string,
+  sectionId?: string
+): AttendanceSession | null {
+  const cleanKey = normalizeClassKey(classKey);
+  const cleanSectionId = String(sectionId || '').trim().toLowerCase();
+  const compactTarget = normalizeAcademicKey(classKey).replace(/\s+/g, '');
+
+  for (const sess of sessions) {
+    if (cleanSectionId && sess.sectionId && sess.sectionId.trim().toLowerCase() === cleanSectionId) {
+      return sess;
+    }
+    const sessKey = normalizeClassKey(sess.classId || sess.assignedClass || '');
+    if (cleanKey && sessKey && sessKey === cleanKey) {
+      return sess;
+    }
+    const compactSess = normalizeAcademicKey(sess.classId || sess.assignedClass || '').replace(/\s+/g, '');
+    if (compactTarget && compactSess && compactSess === compactTarget) {
+      return sess;
+    }
+    if (sess.id && cleanKey && sess.id.toLowerCase().startsWith(`${cleanKey}_`)) {
+      return sess;
+    }
+  }
+  return null;
+}
+
+/**
+ * Explicit manual refresh helper for CR/GR & reporting views.
+ * Bypasses local archive/session TTL caches to fetch fresh attendance records in one bounded query,
+ * updates `sessionsStore` and the persisted archive, and returns the sorted combined list.
+ */
+export async function refreshClassAttendanceSessionsNow(
+  classId: string,
+  options?: { liveWindowDays?: number }
+): Promise<AttendanceSession[]> {
+  const cleanClass = String(classId || '').trim();
+  if (!cleanClass) return [];
+
+  const effectiveLiveDays =
+    typeof options?.liveWindowDays === 'number' && options.liveWindowDays >= 1
+      ? Math.min(30, Math.round(options.liveWindowDays))
+      : 2;
+  const cutoffDate = getRollingAttendanceCutoffDateStr(effectiveLiveDays);
+
+  const memoryFallback = Array.from(sessionsStore.values())
+    .filter((s) => s.classId.toLowerCase() === cleanClass.toLowerCase())
+    .sort((a, b) => b.date.localeCompare(a.date));
+
+  if (!db) {
+    return memoryFallback;
+  }
+
+  try {
+    await waitForFirebaseAuthReady(auth);
+    const startedAt = Date.now();
+    let results: AttendanceSession[] = [];
+    try {
+      const q = query(
+        collection(db, 'attendanceSessions'),
+        where('classId', '==', cleanClass),
+        orderBy('date', 'desc'),
+        limit(120)
+      );
+      const snap = await getDocs(q);
+      recordOneShotRead({
+        collection: 'attendanceSessions',
+        label: 'class_attendance_manual_refresh',
+        source: 'attendanceService.refreshClassAttendanceSessionsNow',
+        operation: 'getDocs',
+        docCount: snap.size,
+        fromCache: isSnapshotFromCache(snap),
+        durationMs: Date.now() - startedAt,
+        fetchMode: 'manual',
+      });
+      snap.forEach((d) => {
+        const item = d.data() as AttendanceSession;
+        if (item) {
+          const normalized = { ...item, id: item.id || d.id };
+          results.push(normalized);
+          sessionsStore.set(normalized.id, normalized);
+        }
+      });
+    } catch {
+      const fallbackSnap = await getDocs(
+        query(collection(db, 'attendanceSessions'), where('classId', '==', cleanClass), limit(120))
+      );
+      fallbackSnap.forEach((d) => {
+        const item = d.data() as AttendanceSession;
+        if (item) {
+          const normalized = { ...item, id: item.id || d.id };
+          results.push(normalized);
+          sessionsStore.set(normalized.id, normalized);
+        }
+      });
+    }
+
+    results.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+    const olderSessions = results.filter((s) => s.date && s.date < cutoffDate);
+    writePersistedAttendanceArchive(cleanClass, cutoffDate, Date.now(), olderSessions);
+    invalidateSharedChannels(`attArchive:${cleanClass.toLowerCase()}`);
+
+    return results;
+  } catch (err) {
+    console.info('[Attendance Service] Manual refresh notice:', err);
+    return memoryFallback;
+  }
+}
+
+export interface MergeGenderTrackOptions {
+  genderScope?: StudentGender;
+  representativeRole?: RepresentativeRoleType;
+  isCorrection?: boolean;
+  correctionReason?: string;
+  hasOppositeGender?: boolean;
+}
+
+export type MergeGenderTrackResult =
+  | { ok: true; session: AttendanceSession }
+  | { ok: false; session: AttendanceSession; error: string };
+
+/**
+ * Pure dual-track attendance merger used inside Firestore transactions.
+ * Preserves opposite-gender student records and track metadata when CR (male)
+ * and GR (female) save into the same daily attendanceSessions document.
+ */
+export function mergeGenderTrackAttendanceSession(
+  existing: AttendanceSession | null,
+  session: AttendanceSession,
+  key: string,
+  options: MergeGenderTrackOptions = {}
+): MergeGenderTrackResult {
+  const {
+    genderScope,
+    representativeRole,
+    isCorrection = false,
+    correctionReason,
+    hasOppositeGender,
+  } = options;
+
+  const trackKey: 'maleTrack' | 'femaleTrack' | null =
+    genderScope === 'female' ? 'femaleTrack' : genderScope === 'male' ? 'maleTrack' : null;
+
+  if (existing && !isCorrection) {
+    if (trackKey) {
+      const existingTrack = existing[trackKey];
+      const legacySameGenderFinalized =
+        !existing.maleTrack &&
+        !existing.femaleTrack &&
+        existing.finalized &&
+        Object.values(existing.records || {}).some(
+          (r) => normalizeStudentGender(r.gender, 'male') === genderScope
+        );
+      if (existingTrack?.finalized || legacySameGenderFinalized) {
+        return {
+          ok: false,
+          session: existing,
+          error: `${genderScope === 'female' ? 'Girls' : 'Boys'} attendance for ${session.subjectName || session.classId} has already been recorded and finalized for ${session.displayDate}. To amend records, use the controlled correction workflow.`,
+        };
+      }
+    } else if (existing.finalized) {
+      return {
+        ok: false,
+        session: existing,
+        error: `Attendance for ${session.subjectName || session.classId} has already been recorded and finalized for ${session.displayDate}. To amend records, use the controlled correction workflow.`,
+      };
+    }
+  }
+
+  const nowIso = session.finalizedAt || new Date().toISOString();
+  const isIncomingEmpty = Object.keys(session.records || {}).length === 0;
+  let mergedRecords: Record<string, StudentAttendanceRecord> =
+    isIncomingEmpty && existing?.records && Object.keys(existing.records).length > 0
+      ? { ...existing.records }
+      : { ...(session.records || {}) };
+  let nextMaleTrack = existing?.maleTrack;
+  let nextFemaleTrack = existing?.femaleTrack;
+  let combinedTotal = session.totalEnrolled;
+  let combinedPresent = session.presentCount;
+  let combinedAbsent = session.absentCount;
+  let combinedUnmarked = session.unmarkedCount ?? 0;
+  let combinedPercentage = session.attendancePercentage;
+  let combinedFinalized = Boolean(session.finalized ?? true);
+
+  if (genderScope && trackKey) {
+    // Preserve all opposite-gender records from existing session so CR and GR never overwrite each other
+    const preservedOpposite: Record<string, StudentAttendanceRecord> = {};
+    const existingScoped: Record<string, StudentAttendanceRecord> = {};
+    if (existing?.records) {
+      for (const [recKey, rec] of Object.entries(existing.records)) {
+        const recGender = normalizeStudentGender(rec.gender, 'male');
+        if (recGender !== genderScope) {
+          preservedOpposite[recKey] = { ...rec, gender: recGender };
+        } else {
+          existingScoped[recKey] = { ...rec, gender: genderScope };
+        }
+      }
+    }
+
+    const incomingScoped: Record<string, StudentAttendanceRecord> = {};
+    for (const [recKey, rec] of Object.entries(session.records || {})) {
+      const normalizedStatus: StudentAttendanceRecord['status'] =
+        rec.status === 'present'
+          ? 'present'
+          : rec.status === 'absent'
+            ? 'absent'
+            : 'unmarked';
+      incomingScoped[recKey] = { ...rec, status: normalizedStatus, gender: genderScope };
+    }
+
+    // Keep latest non-empty submission: if incoming submission for this track is empty, retain existing scoped records
+    const hasIncomingNonEmpty = Object.keys(incomingScoped).length > 0;
+    const scopedRecords: Record<string, StudentAttendanceRecord> = hasIncomingNonEmpty
+      ? {
+          ...(!isCorrection ? existingScoped : {}),
+          ...incomingScoped,
+        }
+      : existingScoped;
+
+    mergedRecords = {
+      ...preservedOpposite,
+      ...scopedRecords,
+    };
+
+    const scopedList = Object.values(scopedRecords);
+    const scopedPresent = scopedList.filter((r) => r.status === 'present').length;
+    const scopedAbsent = scopedList.filter((r) => r.status === 'absent').length;
+    const scopedUnmarked = scopedList.filter((r) => r.status === 'unmarked').length;
+    const scopedTotal = scopedList.length;
+    const scopedMarked = scopedPresent + scopedAbsent;
+    const scopedPct = scopedMarked > 0 ? Math.round((scopedPresent / scopedMarked) * 100) : 0;
+
+    const resolvedRepRole: 'cr' | 'gr' =
+      representativeRole === 'gr' || genderScope === 'female' ? 'gr' : 'cr';
+
+    const existingTrack = existing?.[trackKey];
+    const explicitTrackDraft = Boolean(session[trackKey] && session[trackKey]?.finalized === false);
+    const shouldFinalizeTrack = explicitTrackDraft
+      ? false
+      : hasIncomingNonEmpty || session.finalized !== false;
+    const updatedTrack: AttendanceGenderTrackState = {
+      ...(existingTrack || {}),
+      gender: genderScope,
+      genderScope,
+      representativeRole: resolvedRepRole,
+      workflowStatus: shouldFinalizeTrack
+        ? 'confirmed'
+        : scopedMarked > 0
+          ? 'in_progress'
+          : 'draft',
+      finalized: shouldFinalizeTrack,
+      finalizedAt: shouldFinalizeTrack ? nowIso : existingTrack?.finalizedAt || '',
+      finalizedByUid: session.recordedByUid,
+      finalizedByName: session.recordedByName,
+      finalizedByEmail: session.recordedByEmail,
+      confirmedAt: shouldFinalizeTrack ? nowIso : existingTrack?.confirmedAt || null,
+      confirmedByUid: shouldFinalizeTrack ? session.recordedByUid : existingTrack?.confirmedByUid || null,
+      confirmedByName: shouldFinalizeTrack ? session.recordedByName : existingTrack?.confirmedByName || null,
+      confirmedByEmail: shouldFinalizeTrack ? session.recordedByEmail : existingTrack?.confirmedByEmail || null,
+      presentCount: scopedPresent,
+      absentCount: scopedAbsent,
+      lateCount: 0,
+      unmarkedCount: scopedUnmarked,
+      totalEnrolled: scopedTotal,
+      marked: scopedMarked,
+      attendancePercentage: scopedPct,
+    };
+
+    if (genderScope === 'male') {
+      nextMaleTrack = updatedTrack;
+    } else {
+      nextFemaleTrack = updatedTrack;
+    }
+
+    const allMerged = Object.values(mergedRecords);
+    combinedTotal = allMerged.length;
+    combinedPresent = allMerged.filter((r) => r.status === 'present').length;
+    combinedAbsent = allMerged.filter((r) => r.status === 'absent').length;
+    combinedUnmarked = allMerged.filter((r) => r.status === 'unmarked').length;
+    const combinedMarked = combinedPresent + combinedAbsent;
+    combinedPercentage = combinedMarked > 0 ? Math.round((combinedPresent / combinedMarked) * 100) : 0;
+
+    const oppositeTrackFinalized =
+      genderScope === 'male'
+        ? Boolean(nextFemaleTrack?.finalized)
+        : Boolean(nextMaleTrack?.finalized);
+    combinedFinalized =
+      shouldFinalizeTrack && (hasOppositeGender === false ? true : oppositeTrackFinalized);
+  }
+
+  // Keep Smart Attendance `entries` synchronized if present on existing doc
+  let nextEntries = existing?.entries ? { ...existing.entries } : session.entries;
+  if (nextEntries && genderScope) {
+    const byUid = new Map<string, StudentAttendanceRecord>();
+    const byRoll = new Map<string, StudentAttendanceRecord>();
+    for (const r of Object.values(mergedRecords)) {
+      if (r.studentUid) byUid.set(r.studentUid, r);
+      if (r.rollNumber) byRoll.set(r.rollNumber.toLowerCase(), r);
+    }
+    for (const [entryUid, entry] of Object.entries(nextEntries)) {
+      if (!entry) continue;
+      if (normalizeStudentGender(entry.gender, 'male') !== genderScope) continue;
+      const matched =
+        byUid.get(entryUid) ||
+        (entry.rollNumber ? byRoll.get(String(entry.rollNumber).toLowerCase()) : undefined);
+      if (matched && entry.status !== matched.status) {
+        nextEntries[entryUid] = {
+          ...entry,
+          status: matched.status,
+          updatedByUid: session.recordedByUid,
+          updatedByName: session.recordedByName,
+          updatedAt: nowIso,
+          revision: (entry.revision || 0) + 1,
+        };
+      }
+    }
+  }
+
+  let finalSession: AttendanceSession = {
+    ...(existing || {}),
+    ...session,
+    id: key,
+    status: combinedFinalized ? 'done' : 'pending',
+    totalEnrolled: combinedTotal,
+    presentCount: combinedPresent,
+    absentCount: combinedAbsent,
+    unmarkedCount: combinedUnmarked,
+    attendancePercentage: combinedPercentage,
+    records: mergedRecords,
+    ...(nextEntries ? { entries: nextEntries } : {}),
+    ...(nextMaleTrack ? { maleTrack: nextMaleTrack } : {}),
+    ...(nextFemaleTrack ? { femaleTrack: nextFemaleTrack } : {}),
+    ...(existing?.createdAt ? { createdAt: existing.createdAt } : {}),
+    finalized: combinedFinalized,
+    finalizedAt: nowIso,
+  };
+
+  if (isCorrection && existing) {
+    const revision: AttendanceCorrectionEntry = {
+      revisedAt: new Date().toISOString(),
+      revisedBy: session.recordedByName,
+      reason: correctionReason || 'Attendance adjustment',
+      previousPresentCount: existing.presentCount,
+      previousAbsentCount: existing.absentCount,
+      newPresentCount: combinedPresent,
+      newAbsentCount: combinedAbsent,
+    };
+
+    finalSession = {
+      ...finalSession,
+      revisions: [...(existing.revisions || []), revision],
+    };
+  }
+
+  return { ok: true, session: finalSession };
+}
+
+const inFlightAttendanceSaves = new Map<string, Promise<{ success: boolean; session: AttendanceSession; error?: string }>>();
+
+/**
  * Saves a finalized subject or whole-class attendance session.
- * Enforces:
- * - Deterministic session key per scheduled class occurrence.
- * - Idempotency & concurrency check preventing duplicate sessions.
+ * Uses a Firestore transaction so concurrent CR (Boys) and GR (Girls)
+ * submissions atomically merge into one combined section attendance record.
  */
 export async function saveDailyAttendanceSession(
   session: AttendanceSession,
@@ -365,6 +1064,7 @@ export async function saveDailyAttendanceSession(
   options?: {
     genderScope?: StudentGender;
     representativeRole?: RepresentativeRoleType;
+    hasOppositeGender?: boolean;
   }
 ): Promise<{ success: boolean; session: AttendanceSession; error?: string }> {
   // 0. Independent Server-Side CR/GR Authorization & Class Enforcement
@@ -388,227 +1088,373 @@ export async function saveDailyAttendanceSession(
     : getSessionKey(session.classId, session.date));
 
   const genderScope = options?.genderScope;
-  const trackKey: 'maleTrack' | 'femaleTrack' | null =
-    genderScope === 'female' ? 'femaleTrack' : genderScope === 'male' ? 'maleTrack' : null;
-  const repLabel = options?.representativeRole === 'gr' || genderScope === 'female' ? 'GR' : 'CR';
+  const dedupeKey = `${key}::${genderScope || 'all'}::${isCorrection ? 'corr' : 'mark'}`;
+  const existingInFlight = inFlightAttendanceSaves.get(dedupeKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
 
-  // 1. Concurrency / Duplicate check (scoped per gender track when genderScope is active)
-  const existing = sessionsStore.get(key) || await getDailyAttendanceSession(session.classId, session.date, session.subjectId, session.startTime);
-  if (existing && !isCorrection) {
-    if (trackKey) {
-      const existingTrack = existing[trackKey];
-      const legacySameGenderFinalized =
-        !existing.maleTrack &&
-        !existing.femaleTrack &&
-        existing.finalized &&
-        Object.values(existing.records || {}).some(
-          (r) => normalizeStudentGender(r.gender, 'male') === genderScope
-        );
-      if (existingTrack?.finalized || legacySameGenderFinalized) {
+  const runSave = async (): Promise<{ success: boolean; session: AttendanceSession; error?: string }> => {
+    const repLabel = options?.representativeRole === 'gr' || genderScope === 'female' ? 'GR' : 'CR';
+    let finalSession: AttendanceSession | null = null;
+
+    if (db) {
+      const docRef = doc(db, 'attendanceSessions', key);
+      try {
+        const txResult = await runTransaction(db, async (tx) => {
+          const snap = await tx.get(docRef);
+          const authoritativeExisting = snap.exists() ? (snap.data() as AttendanceSession) : null;
+          const mergeOutcome = mergeGenderTrackAttendanceSession(authoritativeExisting, session, key, {
+            genderScope,
+            representativeRole: options?.representativeRole,
+            isCorrection,
+            correctionReason,
+            hasOppositeGender: options?.hasOppositeGender,
+          });
+
+          if (!mergeOutcome.ok) {
+            return mergeOutcome;
+          }
+
+          tx.set(docRef, {
+            ...mergeOutcome.session,
+            updatedAt: serverTimestamp(),
+          });
+          return mergeOutcome;
+        });
+
+        if (!txResult.ok) {
+          const errOutcome = txResult as { ok: false; session: AttendanceSession; error: string };
+          return {
+            success: false,
+            session: errOutcome.session,
+            error: errOutcome.error,
+          };
+        }
+        finalSession = txResult.session;
+      } catch (err: any) {
+        const message = err?.message || 'Unable to save attendance record to Firestore.';
+        console.warn('[Attendance Service] Firestore transaction failed:', message);
         return {
           success: false,
-          session: existing,
-          error: `${genderScope === 'female' ? 'Girls' : 'Boys'} attendance for ${session.subjectName || session.classId} has already been recorded and finalized for ${session.displayDate}. To amend records, use the controlled correction workflow.`,
+          session,
+          error: message,
         };
       }
-    } else if (existing.finalized) {
-      return {
-        success: false,
-        session: existing,
-        error: `Attendance for ${session.subjectName || session.classId} has already been recorded and finalized for ${session.displayDate}. To amend records, use the controlled correction workflow.`,
-      };
-    }
-  }
-
-  const nowIso = session.finalizedAt || new Date().toISOString();
-  let mergedRecords: Record<string, StudentAttendanceRecord> = { ...(session.records || {}) };
-  let nextMaleTrack = existing?.maleTrack;
-  let nextFemaleTrack = existing?.femaleTrack;
-  let combinedTotal = session.totalEnrolled;
-  let combinedPresent = session.presentCount;
-  let combinedAbsent = session.absentCount;
-  let combinedPercentage = session.attendancePercentage;
-
-  if (genderScope && trackKey) {
-    // Preserve all opposite-gender records from existing session so CR and GR never overwrite each other
-    const preservedOpposite: Record<string, StudentAttendanceRecord> = {};
-    if (existing?.records) {
-      for (const [recKey, rec] of Object.entries(existing.records)) {
-        const recGender = normalizeStudentGender(rec.gender, 'male');
-        if (recGender !== genderScope) {
-          preservedOpposite[recKey] = { ...rec, gender: recGender };
-        }
-      }
-    }
-
-    const scopedRecords: Record<string, StudentAttendanceRecord> = {};
-    for (const [recKey, rec] of Object.entries(session.records || {})) {
-      scopedRecords[recKey] = { ...rec, gender: genderScope };
-    }
-
-    mergedRecords = {
-      ...preservedOpposite,
-      ...scopedRecords,
-    };
-
-    const scopedList = Object.values(scopedRecords);
-    const scopedPresent = scopedList.filter((r) => r.status === 'present').length;
-    const scopedAbsent = scopedList.filter((r) => r.status === 'absent').length;
-    const scopedTotal = scopedList.length;
-    const scopedPct = scopedTotal > 0 ? Math.round((scopedPresent / scopedTotal) * 100) : 0;
-
-    const updatedTrack: AttendanceGenderTrackState = {
-      gender: genderScope,
-      genderScope,
-      representativeRole: genderScope === 'female' ? 'gr' : 'cr',
-      workflowStatus: 'confirmed',
-      finalized: true,
-      finalizedAt: nowIso,
-      finalizedByUid: session.recordedByUid,
-      finalizedByName: session.recordedByName,
-      finalizedByEmail: session.recordedByEmail,
-      confirmedAt: nowIso,
-      confirmedByUid: session.recordedByUid,
-      confirmedByName: session.recordedByName,
-      confirmedByEmail: session.recordedByEmail,
-      presentCount: scopedPresent,
-      absentCount: scopedAbsent,
-      lateCount: 0,
-      unmarkedCount: 0,
-      totalEnrolled: scopedTotal,
-      attendancePercentage: scopedPct,
-    };
-
-    if (genderScope === 'male') {
-      nextMaleTrack = updatedTrack;
     } else {
-      nextFemaleTrack = updatedTrack;
-    }
-
-    const allMerged = Object.values(mergedRecords);
-    combinedTotal = allMerged.length;
-    combinedPresent = allMerged.filter((r) => r.status === 'present').length;
-    combinedAbsent = allMerged.filter((r) => r.status === 'absent').length;
-    combinedPercentage = combinedTotal > 0 ? Math.round((combinedPresent / combinedTotal) * 100) : 0;
-  }
-
-  let finalSession: AttendanceSession = {
-    ...(existing || {}),
-    ...session,
-    id: key,
-    status: 'done',
-    totalEnrolled: combinedTotal,
-    presentCount: combinedPresent,
-    absentCount: combinedAbsent,
-    attendancePercentage: combinedPercentage,
-    records: mergedRecords,
-    ...(nextMaleTrack ? { maleTrack: nextMaleTrack } : {}),
-    ...(nextFemaleTrack ? { femaleTrack: nextFemaleTrack } : {}),
-    finalized: true,
-    finalizedAt: nowIso,
-  };
-
-  // 2. Handle correction revision metadata
-  if (isCorrection && existing) {
-    const revision: AttendanceCorrectionEntry = {
-      revisedAt: new Date().toISOString(),
-      revisedBy: session.recordedByName,
-      reason: correctionReason || 'Attendance adjustment',
-      previousPresentCount: existing.presentCount,
-      previousAbsentCount: existing.absentCount,
-      newPresentCount: combinedPresent,
-      newAbsentCount: combinedAbsent,
-    };
-
-    finalSession = {
-      ...finalSession,
-      revisions: [...(existing.revisions || []), revision],
-    };
-  }
-
-  // 3. Store in memory
-  sessionsStore.set(key, finalSession);
-
-  // 4. Persist to Firestore
-  if (db) {
-    try {
-      const docRef = doc(db, 'attendanceSessions', key);
-      await setDoc(docRef, {
-        ...finalSession,
-        updatedAt: serverTimestamp(),
+      const existing = sessionsStore.get(key) || null;
+      const mergeOutcome = mergeGenderTrackAttendanceSession(existing, session, key, {
+        genderScope,
+        representativeRole: options?.representativeRole,
+        isCorrection,
+        correctionReason,
+        hasOppositeGender: options?.hasOppositeGender,
       });
-    } catch (err: any) {
-      console.warn('[Attendance Service] Firestore sync notice:', err?.message || err);
+      if (!mergeOutcome.ok) {
+        const errOutcome = mergeOutcome as { ok: false; session: AttendanceSession; error: string };
+        return {
+          success: false,
+          session: errOutcome.session,
+          error: errOutcome.error,
+        };
+      }
+      finalSession = mergeOutcome.session;
     }
-  }
 
-  // 5. Record audit log
-  await recordAuditLog({
-    action: isCorrection ? `${repLabel} Attendance Corrected` : `${repLabel} Attendance Finalized`,
-    performedBy: session.recordedByEmail,
-    details: `${session.subjectName ? `[${session.subjectName}] ` : ''}${session.classId}${genderScope ? ` [${genderScope === 'female' ? 'Girls' : 'Boys'}]` : ''} (${session.displayDate} ${session.startTime || ''}): ${session.presentCount} Present, ${session.absentCount} Absent (${session.attendancePercentage}%)${
-      isCorrection ? ` - Reason: ${correctionReason}` : ''
-    }`,
-    category: 'academic',
-    status: 'success',
-  });
+    // Update local in-memory cache only after persistence succeeded
+    sessionsStore.set(key, finalSession);
+    if (finalSession.date) {
+      dailySessionsByDateCache.delete(finalSession.date);
+      invalidateSharedChannels(`attendanceSessions:byDate:${finalSession.date}`);
+    }
 
-  return {
-    success: true,
-    session: finalSession,
+    // If an attendance session older than the 14-day rolling live window is created or corrected,
+    // bump the section sync signal so Student/CR/Teacher archive caches refresh promptly.
+    const cutoffDate = getRollingAttendanceCutoffDateStr(ATTENDANCE_LIVE_WINDOW_DAYS);
+    if (db && (isCorrection || (finalSession.date && finalSession.date < cutoffDate))) {
+      void bumpSectionContentSync({
+        sectionId: finalSession.sectionId,
+        classId: finalSession.classId,
+        assignedClass: finalSession.assignedClass || finalSession.classId,
+        channels: ['attendanceHistory'],
+      });
+    }
+
+    // Record audit log
+    await recordAuditLog({
+      action: isCorrection ? `${repLabel} Attendance Corrected` : `${repLabel} Attendance Finalized`,
+      performedBy: session.recordedByEmail,
+      details: `${session.subjectName ? `[${session.subjectName}] ` : ''}${session.classId}${genderScope ? ` [${genderScope === 'female' ? 'Girls' : 'Boys'}]` : ''} (${session.displayDate} ${session.startTime || ''}): ${session.presentCount} Present, ${session.absentCount} Absent (${session.attendancePercentage}%)${
+        isCorrection ? ` - Reason: ${correctionReason}` : ''
+      }`,
+      category: 'academic',
+      status: 'success',
+    });
+
+    return {
+      success: true,
+      session: finalSession,
+    };
   };
+
+  const promise = runSave().finally(() => {
+    inFlightAttendanceSaves.delete(dedupeKey);
+  });
+  inFlightAttendanceSaves.set(dedupeKey, promise);
+  return promise;
 }
 
 export const saveSubjectAttendanceSession = saveDailyAttendanceSession;
 
 /**
- * Subscribes to real-time attendance sessions for a class
+ * Subscribes to real-time attendance sessions for a class using a rolling live window
+ * (`date >= cutoffDate`, default 14 days for CRs or configurable e.g. 2 days for Teachers)
+ * seamlessly merged with locally cached finalized older history (`date < cutoffDate`).
  */
 export function subscribeToClassAttendance(
   classId: string,
-  onUpdate: (sessions: AttendanceSession[]) => void
+  onUpdate: (sessions: AttendanceSession[]) => void,
+  options?: {
+    sectionId?: string;
+    liveWindowDays?: number;
+    pauseOnHidden?: boolean;
+    gracePeriodMs?: number;
+  }
 ): () => void {
-  // Initial callback with memory cache
-  const memorySessions = Array.from(sessionsStore.values()).filter(
-    (s) => s.classId.toLowerCase() === classId.toLowerCase()
-  );
-  onUpdate(memorySessions);
+  const cleanClass = String(classId || '').trim();
+  const cleanSectionId = String(options?.sectionId || '').trim();
+  const effectiveLiveDays =
+    typeof options?.liveWindowDays === 'number' && options.liveWindowDays >= 1
+      ? Math.min(30, Math.round(options.liveWindowDays))
+      : ATTENDANCE_LIVE_WINDOW_DAYS;
+  const cutoffDate = getRollingAttendanceCutoffDateStr(effectiveLiveDays);
+  const initialArchive = readPersistedAttendanceArchive(cleanClass);
 
-  if (!db) {
+  // Initial callback with memory + persisted archive cache
+  const memorySessions = Array.from(sessionsStore.values()).filter(
+    (s) => s.classId.toLowerCase() === cleanClass.toLowerCase()
+  );
+  const initialMerged = mergeAttendanceSessionWindows(initialArchive?.sessions || [], memorySessions);
+  if (initialMerged.length > 0 || !db || !cleanClass) {
+    onUpdate(initialMerged);
+  }
+
+  if (!db || !cleanClass) {
     return () => {};
   }
 
-  try {
-    const q = query(
-      collection(db, 'attendanceSessions'),
-      where('classId', '==', classId)
-    );
+  const channelKey =
+    effectiveLiveDays !== ATTENDANCE_LIVE_WINDOW_DAYS
+      ? `attendanceSessions:class:${cleanClass.toLowerCase()}:d${effectiveLiveDays}`
+      : `attendanceSessions:class:${cleanClass.toLowerCase()}`;
 
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const results: AttendanceSession[] = [];
-        snapshot.forEach((d) => {
-          const item = d.data() as AttendanceSession;
-          results.push(item);
-          sessionsStore.set(item.id, item);
+  return createSharedSubscription<AttendanceSession[]>(
+    channelKey,
+    (emit) => {
+      let disposed = false;
+      let unsub: (() => void) | null = null;
+      let unsubSync: (() => void) | null = null;
+      let unsubAuthRetry: (() => void) | null = null;
+      let hasRetriedAfterAuth = false;
+      let usedUnindexedFallback = false;
+      let attachedWithUid: string | null = null;
+
+      let currentArchive: AttendanceSession[] = initialArchive?.sessions || [];
+      let currentLive: AttendanceSession[] = memorySessions.filter((s) => s.date >= cutoffDate);
+      let latestKnownRevisionMs = initialArchive?.revisedAtMs || 0;
+
+      const emitCombinedWindow = () => {
+        if (disposed) return;
+        const merged = mergeAttendanceSessionWindows(currentArchive, currentLive);
+        // Roll any aged-out live sessions (< cutoffDate) into the persisted archive locally without extra reads
+        const agedLive = currentLive.filter((s) => s.date && s.date < cutoffDate);
+        if (agedLive.length > 0) {
+          const nextArchive = mergeAttendanceSessionWindows(currentArchive, agedLive).filter(
+            (s) => s.date && s.date < cutoffDate
+          );
+          currentArchive = nextArchive;
+          writePersistedAttendanceArchive(cleanClass, cutoffDate, latestKnownRevisionMs, nextArchive);
+        }
+        merged.forEach((item) => sessionsStore.set(item.id, item));
+        emit(merged);
+      };
+
+      const syncArchive = async (targetRevMs: number) => {
+        const loaded = await fetchClassAttendanceArchiveOnce(cleanClass, cutoffDate, targetRevMs);
+        if (disposed) return;
+        currentArchive = loaded;
+        if (targetRevMs > latestKnownRevisionMs) {
+          latestKnownRevisionMs = targetRevMs;
+        }
+        emitCombinedWindow();
+      };
+
+      try {
+        const tracker = recordListenerStart({
+          collection: 'attendanceSessions',
+          label: 'class_attendance_sessions_14d',
+          source: 'attendanceService.subscribeToClassAttendance',
         });
 
-        // Sort latest first
-        results.sort((a, b) => b.date.localeCompare(a.date));
-        onUpdate(results);
-      },
-      (error) => {
-        console.info('[Attendance Service] Realtime listener notice:', error.message);
-        onUpdate(memorySessions);
-      }
-    );
+        const liveResultLimit = effectiveLiveDays <= 3 ? 12 : 60;
+        const buildLiveQuery = (fallbackUnindexed: boolean) =>
+          fallbackUnindexed
+            ? query(
+                collection(db!, 'attendanceSessions'),
+                where('classId', '==', cleanClass),
+                limit(120)
+              )
+            : query(
+                collection(db!, 'attendanceSessions'),
+                where('classId', '==', cleanClass),
+                where('date', '>=', cutoffDate),
+                orderBy('date', 'desc'),
+                limit(liveResultLimit)
+              );
 
-    return unsubscribe;
-  } catch (err) {
-    console.info('[Attendance Service] Listener setup notice:', err);
-    return () => {};
-  }
+        const attachListener = () => {
+          if (disposed) return;
+          attachedWithUid = auth?.currentUser?.uid || null;
+          if (unsub) {
+            try {
+              unsub();
+            } catch {
+              // ignore
+            }
+            unsub = null;
+          }
+          const q = buildLiveQuery(usedUnindexedFallback);
+          unsub = onSnapshot(
+            q,
+            (snapshot) => {
+              tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+              const results: AttendanceSession[] = [];
+              snapshot.forEach((d) => {
+                const item = d.data() as AttendanceSession;
+                results.push(item);
+                sessionsStore.set(item.id, item);
+              });
+              currentLive = results;
+              emitCombinedWindow();
+            },
+            (error) => {
+              console.info('[Attendance Service] Realtime listener notice:', error.message);
+              const errCode = String((error as any)?.code || '').toLowerCase();
+              if (!usedUnindexedFallback && (errCode.includes('failed-precondition') || error.message.toLowerCase().includes('index'))) {
+                usedUnindexedFallback = true;
+                attachListener();
+                return;
+              }
+              emitCombinedWindow();
+              if (!hasRetriedAfterAuth && auth) {
+                if (!attachedWithUid && auth.currentUser) {
+                  hasRetriedAfterAuth = true;
+                  attachListener();
+                } else if (!auth.currentUser && !unsubAuthRetry) {
+                  unsubAuthRetry = onAuthStateChanged(auth, (user) => {
+                    if (user && !disposed && !hasRetriedAfterAuth) {
+                      hasRetriedAfterAuth = true;
+                      unsubAuthRetry?.();
+                      unsubAuthRetry = null;
+                      attachListener();
+                    }
+                  });
+                }
+              }
+            }
+          );
+        };
+
+        void syncArchive(latestKnownRevisionMs);
+
+        unsubSync = subscribeToSectionContentSync(
+          { sectionId: cleanSectionId || undefined, classId: cleanClass },
+          (syncDoc) => {
+            if (disposed || !syncDoc) return;
+            const revMs = resolveSyncTimestampForChannel(syncDoc, 'attendanceHistory');
+            if (revMs > latestKnownRevisionMs) {
+              latestKnownRevisionMs = revMs;
+              void syncArchive(revMs);
+            }
+          }
+        );
+
+        if (auth && !auth.currentUser) {
+          void waitForFirebaseAuthReady(auth).then(() => {
+            if (!disposed) attachListener();
+          });
+        } else {
+          attachListener();
+        }
+
+        return () => {
+          disposed = true;
+          unsubAuthRetry?.();
+          unsub?.();
+          unsubSync?.();
+          tracker.recordEnd();
+        };
+      } catch (err) {
+        console.info('[Attendance Service] Listener setup notice:', err);
+        return () => {};
+      }
+    },
+    (list) => {
+      list.forEach((item) => sessionsStore.set(item.id, item));
+      onUpdate(list);
+    },
+    {
+      userScoped: true,
+      pauseOnHidden: Boolean(options?.pauseOnHidden),
+      gracePeriodMs: options?.gracePeriodMs,
+      fetchOnce: async () => {
+        await waitForFirebaseAuthReady(auth);
+        let liveResults: AttendanceSession[] = [];
+        try {
+          const startedAt = Date.now();
+          const q = query(
+            collection(db, 'attendanceSessions'),
+            where('classId', '==', cleanClass),
+            where('date', '>=', cutoffDate),
+            orderBy('date', 'desc'),
+            limit(effectiveLiveDays <= 3 ? 12 : 60)
+          );
+          const snapshot = await getDocs(q);
+          recordOneShotRead({
+            collection: 'attendanceSessions',
+            label: effectiveLiveDays <= 3 ? 'class_attendance_2d_offhours' : 'class_attendance_14d_offhours',
+            source: 'attendanceService.subscribeToClassAttendance',
+            operation: 'getDocs',
+            docCount: snapshot.size,
+            fromCache: isSnapshotFromCache(snapshot),
+            durationMs: Date.now() - startedAt,
+            fetchMode: 'initial',
+          });
+          snapshot.forEach((d) => {
+            const item = d.data() as AttendanceSession;
+            liveResults.push(item);
+            sessionsStore.set(item.id, item);
+          });
+        } catch {
+          const fallbackSnap = await getDocs(
+            query(collection(db, 'attendanceSessions'), where('classId', '==', cleanClass), limit(120))
+          );
+          fallbackSnap.forEach((d) => {
+            const item = d.data() as AttendanceSession;
+            liveResults.push(item);
+            sessionsStore.set(item.id, item);
+          });
+        }
+        const archived = await fetchClassAttendanceArchiveOnce(cleanClass, cutoffDate);
+        return mergeAttendanceSessionWindows(archived, liveResults);
+      },
+      metrics: {
+        collection: 'attendanceSessions',
+        label: effectiveLiveDays <= 3 ? 'class_attendance_sessions_2d' : 'class_attendance_sessions_14d',
+        source: 'attendanceService.subscribeToClassAttendance',
+      },
+    }
+  );
 }
 
 /**
@@ -654,7 +1500,8 @@ export function subscribeToStudentPersonalAttendance(
   classId: string,
   studentRollOrId: string,
   studentEmail: string | undefined,
-  onUpdate: (records: DailyAttendanceRecord[]) => void
+  onUpdate: (records: DailyAttendanceRecord[]) => void,
+  options?: { sectionId?: string }
 ): () => void {
   const cleanClass = (classId || 'BSSE 1A').trim();
   const cleanRoll = (studentRollOrId || '').trim().toLowerCase();
@@ -681,6 +1528,7 @@ export function subscribeToStudentPersonalAttendance(
         );
 
       if (matchedRecord) {
+        if (matchedRecord.status === 'unmarked') return;
         const recGender = normalizeStudentGender(matchedRecord.gender, 'male');
         const trackFinalized =
           recGender === 'female'
@@ -691,7 +1539,7 @@ export function subscribeToStudentPersonalAttendance(
         list.push({
           date: sess.displayDate || sess.date,
           dayOfWeek: sess.dayOfWeek || 'Day',
-          status: matchedRecord.status,
+          status: matchedRecord.status === 'present' ? 'present' : 'absent',
           finalized: true,
           notes:
             matchedRecord.notes ||
@@ -714,10 +1562,14 @@ export function subscribeToStudentPersonalAttendance(
   memorySessions.sort((a, b) => b.date.localeCompare(a.date));
   onUpdate(extractPersonalRecords(memorySessions));
 
-  // Subscribe to class attendance
-  const unsubscribe = subscribeToClassAttendance(cleanClass, (liveSessions) => {
-    onUpdate(extractPersonalRecords(liveSessions));
-  });
+  // Subscribe to class attendance (rolling 14-day live window + cached finalized history)
+  const unsubscribe = subscribeToClassAttendance(
+    cleanClass,
+    (liveSessions) => {
+      onUpdate(extractPersonalRecords(liveSessions));
+    },
+    options
+  );
 
   return unsubscribe;
 }
@@ -730,7 +1582,8 @@ export function subscribeToStudentSubjectWiseAttendance(
   classId: string,
   studentRollOrId: string,
   studentEmail: string | undefined,
-  onUpdate: (summary: StudentSubjectAttendanceSummary) => void
+  onUpdate: (summary: StudentSubjectAttendanceSummary) => void,
+  options?: { sectionId?: string }
 ): () => void {
   const cleanClass = (classId || 'BSCS 3A').trim();
   const cleanRoll = (studentRollOrId || '').trim().toLowerCase();
@@ -759,7 +1612,7 @@ export function subscribeToStudentSubjectWiseAttendance(
             (cleanEmail && r.studentEmail && r.studentEmail.toLowerCase() === cleanEmail)
         );
 
-      if (!matchedRecord) return; // Student was not in roster or record missing
+      if (!matchedRecord || matchedRecord.status === 'unmarked') return; // Student was unmarked or record missing
       const recGender = normalizeStudentGender(matchedRecord.gender, 'male');
       const trackFinalized =
         recGender === 'female'
@@ -767,10 +1620,12 @@ export function subscribeToStudentSubjectWiseAttendance(
           : Boolean(sess.maleTrack?.finalized || (sess.finalized && !sess.maleTrack));
       if (!trackFinalized) return;
 
+      const normalizedStatus: 'present' | 'absent' =
+        matchedRecord.status === 'present' ? 'present' : 'absent';
       const subjKey = sess.subjectId || sess.subjectName || 'General';
       const subjName = sess.subjectName || sess.classId || 'Subject Class';
       const subjCode = sess.subjectCode || '';
-      const isPresent = matchedRecord.status === 'present';
+      const isPresent = normalizedStatus === 'present';
 
       totalEligibleSessions++;
       if (isPresent) totalPresentSessions++;
@@ -802,7 +1657,7 @@ export function subscribeToStudentSubjectWiseAttendance(
         displayDate: sess.displayDate || sess.date,
         dayOfWeek: sess.dayOfWeek || 'Class Day',
         time: sess.displayTime || sess.startTime || 'Scheduled Time',
-        status: matchedRecord.status,
+        status: normalizedStatus,
         notes: matchedRecord.notes,
       };
 
@@ -817,7 +1672,7 @@ export function subscribeToStudentSubjectWiseAttendance(
         displayDate: sess.displayDate || sess.date,
         dayOfWeek: sess.dayOfWeek || 'Class Day',
         time: sess.displayTime || sess.startTime || 'Scheduled Time',
-        status: matchedRecord.status,
+        status: normalizedStatus,
         notes: matchedRecord.notes,
       });
     });
@@ -852,9 +1707,13 @@ export function subscribeToStudentSubjectWiseAttendance(
   onUpdate(computeSummary(cachedSessions));
 
   // Subscribe to live Firestore sessions
-  const unsubscribe = subscribeToClassAttendance(cleanClass, (liveSessions) => {
-    onUpdate(computeSummary(liveSessions));
-  });
+  const unsubscribe = subscribeToClassAttendance(
+    cleanClass,
+    (liveSessions) => {
+      onUpdate(computeSummary(liveSessions));
+    },
+    options
+  );
 
   return unsubscribe;
 }
@@ -893,6 +1752,10 @@ export function subscribeToRealClassStudents(
     sectionName?: string | null;
     includeSuspended?: boolean;
     genderScope?: StudentGender | 'all';
+    mode?: 'live' | 'cached_ttl';
+    ttlMs?: number;
+    gracePeriodMs?: number;
+    teacherScoped?: boolean;
   }
 ): () => void {
   const cleanAssignedClass = String(assignedClass || '').trim();
@@ -1106,50 +1969,130 @@ export function subscribeToRealClassStudents(
     };
 
     const scopedSectionId = String(targetSection.sectionId || '').trim();
-    const usersChannelKey = scopedSectionId
-      ? `roster:users:section:${scopedSectionId}`
-      : 'roster:users:legacy_all';
-    const enrollmentsChannelKey = scopedSectionId
-      ? `roster:enrollments:section:${scopedSectionId}`
-      : 'roster:enrollments:legacy_all';
+    const hasConcreteAssignedClass = Boolean(
+      cleanAssignedClass &&
+        normalizedLabel &&
+        normalizedLabel !== 'all' &&
+        normalizedLabel !== 'all classes'
+    );
+    const fallbackAssignedClass = hasConcreteAssignedClass
+      ? cleanAssignedClass
+      : targetSection.className && targetSection.sectionName
+        ? `${targetSection.className} - Section ${targetSection.sectionName}`
+        : '';
+
+    if (!scopedSectionId && !fallbackAssignedClass) {
+      onUpdate([]);
+      return () => {};
+    }
+
+    const rosterMode: 'live' | 'cached_ttl' = sectionScope?.mode === 'cached_ttl' ? 'cached_ttl' : 'live';
+    const rosterTtlMs = sectionScope?.ttlMs ?? 12 * 60 * 1000;
+    const rosterGraceMs = sectionScope?.gracePeriodMs ?? (rosterMode === 'cached_ttl' ? 90_000 : 3000);
+    const isTeacherScoped = Boolean(sectionScope?.teacherScoped);
+
+    // When Teacher Portal scopes by concrete sectionId, avoid redundant assignedClass queries and skip
+    // studentEnrollments (which are restricted to Admin/Student/Rep in firestore.rules).
+    const useDualClassFallback = !isTeacherScoped || !scopedSectionId;
+    const effectiveFallbackClass = useDualClassFallback ? fallbackAssignedClass : '';
+
+    const usersChannelKey =
+      scopedSectionId && effectiveFallbackClass
+        ? `roster:users:sec_cls:${scopedSectionId}:${effectiveFallbackClass.toLowerCase()}`
+        : scopedSectionId
+          ? `roster:users:section:${scopedSectionId}`
+          : `roster:users:class:${effectiveFallbackClass.toLowerCase()}`;
+    const enrollmentsChannelKey =
+      scopedSectionId && effectiveFallbackClass
+        ? `roster:enrollments:sec_cls:${scopedSectionId}:${effectiveFallbackClass.toLowerCase()}`
+        : scopedSectionId
+          ? `roster:enrollments:section:${scopedSectionId}`
+          : `roster:enrollments:class:${effectiveFallbackClass.toLowerCase()}`;
+
+    const parseRosterUserDoc = (d: any): (Partial<AdminUser> & { id: string; uid?: string; email: string }) | null => {
+      if (!d.exists()) return null;
+      const data = d.data();
+      if (data.status === 'deleted' || data.deleted === true || data.accountStatus === 'deleted') {
+        return null;
+      }
+      const canonicalUid =
+        data.uid ||
+        data.firebaseUid ||
+        (!d.id.includes('@') && !d.id.includes('_') && !d.id.startsWith('u-') ? d.id : undefined);
+      return {
+        ...(data as Partial<AdminUser>),
+        id: d.id,
+        uid: canonicalUid,
+        email: String(data.email || '').trim().toLowerCase(),
+        name: String(data.name || data.fullName || ''),
+      };
+    };
 
     const unsubUsers = createSharedSubscription<
       Array<Partial<AdminUser> & { id: string; uid?: string; email: string }>
     >(
       usersChannelKey,
       (emit) => {
-        const usersSource = scopedSectionId
-          ? query(collection(db, 'users'), where('sectionId', '==', scopedSectionId))
-          : collection(db, 'users');
-        return onSnapshot(
-          usersSource,
-          (snapshot) => {
-            const parsed: Array<Partial<AdminUser> & { id: string; uid?: string; email: string }> = [];
-            snapshot.forEach((d) => {
-              if (!d.exists()) return;
-              const data = d.data();
-              if (data.status === 'deleted' || data.deleted === true || data.accountStatus === 'deleted') {
-                return;
-              }
-              const canonicalUid =
-                data.uid ||
-                data.firebaseUid ||
-                (!d.id.includes('@') && !d.id.includes('_') && !d.id.startsWith('u-') ? d.id : undefined);
-              parsed.push({
-                ...(data as Partial<AdminUser>),
-                id: d.id,
-                uid: canonicalUid,
-                email: String(data.email || '').trim().toLowerCase(),
-                name: String(data.name || data.fullName || ''),
-              });
-            });
-            emit(parsed);
-          },
-          (err) => {
-            console.info('[Attendance Service] Real students listener notice:', err.message);
-            emit([]);
+        const tracker = recordListenerStart({
+          collection: 'users',
+          label: scopedSectionId ? 'roster_users_by_section' : 'roster_users_by_class',
+          source: 'attendanceService.subscribeToRealClassStudents',
+        });
+        const bySecParsed = new Map<string, Partial<AdminUser> & { id: string; uid?: string; email: string }>();
+        const byClassParsed = new Map<string, Partial<AdminUser> & { id: string; uid?: string; email: string }>();
+
+        const emitMerged = () => {
+          const merged = new Map<string, Partial<AdminUser> & { id: string; uid?: string; email: string }>();
+          for (const [k, v] of bySecParsed.entries()) merged.set(k, v);
+          for (const [k, v] of byClassParsed.entries()) {
+            if (!merged.has(k)) merged.set(k, v);
           }
-        );
+          emit(Array.from(merged.values()));
+        };
+
+        const unsubSec = scopedSectionId
+          ? onSnapshot(
+              query(collection(db, 'users'), where('sectionId', '==', scopedSectionId), limit(250)),
+              (snapshot) => {
+                tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+                bySecParsed.clear();
+                snapshot.forEach((d) => {
+                  const p = parseRosterUserDoc(d);
+                  if (p) bySecParsed.set(p.uid || p.id, p);
+                });
+                emitMerged();
+              },
+              (err) => {
+                console.info('[Attendance Service] Real students section listener notice:', err.message);
+                emitMerged();
+              }
+            )
+          : null;
+
+        const unsubClass = effectiveFallbackClass
+          ? onSnapshot(
+              query(collection(db, 'users'), where('assignedClass', '==', effectiveFallbackClass), limit(250)),
+              (snapshot) => {
+                tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+                byClassParsed.clear();
+                snapshot.forEach((d) => {
+                  const p = parseRosterUserDoc(d);
+                  if (p) byClassParsed.set(p.uid || p.id, p);
+                });
+                emitMerged();
+              },
+              (err) => {
+                console.info('[Attendance Service] Real students class listener notice:', err.message);
+                emitMerged();
+              }
+            )
+          : null;
+
+        return () => {
+          if (unsubSec) unsubSec();
+          if (unsubClass) unsubClass();
+          tracker.recordEnd();
+        };
       },
       (parsed) => {
         latestUsers = parsed;
@@ -1158,23 +2101,70 @@ export function subscribeToRealClassStudents(
           void hydrateMissingEnrolledUsers(latestEnrollments);
         }
         recomputeRoster();
+      },
+      {
+        mode: rosterMode,
+        fetchOnceTtlMs: rosterTtlMs,
+        gracePeriodMs: rosterGraceMs,
+        userScoped: true,
+        fetchOnce: async () => {
+          await waitForFirebaseAuthReady(auth);
+          const merged = new Map<string, Partial<AdminUser> & { id: string; uid?: string; email: string }>();
+          if (scopedSectionId) {
+            const secSnap = await getDocs(
+              query(collection(db, 'users'), where('sectionId', '==', scopedSectionId), limit(250))
+            );
+            secSnap.forEach((d) => {
+              const p = parseRosterUserDoc(d);
+              if (p) merged.set(p.uid || p.id, p);
+            });
+          }
+          if (effectiveFallbackClass) {
+            const clsSnap = await getDocs(
+              query(collection(db, 'users'), where('assignedClass', '==', effectiveFallbackClass), limit(250))
+            );
+            clsSnap.forEach((d) => {
+              const p = parseRosterUserDoc(d);
+              const key = p?.uid || p?.id;
+              if (p && key && !merged.has(key)) merged.set(key, p);
+            });
+          }
+          return Array.from(merged.values());
+        },
+        metrics: {
+          collection: 'users',
+          label: scopedSectionId ? 'roster_users_by_section' : 'roster_users_by_class',
+          source: 'attendanceService.subscribeToRealClassStudents',
+        },
       }
     );
 
-    const unsubEnrollments = createSharedSubscription<StudentEnrollment[]>(
-      enrollmentsChannelKey,
-      (emit) => {
-        const enrollmentsSource = scopedSectionId
-          ? query(collection(db, 'studentEnrollments'), where('sectionId', '==', scopedSectionId))
-          : collection(db, 'studentEnrollments');
-        return onSnapshot(
-          enrollmentsSource,
-          (snapshot) => {
-            const list: StudentEnrollment[] = [];
-            snapshot.forEach((d) => {
-              if (!d.exists()) return;
+    const unsubEnrollments = isTeacherScoped
+      ? () => {}
+      : createSharedSubscription<StudentEnrollment[]>(
+          enrollmentsChannelKey,
+          (emit) => {
+            const tracker = recordListenerStart({
+              collection: 'studentEnrollments',
+              label: scopedSectionId ? 'roster_enrollments_by_section' : 'roster_enrollments_by_class',
+              source: 'attendanceService.subscribeToRealClassStudents',
+            });
+            const bySecEnrollments = new Map<string, StudentEnrollment>();
+            const byClassEnrollments = new Map<string, StudentEnrollment>();
+
+            const emitMergedEnrollments = () => {
+              const merged = new Map<string, StudentEnrollment>();
+              for (const [k, v] of bySecEnrollments.entries()) merged.set(k, v);
+              for (const [k, v] of byClassEnrollments.entries()) {
+                if (!merged.has(k)) merged.set(k, v);
+              }
+              emit(Array.from(merged.values()));
+            };
+
+            const parseEnrollmentDoc = (d: any): StudentEnrollment | null => {
+              if (!d.exists()) return null;
               const data = d.data();
-              list.push({
+              return {
                 id: String(data.id || d.id),
                 studentUid: String(data.studentUid || ''),
                 studentEmail: String(data.studentEmail || '').trim().toLowerCase(),
@@ -1189,21 +2179,116 @@ export function subscribeToRealClassStudents(
                 status: (data.status || 'active') as StudentEnrollment['status'],
                 registrationStatus: data.registrationStatus === 'pending' ? 'pending' : 'approved',
                 enrolledAt: String(data.enrolledAt || ''),
-              });
-            });
-            emit(list);
+              };
+            };
+
+            const unsubSecEnr = scopedSectionId
+              ? onSnapshot(
+                  query(collection(db, 'studentEnrollments'), where('sectionId', '==', scopedSectionId), limit(250)),
+                  (snapshot) => {
+                    tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+                    bySecEnrollments.clear();
+                    snapshot.forEach((d) => {
+                      const enr = parseEnrollmentDoc(d);
+                      if (enr) bySecEnrollments.set(enr.studentUid || enr.id, enr);
+                    });
+                    emitMergedEnrollments();
+                  },
+                  () => {
+                    emitMergedEnrollments();
+                  }
+                )
+              : null;
+
+            const unsubClassEnr = effectiveFallbackClass
+              ? onSnapshot(
+                  query(
+                    collection(db, 'studentEnrollments'),
+                    where('assignedClass', '==', effectiveFallbackClass),
+                    limit(250)
+                  ),
+                  (snapshot) => {
+                    tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+                    byClassEnrollments.clear();
+                    snapshot.forEach((d) => {
+                      const enr = parseEnrollmentDoc(d);
+                      if (enr) byClassEnrollments.set(enr.studentUid || enr.id, enr);
+                    });
+                    emitMergedEnrollments();
+                  },
+                  () => {
+                    emitMergedEnrollments();
+                  }
+                )
+              : null;
+
+            return () => {
+              if (unsubSecEnr) unsubSecEnr();
+              if (unsubClassEnr) unsubClassEnr();
+              tracker.recordEnd();
+            };
           },
-          () => {
-            // Non-fatal if studentEnrollments cannot be queried; falls back cleanly to latestUsers Tier 2/3
+          (list) => {
+            latestEnrollments = list;
+            void hydrateMissingEnrolledUsers(list);
+            recomputeRoster();
+          },
+          {
+            fetchOnce: async () => {
+              await waitForFirebaseAuthReady(auth);
+              const merged = new Map<string, StudentEnrollment>();
+              const parseEnr = (d: any): StudentEnrollment | null => {
+                if (!d.exists()) return null;
+                const data = d.data();
+                return {
+                  id: String(data.id || d.id),
+                  studentUid: String(data.studentUid || ''),
+                  studentEmail: String(data.studentEmail || '').trim().toLowerCase(),
+                  studentName: String(data.studentName || ''),
+                  studentId: data.studentId ? String(data.studentId) : undefined,
+                  classId: String(data.classId || ''),
+                  className: String(data.className || ''),
+                  sectionId: String(data.sectionId || ''),
+                  sectionName: String(data.sectionName || ''),
+                  assignedClass: String(data.assignedClass || ''),
+                  academicSession: data.academicSession ? String(data.academicSession) : undefined,
+                  status: (data.status || 'active') as StudentEnrollment['status'],
+                  registrationStatus: data.registrationStatus === 'pending' ? 'pending' : 'approved',
+                  enrolledAt: String(data.enrolledAt || ''),
+                };
+              };
+              if (scopedSectionId) {
+                const secSnap = await getDocs(
+                  query(collection(db, 'studentEnrollments'), where('sectionId', '==', scopedSectionId), limit(250))
+                );
+                secSnap.forEach((d) => {
+                  const enr = parseEnr(d);
+                  if (enr) merged.set(enr.studentUid || enr.id, enr);
+                });
+              }
+              if (effectiveFallbackClass) {
+                const clsSnap = await getDocs(
+                  query(
+                    collection(db, 'studentEnrollments'),
+                    where('assignedClass', '==', effectiveFallbackClass),
+                    limit(250)
+                  )
+                );
+                clsSnap.forEach((d) => {
+                  const enr = parseEnr(d);
+                  const key = enr?.studentUid || enr?.id;
+                  if (enr && key && !merged.has(key)) merged.set(key, enr);
+                });
+              }
+              return Array.from(merged.values());
+            },
+            metrics: {
+              collection: 'studentEnrollments',
+              label: scopedSectionId ? 'roster_enrollments_by_section' : 'roster_enrollments_legacy_bounded',
+              source: 'attendanceService.subscribeToRealClassStudents',
+            },
           }
         );
-      },
-      (list) => {
-        latestEnrollments = list;
-        void hydrateMissingEnrolledUsers(list);
-        recomputeRoster();
-      }
-    );
 
     return () => {
       cancelled = true;
@@ -1218,4 +2303,15 @@ export function subscribeToRealClassStudents(
   }
 }
 
-
+/**
+ * Forces an immediate refresh of the cached teacher roster channel(s).
+ */
+export function refreshTeacherClassRosterCache(sectionId?: string | null): void {
+  const cleanSection = String(sectionId || '').trim();
+  if (cleanSection) {
+    invalidateSharedChannels(`roster:users:section:${cleanSection}`);
+    invalidateSharedChannels(`roster:users:sec_cls:${cleanSection}:`);
+  } else {
+    invalidateSharedChannels('roster:users:');
+  }
+}

@@ -6,6 +6,10 @@ import http from 'node:http';
 import {
   MAX_SOURCE_IMAGE_BYTES,
   MAX_OPTIMIZED_IMAGE_BYTES,
+  TARGET_AVATAR_DIMENSION,
+  MIN_AVATAR_DIMENSION,
+  HIGH_QUALITY_WEBP_QUALITIES,
+  computeAvatarOutputDimension,
   detectImageMagicBytes,
   validateProfileImageFileMeta,
   buildProfileImageCloudinaryTarget,
@@ -468,7 +472,11 @@ test('Firestore security rules enforce Cloudinary metadata schema and RBAC read 
   assert.match(firestoreRules, /val\.storageProvider == 'cloudinary'/);
   assert.match(firestoreRules, /awkum_classhub\/profile_images\//);
   assert.ok(firestoreRules.includes(String(MAX_OPTIMIZED_IMAGE_BYTES)));
-  assert.doesNotMatch(firestoreRules, /'secureUrl'|'url'/);
+  const validProfileImageValueMatch = firestoreRules.match(
+    /function validProfileImageValue\(val, expectedUid\)\s*\{[\s\S]*?\n\s*\}/
+  );
+  assert.ok(validProfileImageValueMatch, 'validProfileImageValue helper must exist');
+  assert.doesNotMatch(validProfileImageValueMatch[0], /'secureUrl'|'url'/);
   assert.match(
     firestoreRules,
     /allow list:\s*if isSignedIn\(\) && \(\s*isAdmin\(\) \|\|\s*isActiveTeacher\(\) \|\|\s*isActiveRep\(\) \|\|\s*resource\.data\.uid == request\.auth\.uid/
@@ -664,3 +672,77 @@ test('Backend API enforces auth, RBAC visibility, signed Cloudinary config, and 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('High-quality WebP policy targets up to 1024px at 90-92% quality within 512 KB cap', () => {
+  assert.equal(TARGET_AVATAR_DIMENSION, 1024);
+  assert.equal(MIN_AVATAR_DIMENSION, 256);
+  assert.equal(MAX_OPTIMIZED_IMAGE_BYTES, 512 * 1024);
+  assert.deepEqual([...HIGH_QUALITY_WEBP_QUALITIES], [0.92, 0.9, 0.86]);
+
+  assert.equal(computeAvatarOutputDimension(3000), 1024);
+  assert.equal(computeAvatarOutputDimension(1024), 1024);
+  assert.equal(computeAvatarOutputDimension(800), 800);
+  assert.equal(computeAvatarOutputDimension(120), 256);
+});
+
+test('ProfileImageModal closes immediately on Save without progress bar and queues background CDN upload', () => {
+  const modalSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/screens/ProfileImageModal.tsx'),
+    'utf8'
+  );
+
+  assert.match(modalSrc, /enqueueBackgroundProfileImageUpload\(/);
+  assert.match(modalSrc, /onSaved\(optimisticMetadata\)/);
+  assert.match(modalSrc, /onClose\(\)/);
+  assert.doesNotMatch(modalSrc, /role="progressbar"|Cancel Upload|progressPct|isUploading/);
+});
+
+test('PWA persistence: profileImageService & UserAvatar wait for Auth readiness, cache in scoped IndexedDB, and sync cleanly', () => {
+  const serviceSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/lib/profileImageService.ts'),
+    'utf8'
+  );
+  const avatarSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/common/UserAvatar.tsx'),
+    'utf8'
+  );
+  const offlineCacheSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/lib/offlineCacheService.ts'),
+    'utf8'
+  );
+
+  assert.match(serviceSrc, /waitForAuthReadiness/);
+  assert.match(serviceSrc, /awkum_avatar_blob_cache_v1/);
+  assert.match(serviceSrc, /subscribeToAvatarUpdates/);
+  assert.match(serviceSrc, /subscribeToBackgroundUploadNotices/);
+  assert.match(serviceSrc, /subscribeToProfileImageSync/);
+  assert.match(serviceSrc, /activeUploadControllers/);
+
+  assert.match(avatarSrc, /subscribeToAvatarUpdates/);
+  assert.match(avatarSrc, /peekCachedAvatarUrl/);
+  assert.doesNotMatch(avatarSrc, /onSnapshot|getDoc|firebase\/firestore/);
+
+  assert.match(offlineCacheSrc, /profileImage\?:\s*ProfileImageMetadata\s*\|\s*null/);
+});
+
+test('All four portals wire instant background profile image sync, offline profileImage retention, and global toast host', () => {
+  const root = process.cwd();
+  const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  const studentProfileSrc = fs.readFileSync(path.join(root, 'src/components/screens/ProfileScreen.tsx'), 'utf8');
+  const teacherProfileSrc = fs.readFileSync(path.join(root, 'src/components/teacher/TeacherProfileView.tsx'), 'utf8');
+  const crProfileSrc = fs.readFileSync(path.join(root, 'src/components/cr/CRProfileView.tsx'), 'utf8');
+  const adminSettingsSrc = fs.readFileSync(path.join(root, 'src/components/admin/SettingsSecurityView.tsx'), 'utf8');
+
+  assert.match(appSrc, /ProfileImageToastHost/);
+  assert.match(appSrc, /subscribeToProfileImageSync/);
+  assert.match(appSrc, /profileImage:\s*cachedSession\.profileImage\s*\?\?\s*null/);
+  assert.match(appSrc, /profileImage:\s*currentUser\.profileImage\s*\?\?\s*null/);
+
+  assert.match(crProfileSrc, /ProfileImageModal/);
+  assert.match(crProfileSrc, /portalContext="cr_portal"/);
+  assert.match(adminSettingsSrc, /ProfileImageModal/);
+  assert.match(adminSettingsSrc, /portalContext="admin_portal"/);
+  assert.match(teacherProfileSrc, /subscribeToProfileImageSync/);
+  assert.doesNotMatch(studentProfileSrc, /Your profile photo has been updated successfully\./);
+});
+

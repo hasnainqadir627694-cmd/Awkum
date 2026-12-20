@@ -45,12 +45,12 @@ import {
   deleteAcademicCalendarEntry,
   fetchAcademicCalendarEntries,
   fetchAcademicCalendarSettings,
+  invalidateAcademicCalendarCache,
   saveAcademicCalendarSettings,
-  subscribeToAcademicCalendarEntries,
-  subscribeToAcademicCalendarSettings,
   subscribeToPublishedSchedulesReadOnly,
   updateAcademicCalendarEntry,
 } from '../../lib/academicCalendarService';
+import { subscribeHeartbeatSync } from '../../lib/heartbeatSync';
 import {
   subscribeToAcademicClasses,
   subscribeToAcademicSections,
@@ -133,6 +133,7 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
   const [sections, setSections] = useState<AcademicSection[]>([]);
   const [publishedSchedules, setPublishedSchedules] = useState<RecurringSchedule[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // Semester boundary form state
@@ -184,50 +185,45 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
     }, 5000);
   };
 
-  // Load initial API state and live Firestore subscriptions
+  const loadCalendarData = React.useCallback(async (forceRefresh = false) => {
+    if (forceRefresh) {
+      invalidateAcademicCalendarCache();
+      setIsRefreshing(true);
+    } else {
+      setIsLoading(true);
+    }
+    setLoadError(null);
+    try {
+      const [settingsRes, entriesRes] = await Promise.all([
+        fetchAcademicCalendarSettings(),
+        fetchAcademicCalendarEntries({ status: 'all', pageSize: 150 }),
+      ]);
+      if (settingsRes.success) {
+        setSettings(settingsRes.settings);
+        setSessionName(settingsRes.settings.activeAcademicSession || '');
+        setSemesterStart(settingsRes.settings.semesterStartDate || '');
+        setSemesterEnd(settingsRes.settings.semesterEndDate || '');
+      }
+      if (entriesRes.success) {
+        setEntries(entriesRes.entries);
+      } else if (entriesRes.error) {
+        setLoadError(entriesRes.error);
+      }
+    } catch (err: any) {
+      setLoadError(err?.message || 'Unable to load academic calendar data.');
+    } finally {
+      setIsLoading(false);
+      setIsRefreshing(false);
+    }
+  }, []);
+
+  // Load on mount, refresh on 6-hour heartbeat or explicit Refresh, and keep critical structure/schedules live
   useEffect(() => {
     let cancelled = false;
-    setIsLoading(true);
-    setLoadError(null);
+    void loadCalendarData(false);
 
-    Promise.all([
-      fetchAcademicCalendarSettings(),
-      fetchAcademicCalendarEntries({ status: 'all', pageSize: 100 }),
-    ])
-      .then(([settingsRes, entriesRes]) => {
-        if (cancelled) return;
-        if (settingsRes.success) {
-          setSettings(settingsRes.settings);
-          setSessionName(settingsRes.settings.activeAcademicSession || '');
-          setSemesterStart(settingsRes.settings.semesterStartDate || '');
-          setSemesterEnd(settingsRes.settings.semesterEndDate || '');
-        }
-        if (entriesRes.success) {
-          setEntries(entriesRes.entries);
-        } else if (entriesRes.error) {
-          setLoadError(entriesRes.error);
-        }
-        setIsLoading(false);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setLoadError(err?.message || 'Unable to load academic calendar data.');
-          setIsLoading(false);
-        }
-      });
-
-    const unsubSettings = subscribeToAcademicCalendarSettings((liveSettings) => {
-      if (cancelled || !liveSettings) return;
-      setSettings(liveSettings);
-      setSessionName((prev) => prev || liveSettings.activeAcademicSession || '');
-      setSemesterStart((prev) => prev || liveSettings.semesterStartDate || '');
-      setSemesterEnd((prev) => prev || liveSettings.semesterEndDate || '');
-    });
-
-    const unsubEntries = subscribeToAcademicCalendarEntries((liveEntries) => {
-      if (!cancelled) {
-        setEntries(liveEntries);
-      }
+    const unsubHeartbeat = subscribeHeartbeatSync(() => {
+      if (!cancelled) void loadCalendarData(true);
     });
 
     const unsubClasses = subscribeToAcademicClasses((liveClasses) => {
@@ -244,13 +240,12 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
 
     return () => {
       cancelled = true;
-      unsubSettings();
-      unsubEntries();
+      unsubHeartbeat();
       unsubClasses();
       unsubSections();
       unsubSchedules();
     };
-  }, []);
+  }, [loadCalendarData]);
 
   const activeClasses = useMemo(
     () => classes.filter((c) => !c.archivedAt && c.status !== 'Archived'),
@@ -537,6 +532,15 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => void loadCalendarData(true)}
+            disabled={isLoading || isRefreshing}
+            className="min-h-[40px] px-3.5 py-2 bg-[#FFF9F1] hover:bg-[#F3E9DD] border border-[#E6D8C7] text-[#493222] rounded-xl text-xs font-bold flex items-center gap-2 transition-colors disabled:opacity-60 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+            <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+          </button>
           <button
             type="button"
             onClick={openCreateModal}

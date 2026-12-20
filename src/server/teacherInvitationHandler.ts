@@ -2,14 +2,23 @@ import crypto from 'node:crypto';
 import express, { Request, Response } from 'express';
 import {
   DEFAULT_INSTITUTION_NAME,
+  INVITATION_CODE_ALPHABET,
+  INVITATION_PASSWORD_ALPHABET,
   InvitationMetadataPreview,
+  areInvitationCredentialsDistinct,
   buildAssignmentScopeKey,
   computeEffectiveInvitationStatus,
+  isStandardInvitationCode,
+  isStandardInvitationPassword,
   isTeacherEligibleToRedeem,
   normalizeEmail,
   normalizeInvitationCode,
   parseClassAndSection,
 } from '../lib/multiSubjectTeachingPolicy';
+import {
+  requireMasterAdminRequest,
+  sendSanitizedApiError,
+} from './masterAdminAuth';
 import { isMasterAdminEmailPolicy } from '../lib/systemResetPolicy';
 import type {
   AdminUser,
@@ -112,6 +121,8 @@ export interface TeacherInvitationRouterDeps {
   now?: () => number;
   rateLimitMaxAttempts?: number;
   rateLimitWindowMs?: number;
+  generateInvitationCode?: (subjectCodeOrName?: string) => string;
+  generateInvitationPassword?: () => string;
   onTeacherAssignmentChanged?: (event: {
     action: 'redeemed' | 'revoked' | 'reactivated';
     teacherUid: string | null;
@@ -122,8 +133,8 @@ export interface TeacherInvitationRouterDeps {
   }) => Promise<void> | void;
 }
 
-const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 chars -> 5-bit mask zero modulo bias
-const PASS_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$%';
+const CODE_ALPHABET = INVITATION_CODE_ALPHABET; // 32 ambiguity-free uppercase chars -> zero modulo bias
+const PASS_ALPHABET = INVITATION_PASSWORD_ALPHABET; // 55 ambiguity-free mixed-case alphanumeric chars
 
 function secureRandomChars(length: number, alphabet: string): string {
   let out = '';
@@ -140,18 +151,54 @@ function secureRandomChars(length: number, alphabet: string): string {
   return out;
 }
 
-export function generateSecureInvitationCode(subjectCodeOrName: string): string {
-  const cleanPrefix =
-    String(subjectCodeOrName || '')
-      .replace(/[^A-Za-z0-9]/g, '')
-      .toUpperCase()
-      .slice(0, 4) || 'SUBJ';
-  const suffix = secureRandomChars(6, CODE_ALPHABET);
-  return `${cleanPrefix}-${suffix}`;
+export function generateSecureInvitationCode(_subjectCodeOrName?: string): string {
+  const raw = secureRandomChars(8, CODE_ALPHABET);
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
 }
 
-export function generateSecureInvitationPassword(length = 12): string {
-  return secureRandomChars(Math.max(10, length), PASS_ALPHABET);
+export function generateSecureInvitationPassword(_length = 9): string {
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const raw = secureRandomChars(9, PASS_ALPHABET);
+    const candidate = `${raw.slice(0, 3)}-${raw.slice(3, 6)}-${raw.slice(6, 9)}`;
+    if (isStandardInvitationPassword(candidate)) {
+      return candidate;
+    }
+  }
+  const upperChars = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lowerChars = 'abcdefghjkmnpqrstuvwxyz';
+  const digitChars = '23456789';
+  const chars = [
+    secureRandomChars(1, upperChars),
+    secureRandomChars(1, lowerChars),
+    secureRandomChars(1, digitChars),
+    ...secureRandomChars(6, PASS_ALPHABET).split(''),
+  ];
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  const raw = chars.join('');
+  return `${raw.slice(0, 3)}-${raw.slice(3, 6)}-${raw.slice(6, 9)}`;
+}
+
+export function generateDistinctInvitationCredentials(
+  subjectCodeOrName?: string,
+  codeGen: (subjectCodeOrName?: string) => string = generateSecureInvitationCode,
+  passGen: () => string = generateSecureInvitationPassword
+): { invitationCode: string; invitationPassword: string } {
+  const invitationCode = normalizeInvitationCode(codeGen(subjectCodeOrName));
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const invitationPassword = passGen();
+    if (
+      isStandardInvitationPassword(invitationPassword) &&
+      areInvitationCredentialsDistinct(invitationCode, invitationPassword)
+    ) {
+      return { invitationCode, invitationPassword };
+    }
+  }
+  throw new Error('Failed to generate distinct invitation credentials.');
 }
 
 export function hashInvitationCode(code: string): string {
@@ -273,31 +320,57 @@ export function sanitizeInvitationRecord(
   };
 }
 
-function isMasterAdminAuthorized(
-  caller: InvitationVerifiedCaller,
-  profile: Record<string, any> | null,
-  adminDoc: Record<string, any> | null
-): { allowed: boolean; reason?: string } {
-  if (!isMasterAdminEmailPolicy(caller.email)) {
-    return {
-      allowed: false,
-      reason: 'Forbidden: Only the authorized Master Administrator can perform this action.',
-    };
-  }
-  if (adminDoc && (adminDoc.revoked === true || adminDoc.active === false || adminDoc.status === 'revoked')) {
-    return { allowed: false, reason: 'Master Admin authorization record has been revoked.' };
-  }
-  if (profile) {
-    if (profile.status === 'suspended' || profile.status === 'deleted' || profile.deleted === true) {
-      return { allowed: false, reason: 'Account is suspended or deleted.' };
-    }
-    const role = String(profile.role || '').toLowerCase();
-    const roles = Array.isArray(profile.roles) ? profile.roles.map((r: unknown) => String(r).toLowerCase()) : [];
-    if (role && role !== 'master_admin' && !roles.includes('master_admin')) {
-      return { allowed: false, reason: 'Account does not hold active Master Admin authorization.' };
-    }
-  }
-  return { allowed: true };
+/**
+ * Public non-PII invitation summary strictly for `GET /api/teacher-invitations/by-subject`.
+ * Never discloses invitation codes, passwords, teacher/claimant emails, WhatsApp numbers,
+ * names, UIDs, creator/revoker metadata, or redemption details.
+ */
+export function sanitizePublicInvitationSummary(
+  id: string,
+  raw: Record<string, any>,
+  nowMs: number
+): Record<string, any> {
+  const parsed = parseClassAndSection(raw.assignedClass, raw.className, raw.sectionName);
+  const maxUses = typeof raw.maxUses === 'number' && raw.maxUses > 0 ? raw.maxUses : 1;
+  const usedCount =
+    typeof raw.usedCount === 'number' && raw.usedCount >= 0
+      ? raw.usedCount
+      : raw.status === 'claimed'
+      ? maxUses
+      : 0;
+  const effectiveStatus = computeEffectiveInvitationStatus(
+    { ...raw, maxUses, usedCount } as Partial<SubjectInvitation>,
+    nowMs
+  );
+  const remainingUses = Math.max(0, maxUses - usedCount);
+
+  return {
+    id: raw.id || id,
+    subjectId: String(raw.subjectId || ''),
+    sectionSubjectOfferingId: String(raw.sectionSubjectOfferingId || raw.subjectId || ''),
+    catalogSubjectId: raw.catalogSubjectId || null,
+    subjectName: String(raw.subjectName || ''),
+    subjectCode: String(raw.subjectCode || ''),
+    assignedClass: parsed.displayClass,
+    classId: raw.classId || null,
+    className: parsed.className,
+    sectionId: raw.sectionId || null,
+    sectionName: parsed.sectionName,
+    academicSession: raw.academicSession || null,
+    institutionId: String(raw.institutionId || 'awkum'),
+    institutionName: String(raw.institutionName || DEFAULT_INSTITUTION_NAME),
+    creditHours: typeof raw.creditHours === 'number' ? raw.creditHours : 3,
+    status: effectiveStatus,
+    active: effectiveStatus === 'available' || effectiveStatus === 'reserved',
+    isReusable: maxUses > 1,
+    maxUses,
+    usedCount,
+    remainingUses,
+    isFull: remainingUses <= 0,
+    expiresAt: raw.expiresAt || null,
+    createdAt: String(raw.createdAt || ''),
+    updatedAt: raw.updatedAt || null,
+  };
 }
 
 async function resolveMasterAdmin(
@@ -305,26 +378,15 @@ async function resolveMasterAdmin(
   res: Response,
   deps: TeacherInvitationRouterDeps
 ): Promise<InvitationVerifiedCaller | null> {
-  const caller = await deps.authenticate(req);
-  if (!caller) {
-    res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
-    return null;
-  }
-  const emailSlug = caller.email.trim().toLowerCase().replace(/[@.]/g, '_');
-  const [adminDoc, uidProfile, emailProfile] = await Promise.all([
-    deps.db.getDoc('admins', caller.uid, caller.idToken).catch(() => null),
-    deps.db.getDoc('users', caller.uid, caller.idToken).catch(() => null),
-    deps.db.getDoc('users', emailSlug, caller.idToken).catch(() => null),
-  ]);
-  const decision = isMasterAdminAuthorized(caller, uidProfile || emailProfile, adminDoc);
-  if (!decision.allowed) {
-    res.status(403).json({
-      error: decision.reason || 'Forbidden: Master Admin authorization required.',
-      code: 'FORBIDDEN_NON_MASTER_ADMIN',
-    });
-    return null;
-  }
-  return caller;
+  return requireMasterAdminRequest({
+    req,
+    res,
+    authenticate: deps.authenticate,
+    getDoc: deps.db.getDoc,
+    options: {
+      forbiddenMessage: 'Forbidden: Only the authorized Master Administrator can perform this action.',
+    },
+  });
 }
 
 function getClientIp(req: Request): string {
@@ -522,11 +584,26 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
         resolvedSectionName || subjectDoc.sectionName
       );
 
+      // Load existing invitations once to enforce global code uniqueness across all sections/history
+      // and support optional atomic superseding of previous unused invitations for this exact offering.
+      const existingInvs = await deps.db.listDocs('subjectInvitations', admin.idToken, 1000).catch(() => []);
+      const existingNormalizedCodes = new Set<string>();
+      const existingCodeHashes = new Set<string>();
+      for (const invDoc of existingInvs) {
+        const existingCode = normalizeInvitationCode(invDoc.data?.invitationCode);
+        if (existingCode) {
+          existingNormalizedCodes.add(existingCode);
+          existingCodeHashes.add(hashInvitationCode(existingCode));
+        }
+        if (invDoc.data?.invitationCodeHash) {
+          existingCodeHashes.add(String(invDoc.data.invitationCodeHash));
+        }
+      }
+
       // Optional atomic superseding of previous unused invitations for this exact offering
       // (NEVER touches claimed invitations or existing active subjectTeacherAssignments)
       let revokedPreviousCount = 0;
       if (revokePreviousUnused === true) {
-        const existingInvs = await deps.db.listDocs('subjectInvitations', admin.idToken, 500).catch(() => []);
         const unusedForOffering = existingInvs.filter(
           (d) =>
             (d.data.sectionSubjectOfferingId === cleanSubjectId || d.data.subjectId === cleanSubjectId) &&
@@ -552,8 +629,59 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
         }
       }
 
-      const invitationCode = generateSecureInvitationCode(subjectDoc.code || subjectDoc.name);
-      const invitationPassword = generateSecureInvitationPassword(12);
+      const codeGenerator = deps.generateInvitationCode || generateSecureInvitationCode;
+      const passGenerator = deps.generateInvitationPassword || generateSecureInvitationPassword;
+
+      let invitationCode = '';
+      for (let attempt = 0; attempt < 25; attempt++) {
+        const candidate = normalizeInvitationCode(codeGenerator(subjectDoc.code || subjectDoc.name));
+        if (!isStandardInvitationCode(candidate)) {
+          continue;
+        }
+        const candidateHash = hashInvitationCode(candidate);
+        if (existingNormalizedCodes.has(candidate) || existingCodeHashes.has(candidateHash)) {
+          continue;
+        }
+        const existingByQuery = await deps.db
+          .findInvitationByCode(candidate, admin.idToken)
+          .catch(() => null);
+        if (existingByQuery) {
+          existingNormalizedCodes.add(candidate);
+          existingCodeHashes.add(candidateHash);
+          continue;
+        }
+        invitationCode = candidate;
+        break;
+      }
+
+      if (!invitationCode) {
+        res.status(500).json({
+          error: 'Could not allocate a globally unique invitation code. Please try again.',
+          code: 'INVITATION_CODE_GENERATION_FAILED',
+        });
+        return;
+      }
+
+      let invitationPassword = '';
+      for (let attempt = 0; attempt < 32; attempt++) {
+        const candidatePass = passGenerator();
+        if (
+          isStandardInvitationPassword(candidatePass) &&
+          areInvitationCredentialsDistinct(invitationCode, candidatePass)
+        ) {
+          invitationPassword = candidatePass;
+          break;
+        }
+      }
+
+      if (!invitationPassword) {
+        res.status(500).json({
+          error: 'Could not generate distinct invitation password credentials. Please try again.',
+          code: 'INVITATION_PASSWORD_GENERATION_FAILED',
+        });
+        return;
+      }
+
       const invitationId = `inv_${cleanSubjectId}_${crypto.randomBytes(6).toString('hex')}`;
 
       const recordToPersist: Record<string, any> = {
@@ -644,9 +772,12 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
         revokedPreviousCount,
       });
     } catch (err: any) {
-      res.status(500).json({
-        error: err?.message || 'Failed to create subject invitation.',
-        code: 'INVITATION_CREATE_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'teacher_invitations.create',
+        fallbackCode: 'INVITATION_CREATE_FAILED',
+        fallbackMessage: 'Failed to create subject invitation.',
       });
     }
   });
@@ -666,11 +797,17 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
         .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
       res.json({ success: true, invitations: filtered });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to load invitations.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'teacher_invitations.list',
+        fallbackCode: 'INVITATION_LIST_FAILED',
+        fallbackMessage: 'Failed to load invitations.',
+      });
     }
   });
 
-  // 3. GET /api/teacher-invitations/by-subject (Sanitized summary — zero secrets)
+  // 3. GET /api/teacher-invitations/by-subject (Strict non-PII public workflow summary)
   router.get('/by-subject', async (req: Request, res: Response) => {
     const subjectId = req.query.subjectId ? String(req.query.subjectId).trim() : '';
     if (!subjectId) {
@@ -678,16 +815,15 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
       return;
     }
 
-    const caller = await deps.authenticate(req);
+    const caller = await deps.authenticate(req).catch(() => null);
     const idToken = caller?.idToken || '';
-    const isMasterAdmin = Boolean(caller && isMasterAdminEmailPolicy(caller.email));
     const nowMs = getNowMs();
 
     try {
       const docs = await deps.db.listDocs('subjectInvitations', idToken, 300);
       const matching = docs
         .filter((d) => d.data.subjectId === subjectId)
-        .map((d) => sanitizeInvitationRecord(d.id, d.data, nowMs, { includeCode: isMasterAdmin }))
+        .map((d) => sanitizePublicInvitationSummary(d.id, d.data, nowMs))
         .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
 
       const latest = matching[0] || null;
@@ -798,7 +934,13 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
 
       res.json({ success: true, revokedCount: targets.length });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to revoke invitation.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'teacher_invitations.revoke',
+        fallbackCode: 'INVITATION_REVOKE_FAILED',
+        fallbackMessage: 'Failed to revoke invitation.',
+      });
     }
   });
 
@@ -868,6 +1010,14 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
         });
         return;
       }
+      if (!isStandardInvitationCode(inv.invitationCode || normalizedCode)) {
+        res.status(409).json({
+          error:
+            'This unused legacy invitation uses an outdated format and must be regenerated in the standard XXXX-XXXX format by the Master Administrator.',
+          code: 'LEGACY_INVITATION_REGENERATE_REQUIRED',
+        });
+        return;
+      }
 
       if (caller && inv.reservedForUid && inv.reservedForUid !== caller.uid && effectiveStatus === 'reserved') {
         res.status(409).json({
@@ -889,7 +1039,8 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
 
       const subjectId = String(inv.subjectId || '');
       const subjectDoc = subjectId
-        ? await deps.db.getDoc('subjects', subjectId, caller?.idToken || '').catch(() => null)
+        ? (await deps.db.getDoc('publicSubjectOfferings', subjectId, caller?.idToken || '').catch(() => null)) ||
+          (await deps.db.getDoc('subjects', subjectId, caller?.idToken || '').catch(() => null))
         : null;
 
       if (
@@ -931,7 +1082,9 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
         }
       }
       if (verifySectionId) {
-        const secDoc = await deps.db.getDoc('sections', verifySectionId, caller?.idToken || '').catch(() => null);
+        const secDoc =
+          (await deps.db.getDoc('publicSections', verifySectionId, caller?.idToken || '').catch(() => null)) ||
+          (await deps.db.getDoc('sections', verifySectionId, caller?.idToken || '').catch(() => null));
         if (secDoc && (secDoc.status === 'Archived' || secDoc.status === 'Inactive')) {
           res.status(409).json({
             error: 'The parent section for this invitation is inactive or archived.',
@@ -963,7 +1116,16 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
         const [uidProfile, emailProfile, allAssignments] = await Promise.all([
           deps.db.getDoc('users', caller.uid, caller.idToken).catch(() => null),
           deps.db.getDoc('users', emailSlug, caller.idToken).catch(() => null),
-          deps.db.listDocs('subjectTeacherAssignments', caller.idToken, 400).catch(() => []),
+          typeof deps.db.queryDocs === 'function'
+            ? deps.db
+                .queryDocs(
+                  'subjectTeacherAssignments',
+                  [{ field: 'teacherUid', op: 'EQUAL', value: caller.uid }],
+                  caller.idToken,
+                  400
+                )
+                .catch(() => [])
+            : deps.db.listDocs('subjectTeacherAssignments', caller.idToken, 400).catch(() => []),
         ]);
         const profile = (uidProfile || emailProfile) as Partial<AdminUser> | null;
         const eligibility = isTeacherEligibleToRedeem(profile, caller.emailVerified !== false);
@@ -1055,9 +1217,12 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
         invitation: sanitizeInvitationRecord(found.id, inv, nowMs, { includeCode: true }),
       });
     } catch (err: any) {
-      res.status(500).json({
-        error: err?.message || 'Unable to verify invitation credentials.',
-        code: 'VERIFY_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'teacher_invitations.verify',
+        fallbackCode: 'VERIFY_FAILED',
+        fallbackMessage: 'Unable to verify invitation credentials.',
       });
     }
   });
@@ -1196,6 +1361,14 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
             status: 409,
             code: 'INVITATION_EXHAUSTED',
             message: 'This invitation has already been fully redeemed.',
+          };
+        }
+        if (!isStandardInvitationCode(inv.invitationCode || normalizedCode)) {
+          throw {
+            status: 409,
+            code: 'LEGACY_INVITATION_REGENERATE_REQUIRED',
+            message:
+              'This unused legacy invitation uses an outdated format and must be regenerated in the standard XXXX-XXXX format by the Master Administrator.',
           };
         }
         if (isReservationActivelyHeldByOther(inv, caller.uid, nowMs)) {
@@ -1408,11 +1581,13 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
 
       res.json({ success: true, ...outcome });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        success: false,
-        error: err?.message || 'Failed to reserve invitation.',
-        code: err?.code || 'RESERVE_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'teacher_invitations.reserve',
+        fallbackCode: 'RESERVE_FAILED',
+        fallbackMessage: 'Failed to reserve invitation.',
+        includeSuccessFalse: true,
       });
     }
   });
@@ -1641,6 +1816,14 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
             status: 409,
             code: 'INVITATION_EXHAUSTED',
             message: 'This invitation has already been fully redeemed.',
+          };
+        }
+        if (!isStandardInvitationCode(inv.invitationCode || normalizedCode)) {
+          throw {
+            status: 409,
+            code: 'LEGACY_INVITATION_REGENERATE_REQUIRED',
+            message:
+              'This unused legacy invitation uses an outdated format and must be regenerated in the standard XXXX-XXXX format by the Master Administrator.',
           };
         }
         if (isReservationActivelyHeldByOther(inv, caller.uid, nowMs)) {
@@ -1921,6 +2104,11 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
           newAssignment.assignedClass,
         ]);
 
+        const mergedSectionIds = mergePreservingExisting(existingProfile?.assignedSectionIds, [
+          ...activeCallerAssignments.map((a) => a.sectionId),
+          newAssignment.sectionId,
+        ]);
+
         // Update invitation FIRST so security rules referencing updated invitation pass cleanly
         if (tx.patchDoc) {
           await tx.patchDoc('subjectInvitations', invTarget.id, invitationPatch);
@@ -1959,6 +2147,7 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
           subjectAccessStatus: 'active',
           assignedSubjects: mergedSubjectNames,
           assignedClasses: mergedClasses,
+          assignedSectionIds: mergedSectionIds,
           assignedClass: uidProfile?.assignedClass || parsedScope.displayClass,
           lastAssignmentId: assignmentId,
           lastConfirmedActiveAt: nowIso,
@@ -1994,6 +2183,7 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
               pendingSubjectId: null,
               assignedSubjects: mergedSubjectNames,
               assignedClasses: mergedClasses,
+              assignedSectionIds: mergedSectionIds,
               assignedClass: uidProfile?.assignedClass || parsedScope.displayClass,
               lastAssignmentId: assignmentId,
               lastConfirmedActiveAt: nowIso,
@@ -2023,6 +2213,7 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
               pendingSubjectId: null,
               assignedSubjects: mergedSubjectNames,
               assignedClasses: mergedClasses,
+              assignedSectionIds: mergedSectionIds,
               assignedClass: existingProfile?.assignedClass || parsedScope.displayClass,
               lastAssignmentId: assignmentId,
               lastConfirmedActiveAt: nowIso,
@@ -2063,6 +2254,7 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
           const emailProfilePatch = {
             assignedSubjects: mergedSubjectNames,
             assignedClasses: mergedClasses,
+            assignedSectionIds: mergedSectionIds,
             lastAssignmentId: assignmentId,
             lastConfirmedActiveAt: nowIso,
             subjectAccessStatus: 'active',
@@ -2114,6 +2306,29 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
               ...subjectPatch,
             });
           }
+          await tx.setDoc('publicSubjectOfferings', subjectId, {
+            id: subjectId,
+            ...(subjectDoc.catalogSubjectId ? { catalogSubjectId: subjectDoc.catalogSubjectId } : {}),
+            name: String(subjectDoc.name || 'Subject'),
+            code: String(subjectDoc.code || ''),
+            creditHours: Number(subjectDoc.creditHours) || 3,
+            ...(subjectDoc.description ? { description: subjectDoc.description } : {}),
+            ...(subjectDoc.assignedClass ? { assignedClass: subjectDoc.assignedClass } : {}),
+            ...(subjectDoc.classId ? { classId: subjectDoc.classId } : {}),
+            ...(subjectDoc.className ? { className: subjectDoc.className } : {}),
+            ...(subjectDoc.sectionId ? { sectionId: subjectDoc.sectionId } : {}),
+            ...(subjectDoc.sectionName ? { sectionName: subjectDoc.sectionName } : {}),
+            ...(subjectDoc.academicSession ? { academicSession: subjectDoc.academicSession } : {}),
+            institutionId: subjectDoc.institutionId || 'awkum',
+            institutionName: subjectDoc.institutionName || DEFAULT_INSTITUTION_NAME,
+            assignedTeacher: teacherDisplayName,
+            teacherUid: caller.uid,
+            status: 'Assigned',
+            offeringStatus: subjectDoc.offeringStatus || 'active',
+            isActive: subjectDoc.isActive !== false,
+            isArchived: subjectDoc.isArchived === true,
+            updatedAt: nowIso,
+          });
         }
 
         const mergedTeacherAssignmentSubjects = mergePreservingExisting(
@@ -2124,6 +2339,10 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
           existingTeacherAssignmentDoc?.assignedClasses,
           mergedClasses
         );
+        const mergedTeacherAssignmentSectionIds = mergePreservingExisting(
+          existingTeacherAssignmentDoc?.assignedSectionIds,
+          mergedSectionIds
+        );
 
         if (existingTeacherAssignmentDoc) {
           const teacherAssignmentPatch: Record<string, any> = {
@@ -2131,6 +2350,7 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
             name: teacherDisplayName,
             assignedSubjects: mergedTeacherAssignmentSubjects,
             assignedClasses: mergedTeacherAssignmentClasses,
+            assignedSectionIds: mergedTeacherAssignmentSectionIds,
             assignedClass: parsedScope.displayClass,
             lastAssignmentId: assignmentId,
             subjectAccessStatus: 'active',
@@ -2155,6 +2375,7 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
             panelType: 'subject_management',
             assignedSubjects: mergedTeacherAssignmentSubjects,
             assignedClasses: mergedTeacherAssignmentClasses,
+            assignedSectionIds: mergedTeacherAssignmentSectionIds,
             assignedClass: parsedScope.displayClass,
             lastAssignmentId: assignmentId,
             status: 'active',
@@ -2224,11 +2445,13 @@ export function createTeacherInvitationRouter(deps: TeacherInvitationRouterDeps)
         ...outcome,
       });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        success: false,
-        error: err?.message || 'Failed to complete subject invitation redemption.',
-        code: err?.code || 'REDEEM_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'teacher_invitations.redeem',
+        fallbackCode: 'REDEEM_FAILED',
+        fallbackMessage: 'Failed to complete subject invitation redemption.',
+        includeSuccessFalse: true,
       });
     }
   }
@@ -2264,8 +2487,26 @@ export function createTeacherPortalRouter(deps: TeacherInvitationRouterDeps) {
       const [uidProfile, emailProfile, allAssignments, allSubjects] = await Promise.all([
         deps.db.getDoc('users', caller.uid, caller.idToken).catch(() => null),
         deps.db.getDoc('users', emailSlug, caller.idToken).catch(() => null),
-        deps.db.listDocs('subjectTeacherAssignments', caller.idToken, 500),
-        deps.db.listDocs('subjects', caller.idToken, 300),
+        typeof deps.db.queryDocs === 'function'
+          ? deps.db
+              .queryDocs(
+                'subjectTeacherAssignments',
+                [{ field: 'teacherUid', op: 'EQUAL', value: caller.uid }],
+                caller.idToken,
+                500
+              )
+              .catch(() => [])
+          : deps.db.listDocs('subjectTeacherAssignments', caller.idToken, 500),
+        typeof deps.db.queryDocs === 'function'
+          ? deps.db
+              .queryDocs(
+                'subjects',
+                [{ field: 'teacherUid', op: 'EQUAL', value: caller.uid }],
+                caller.idToken,
+                300
+              )
+              .catch(() => [])
+          : deps.db.listDocs('subjects', caller.idToken, 300),
       ]);
 
       const profile = (uidProfile || emailProfile) as Partial<AdminUser> | null;
@@ -2321,6 +2562,34 @@ export function createTeacherPortalRouter(deps: TeacherInvitationRouterDeps) {
         })
         .sort((a, b) => (a.subjectName || '').localeCompare(b.subjectName || ''));
 
+      // Non-blocking backfill of assignedSectionIds for existing teachers predating section-scoped rules
+      if (uidProfile && activeAssignments.length > 0 && deps.db.patchDoc) {
+        const expectedSectionIds = normalizeSubjectList(activeAssignments.map((a) => a.sectionId));
+        const currentSectionIds = Array.isArray((uidProfile as any).assignedSectionIds)
+          ? ((uidProfile as any).assignedSectionIds as string[])
+          : [];
+        const missingAnySection = expectedSectionIds.some((sid) => !currentSectionIds.includes(sid));
+        if (missingAnySection) {
+          const expectedClasses = normalizeSubjectList(activeAssignments.map((a) => a.assignedClass));
+          const expectedSubjects = normalizeSubjectList([
+            ...activeAssignments.map((a) => a.subjectName),
+            ...activeAssignments.map((a) => a.subjectId),
+          ]);
+          deps.db
+            .patchDoc(
+              'users',
+              caller.uid,
+              {
+                assignedSectionIds: normalizeSubjectList([...currentSectionIds, ...expectedSectionIds]),
+                assignedClasses: expectedClasses,
+                assignedSubjects: expectedSubjects,
+              },
+              caller.idToken
+            )
+            .catch(() => {});
+        }
+      }
+
       res.json({
         success: true,
         assignments: activeAssignments,
@@ -2331,7 +2600,13 @@ export function createTeacherPortalRouter(deps: TeacherInvitationRouterDeps) {
             : profile?.subjectAccessStatus || 'none',
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to fetch teaching assignments.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'teacher_portal.my_assignments',
+        fallbackCode: 'FETCH_ASSIGNMENTS_FAILED',
+        fallbackMessage: 'Failed to fetch teaching assignments.',
+      });
     }
   });
 
@@ -2348,6 +2623,42 @@ export function createTeacherPortalRouter(deps: TeacherInvitationRouterDeps) {
     const idToken = caller?.idToken || '';
 
     try {
+      const publicOfferings = await deps.db
+        .listDocs('publicSubjectOfferings', idToken, 300)
+        .catch(() => []);
+      const isCallerAdminOrMatchingTeacher = (targetUid?: string | null, targetEmail?: string | null): boolean => {
+        if (!caller) return false;
+        if (caller.emailVerified && isMasterAdminEmailPolicy(caller.email)) return true;
+        if (targetUid && caller.uid === targetUid) return true;
+        if (targetEmail && caller.emailVerified && normalizeEmail(caller.email) === normalizeEmail(targetEmail)) {
+          return true;
+        }
+        return false;
+      };
+
+      const matchedPublicOffering = publicOfferings.find(
+        (s) =>
+          s.data.status === 'Assigned' &&
+          !s.data.isArchived &&
+          String(s.data.offeringStatus || '').trim().toLowerCase() !== 'archived' &&
+          ((subjectId && s.id === subjectId) ||
+            (subjectName && String(s.data.name || '').toLowerCase() === subjectName))
+      );
+
+      if (matchedPublicOffering) {
+        const allowPrivate = isCallerAdminOrMatchingTeacher(matchedPublicOffering.data.teacherUid, null);
+        res.json({
+          success: true,
+          teacher: {
+            uid: matchedPublicOffering.data.teacherUid || null,
+            name: matchedPublicOffering.data.assignedTeacher || null,
+            ...(allowPrivate && caller?.email ? { email: caller.email } : {}),
+            assignedClass: matchedPublicOffering.data.assignedClass || null,
+          },
+        });
+        return;
+      }
+
       const [assignments, subjects] = await Promise.all([
         deps.db.listDocs('subjectTeacherAssignments', idToken, 400).catch(() => []),
         deps.db.listDocs('subjects', idToken, 300).catch(() => []),
@@ -2361,12 +2672,13 @@ export function createTeacherPortalRouter(deps: TeacherInvitationRouterDeps) {
       );
 
       if (activeSta) {
+        const allowPrivate = isCallerAdminOrMatchingTeacher(activeSta.data.teacherUid, activeSta.data.teacherEmail);
         res.json({
           success: true,
           teacher: {
             uid: activeSta.data.teacherUid,
             name: activeSta.data.teacherName,
-            email: activeSta.data.teacherEmail,
+            ...(allowPrivate ? { email: activeSta.data.teacherEmail } : {}),
             assignedClass: activeSta.data.assignedClass || null,
           },
         });
@@ -2382,13 +2694,17 @@ export function createTeacherPortalRouter(deps: TeacherInvitationRouterDeps) {
             (subjectName && String(s.data.name || '').toLowerCase() === subjectName))
       );
 
+      const subjAllowPrivate = subj
+        ? isCallerAdminOrMatchingTeacher(subj.data.teacherUid, subj.data.teacherEmail || subj.data.assignedTeacherEmail)
+        : false;
+
       res.json({
         success: true,
         teacher: subj
           ? {
               uid: subj.data.teacherUid || null,
               name: subj.data.assignedTeacher || null,
-              email: subj.data.teacherEmail || subj.data.assignedTeacherEmail || null,
+              ...(subjAllowPrivate ? { email: subj.data.teacherEmail || subj.data.assignedTeacherEmail || null } : {}),
               assignedClass: subj.data.assignedClass || null,
             }
           : null,
@@ -2529,6 +2845,9 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
         const remainingClasses = normalizeSubjectList(
           remainingForTeacher.map((a) => a.assignedClass)
         );
+        const remainingSectionIds = normalizeSubjectList(
+          remainingForTeacher.map((a) => a.sectionId)
+        );
 
         if (profile) {
           // CRITICAL ARCHITECTURAL RULE:
@@ -2543,6 +2862,7 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
             crStatus: 'none',
             assignedSubjects: remainingSubjectNames,
             assignedClasses: remainingClasses,
+            assignedSectionIds: remainingSectionIds,
             teacherStatus: preservedGlobalTeacherStatus,
             subjectAccessStatus: nextSubjectAccessStatus,
             ...(allSubjectsRevoked
@@ -2581,6 +2901,7 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
             ...teacherPanelDoc,
             assignedSubjects: remainingSubjectNames,
             assignedClasses: remainingClasses,
+            assignedSectionIds: remainingSectionIds,
             status: preservedGlobalTeacherStatus === 'revoked' ? 'revoked' : 'active',
             subjectAccessStatus: nextSubjectAccessStatus,
             ...(allSubjectsRevoked
@@ -2607,6 +2928,22 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
               status: 'Assigned',
               updatedAt: nowIso,
             });
+            await tx.setDoc('publicSubjectOfferings', subjectId, {
+              id: subjectId,
+              name: String(subjectDoc.name || 'Subject'),
+              code: String(subjectDoc.code || ''),
+              creditHours: Number(subjectDoc.creditHours) || 3,
+              ...(subjectDoc.assignedClass ? { assignedClass: subjectDoc.assignedClass } : {}),
+              ...(subjectDoc.classId ? { classId: subjectDoc.classId } : {}),
+              ...(subjectDoc.sectionId ? { sectionId: subjectDoc.sectionId } : {}),
+              assignedTeacher: nextPrimary.teacherName || null,
+              teacherUid: nextPrimary.teacherUid || null,
+              status: 'Assigned',
+              offeringStatus: subjectDoc.offeringStatus || 'active',
+              isActive: subjectDoc.isActive !== false,
+              isArchived: subjectDoc.isArchived === true,
+              updatedAt: nowIso,
+            });
           } else {
             await tx.setDoc('subjects', subjectId, {
               ...subjectDoc,
@@ -2617,6 +2954,22 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
               teacherWhatsappNumber: null,
               assignmentId: null,
               status: 'Unassigned',
+              updatedAt: nowIso,
+            });
+            await tx.setDoc('publicSubjectOfferings', subjectId, {
+              id: subjectId,
+              name: String(subjectDoc.name || 'Subject'),
+              code: String(subjectDoc.code || ''),
+              creditHours: Number(subjectDoc.creditHours) || 3,
+              ...(subjectDoc.assignedClass ? { assignedClass: subjectDoc.assignedClass } : {}),
+              ...(subjectDoc.classId ? { classId: subjectDoc.classId } : {}),
+              ...(subjectDoc.sectionId ? { sectionId: subjectDoc.sectionId } : {}),
+              assignedTeacher: null,
+              teacherUid: null,
+              status: 'Unassigned',
+              offeringStatus: subjectDoc.offeringStatus || 'active',
+              isActive: subjectDoc.isActive !== false,
+              isArchived: subjectDoc.isArchived === true,
               updatedAt: nowIso,
             });
           }
@@ -2684,11 +3037,13 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
 
       res.json({ success: true, ...publicResult });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        success: false,
-        error: err?.message || 'Failed to revoke subject assignment.',
-        code: err?.code || 'REVOKE_ASSIGNMENT_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'admin.revoke_subject_assignment',
+        fallbackCode: 'REVOKE_ASSIGNMENT_FAILED',
+        fallbackMessage: 'Failed to revoke subject assignment.',
+        includeSuccessFalse: true,
       });
     }
   });
@@ -2876,9 +3231,10 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
         }
 
         const initialEmailSlug = teacherEmail ? toEmailSlug(teacherEmail) : '';
-        const [uidProfile, emailProfile] = await Promise.all([
+        const [uidProfile, emailProfile, allTeacherPanelDocs] = await Promise.all([
           teacherUid ? tx.getDoc('users', teacherUid) : Promise.resolve(null),
           initialEmailSlug ? tx.getDoc('users', initialEmailSlug) : Promise.resolve(null),
+          tx.listDocs('teacherAssignments', 300).catch(() => []),
         ]);
 
         const profile = (uidProfile || emailProfile) as Partial<AdminUser> | null;
@@ -2977,8 +3333,11 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
         const activeClasses = normalizeSubjectList(
           activeAssignmentsForTeacher.map((a) => a.assignedClass)
         );
+        const activeSectionIds = normalizeSubjectList(
+          activeAssignmentsForTeacher.map((a) => a.sectionId)
+        );
 
-        // 5. Re-link canonical subjects/{subjectId} document
+        // 5. Re-link canonical subjects/{subjectId} document and sanitized publicSubjectOfferings/{subjectId}
         await tx.setDoc('subjects', subjectId, {
           ...subjectDoc,
           assignedTeacher: resolvedTeacherName,
@@ -2990,6 +3349,22 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
           status: 'Assigned',
           teacherAssignedAt: nowIso,
           lastConfirmedActiveAt: nowIso,
+          updatedAt: nowIso,
+        });
+        await tx.setDoc('publicSubjectOfferings', subjectId, {
+          id: subjectId,
+          name: String(subjectDoc.name || 'Subject'),
+          code: String(subjectDoc.code || ''),
+          creditHours: Number(subjectDoc.creditHours) || 3,
+          ...(subjectDoc.assignedClass ? { assignedClass: subjectDoc.assignedClass } : {}),
+          ...(subjectDoc.classId ? { classId: subjectDoc.classId } : {}),
+          ...(subjectDoc.sectionId ? { sectionId: subjectDoc.sectionId } : {}),
+          assignedTeacher: resolvedTeacherName,
+          teacherUid: resolvedTeacherUid || null,
+          status: 'Assigned',
+          offeringStatus: subjectDoc.offeringStatus || 'active',
+          isActive: subjectDoc.isActive !== false,
+          isArchived: subjectDoc.isArchived === true,
           updatedAt: nowIso,
         });
 
@@ -3012,6 +3387,7 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
           teacherRevocationSubject: null,
           assignedSubjects: activeSubjectNames,
           assignedClasses: activeClasses,
+          assignedSectionIds: activeSectionIds,
           lastReactivatedAssignmentId: resolvedAssignmentId,
           lastReactivatedSubjectId: subjectId,
           lastReactivatedSubjectName: resolvedSubjectName,
@@ -3047,7 +3423,6 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
         }
 
         // 7. Restore teacherAssignments panel authorization document(s) so live & cold logins unlock Teacher Portal
-        const allTeacherPanelDocs = await tx.listDocs('teacherAssignments', 300).catch(() => []);
         const matchedPanelDocIds = new Set<string>();
         if (emailSlug) {
           matchedPanelDocIds.add(`teacher_${emailSlug}`);
@@ -3076,6 +3451,7 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
             revocationReason: null,
             assignedSubjects: activeSubjectNames,
             assignedClasses: activeClasses,
+            assignedSectionIds: activeSectionIds,
             lastAssignmentId: resolvedAssignmentId,
             reactivatedAt: nowIso,
             reactivatedBy: admin.email,
@@ -3134,12 +3510,14 @@ export function createAdminSubjectAssignmentRouter(deps: TeacherInvitationRouter
 
       res.json({ success: true, ...result });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        success: false,
-        error: err?.message || 'Failed to reactivate subject assignment.',
-        code: err?.code || 'REACTIVATE_ASSIGNMENT_FAILED',
-        ...(err?.activeTeacher ? { activeTeacher: err.activeTeacher } : {}),
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'admin.reactivate_subject_assignment',
+        fallbackCode: 'REACTIVATE_ASSIGNMENT_FAILED',
+        fallbackMessage: 'Failed to reactivate subject assignment.',
+        includeSuccessFalse: true,
+        extraBody: err?.activeTeacher ? { activeTeacher: err.activeTeacher } : undefined,
       });
     }
   });

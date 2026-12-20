@@ -43,6 +43,7 @@ import {
   normalizeRegistrationStatus,
 } from '../lib/academicStructurePolicy';
 import { isMasterAdminEmailPolicy } from '../lib/systemResetPolicy';
+import { requireMasterAdminRequest, sendSanitizedApiError } from './masterAdminAuth';
 
 export interface AcademicVerifiedCaller {
   uid: string;
@@ -77,6 +78,23 @@ export interface AcademicStructureDbAdapter {
   ) => Promise<void>;
   listDocs: (
     collection: string,
+    idToken: string,
+    maxDocs?: number
+  ) => Promise<Array<{ id: string; data: Record<string, any> }>>;
+  queryDocs?: (
+    collection: string,
+    filters: Array<{
+      field: string;
+      op?:
+        | 'EQUAL'
+        | 'NOT_EQUAL'
+        | 'IN'
+        | 'GREATER_THAN'
+        | 'GREATER_THAN_OR_EQUAL'
+        | 'LESS_THAN'
+        | 'LESS_THAN_OR_EQUAL';
+      value: any;
+    }>,
     idToken: string,
     maxDocs?: number
   ) => Promise<Array<{ id: string; data: Record<string, any> }>>;
@@ -182,6 +200,312 @@ function toCatalogSubject(id: string, data: Record<string, any>): SubjectCatalog
   };
 }
 
+function toSanitizedPublicSection(section: AcademicSection): Record<string, any> {
+  return cleanRecord({
+    id: section.id,
+    classId: section.classId,
+    className: section.className,
+    academicSession: section.academicSession || '',
+    name: section.name,
+    sectionCode: section.sectionCode || '',
+    label: section.label,
+    status: section.status,
+    registrationStatus: section.registrationStatus,
+    updatedAt: section.updatedAt || new Date().toISOString(),
+  });
+}
+
+function toSanitizedPublicSubjectOffering(offering: Record<string, any>, id: string): Record<string, any> {
+  const status = offering.status || (offering.assignedTeacher ? 'Assigned' : 'Unassigned');
+  return cleanRecord({
+    id,
+    catalogSubjectId: offering.catalogSubjectId || null,
+    name: offering.name || 'Subject',
+    code: offering.code || '',
+    creditHours: Number(offering.creditHours) || 3,
+    description: offering.description || '',
+    assignedClass: offering.assignedClass || null,
+    classId: offering.classId || null,
+    className: offering.className || null,
+    sectionId: offering.sectionId || null,
+    sectionName: offering.sectionName || null,
+    academicSession: offering.academicSession || '',
+    institutionId: offering.institutionId || 'awkum',
+    institutionName: offering.institutionName || 'Abdul Wali Khan University Mardan (AWKUM)',
+    assignedTeacher: offering.assignedTeacher || null,
+    teacherUid: offering.teacherUid || null,
+    status,
+    offeringStatus: offering.offeringStatus || 'active',
+    isActive: offering.isActive !== false,
+    isArchived:
+      offering.isArchived === true ||
+      String(offering.status || '').trim().toLowerCase() === 'archived' ||
+      String(offering.offeringStatus || '').trim().toLowerCase() === 'archived',
+    updatedAt: offering.updatedAt || new Date().toISOString(),
+  });
+}
+
+function toLegacyClassPublicSection(id: string, data: Record<string, any>): AcademicSection {
+  const className = normalizeAcademicText(data.className || data.class || '');
+  const sectionName = normalizeAcademicText(data.name || data.section || '');
+  const status = normalizeEntityStatus(data.status || (data.isArchived ? 'Archived' : 'Active'));
+  const registrationStatus: RegistrationStatus =
+    status === 'Active' ? normalizeRegistrationStatus(data.registrationStatus || 'open') : 'closed';
+  return {
+    id: String(data.id || id),
+    classId: String(data.classId || id),
+    className,
+    academicSession: normalizeAcademicText(data.academicSession || ''),
+    name: sectionName,
+    sectionCode: normalizeAcademicCode(
+      data.sectionCode || sectionName.replace(/^section\s+/i, '')
+    ),
+    label: normalizeAcademicText(
+      data.label || formatSectionDisplayLabel(className, sectionName) || className || id
+    ),
+    status,
+    registrationStatus,
+    updatedAt: data.updatedAt ? String(data.updatedAt) : undefined,
+  };
+}
+
+export interface PublicAcademicCatalogBackfillResult {
+  success: boolean;
+  dryRun: boolean;
+  batchSize: number;
+  cursor: string | null;
+  nextCursor: string | null;
+  hasMore: boolean;
+  subjectsProcessed: number;
+  offeringsWritten: number;
+  sectionsProcessed: number;
+  legacyClassesProcessed: number;
+  publicSectionsWritten: number;
+  skippedCount: number;
+  failedCount: number;
+  sourceCounts: {
+    subjects: number;
+    sections: number;
+    legacyClassesTotal: number;
+    legacyClassesEligible: number;
+    expectedPublicOfferings: number;
+    expectedPublicSections: number;
+  };
+  destinationCounts: {
+    publicSubjectOfferings: number;
+    publicSections: number;
+  } | null;
+  failures: Array<{ collection: string; id: string; cursorKey?: string; error: string }>;
+}
+
+/**
+ * Idempotent, bounded, resumable migration helper that backfills sanitized
+ * `publicSubjectOfferings` from historical `subjects` docs and `publicSections`
+ * from historical `sections` (and legacy `classes` docs without a canonical `sections` override).
+ * Strictly excludes teacher contacts, invitation secrets, and CR/GR PII.
+ */
+export async function backfillPublicAcademicCatalog(params: {
+  db: Pick<AcademicStructureDbAdapter, 'listDocs' | 'setDoc' | 'addDoc'>;
+  idToken: string;
+  adminEmail: string;
+  nowIso?: string;
+  dryRun?: boolean;
+  batchSize?: number;
+  cursor?: string | null;
+}): Promise<PublicAcademicCatalogBackfillResult> {
+  const { db, idToken, adminEmail } = params;
+  const nowIso = params.nowIso || new Date().toISOString();
+  const dryRun = Boolean(params.dryRun);
+  const rawBatchSize = typeof params.batchSize === 'number' ? params.batchSize : 200;
+  const batchSize = Math.max(1, Math.min(500, Math.floor(rawBatchSize)));
+  const cursor = typeof params.cursor === 'string' && params.cursor.trim() ? params.cursor.trim() : null;
+
+  const [subjectDocsRaw, sectionDocsRaw, legacyClassDocsRaw] = await Promise.all([
+    db.listDocs('subjects', idToken, 5000),
+    db.listDocs('sections', idToken, 5000),
+    db.listDocs('classes', idToken, 5000).catch(() => []),
+  ]);
+
+  const subjectDocs = [...subjectDocsRaw].sort((a, b) => a.id.localeCompare(b.id));
+  const sectionDocs = [...sectionDocsRaw].sort((a, b) => a.id.localeCompare(b.id));
+  const canonicalSectionIds = new Set<string>(sectionDocs.map((sec) => sec.id));
+  const eligibleLegacyClasses = [...legacyClassDocsRaw]
+    .filter((cls) => !canonicalSectionIds.has(cls.id))
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  type BackfillWorkItem = {
+    cursorKey: string;
+    phase: 'subjects' | 'sections' | 'legacy_classes';
+    targetCollection: 'publicSubjectOfferings' | 'publicSections';
+    docId: string;
+    payload: Record<string, any>;
+  };
+
+  const workPlan: BackfillWorkItem[] = [];
+  for (const subj of subjectDocs) {
+    workPlan.push({
+      cursorKey: `subjects:${subj.id}`,
+      phase: 'subjects',
+      targetCollection: 'publicSubjectOfferings',
+      docId: subj.id,
+      payload: toSanitizedPublicSubjectOffering(
+        { ...subj.data, updatedAt: subj.data.updatedAt || nowIso },
+        subj.id
+      ),
+    });
+  }
+  for (const sec of sectionDocs) {
+    const mapped = toAcademicSection(sec.id, sec.data);
+    workPlan.push({
+      cursorKey: `sections:${sec.id}`,
+      phase: 'sections',
+      targetCollection: 'publicSections',
+      docId: sec.id,
+      payload: toSanitizedPublicSection({ ...mapped, updatedAt: mapped.updatedAt || nowIso }),
+    });
+  }
+  for (const cls of eligibleLegacyClasses) {
+    const mapped = toLegacyClassPublicSection(cls.id, cls.data);
+    workPlan.push({
+      cursorKey: `legacy_classes:${cls.id}`,
+      phase: 'legacy_classes',
+      targetCollection: 'publicSections',
+      docId: cls.id,
+      payload: toSanitizedPublicSection({ ...mapped, updatedAt: mapped.updatedAt || nowIso }),
+    });
+  }
+
+  let startIndex = 0;
+  if (cursor) {
+    const exactIdx = workPlan.findIndex((item) => item.cursorKey === cursor);
+    if (exactIdx >= 0) {
+      startIndex = exactIdx + 1;
+    } else {
+      const [cursorPhase, ...rest] = cursor.split(':');
+      const cursorId = rest.join(':');
+      const phaseOrder: Record<BackfillWorkItem['phase'], number> = {
+        subjects: 0,
+        sections: 1,
+        legacy_classes: 2,
+      };
+      const targetPhaseRank =
+        cursorPhase === 'subjects' ? 0 : cursorPhase === 'sections' ? 1 : cursorPhase === 'legacy_classes' ? 2 : -1;
+      if (targetPhaseRank >= 0) {
+        const afterIdx = workPlan.findIndex((item) => {
+          const rank = phaseOrder[item.phase];
+          return rank > targetPhaseRank || (rank === targetPhaseRank && item.docId.localeCompare(cursorId) > 0);
+        });
+        startIndex = afterIdx >= 0 ? afterIdx : workPlan.length;
+      }
+    }
+  }
+
+  const slice = workPlan.slice(startIndex, startIndex + batchSize);
+  const hasMore = startIndex + slice.length < workPlan.length;
+  const nextCursor = hasMore && slice.length > 0 ? slice[slice.length - 1].cursorKey : null;
+
+  let subjectsProcessed = 0;
+  let offeringsWritten = 0;
+  let sectionsProcessed = 0;
+  let legacyClassesProcessed = 0;
+  let publicSectionsWritten = 0;
+  const failures: Array<{ collection: string; id: string; cursorKey?: string; error: string }> = [];
+
+  for (const item of slice) {
+    if (item.phase === 'subjects') subjectsProcessed += 1;
+    else if (item.phase === 'sections') sectionsProcessed += 1;
+    else legacyClassesProcessed += 1;
+  }
+
+  if (dryRun) {
+    offeringsWritten = subjectsProcessed;
+    publicSectionsWritten = sectionsProcessed + legacyClassesProcessed;
+  } else {
+    const WRITE_CONCURRENCY = 20;
+    for (let i = 0; i < slice.length; i += WRITE_CONCURRENCY) {
+      const chunk = slice.slice(i, i + WRITE_CONCURRENCY);
+      await Promise.all(
+        chunk.map(async (item) => {
+          try {
+            await db.setDoc(item.targetCollection, item.docId, item.payload, idToken);
+            if (item.targetCollection === 'publicSubjectOfferings') {
+              offeringsWritten += 1;
+            } else {
+              publicSectionsWritten += 1;
+            }
+          } catch (err: any) {
+            failures.push({
+              collection: item.targetCollection,
+              id: item.docId,
+              cursorKey: item.cursorKey,
+              error: String(err?.message || `Failed to sync ${item.targetCollection} document.`),
+            });
+          }
+        })
+      );
+    }
+  }
+
+  let destinationCounts: PublicAcademicCatalogBackfillResult['destinationCounts'] = null;
+  if (!dryRun && !hasMore) {
+    const [destOfferings, destSections] = await Promise.all([
+      db.listDocs('publicSubjectOfferings', idToken, 5000).catch(() => null),
+      db.listDocs('publicSections', idToken, 5000).catch(() => null),
+    ]);
+    if (destOfferings && destSections) {
+      destinationCounts = {
+        publicSubjectOfferings: destOfferings.length,
+        publicSections: destSections.length,
+      };
+    }
+  }
+
+  const result: PublicAcademicCatalogBackfillResult = {
+    success: failures.length === 0,
+    dryRun,
+    batchSize,
+    cursor,
+    nextCursor,
+    hasMore,
+    subjectsProcessed,
+    offeringsWritten,
+    sectionsProcessed,
+    legacyClassesProcessed,
+    publicSectionsWritten,
+    skippedCount: legacyClassDocsRaw.length - eligibleLegacyClasses.length,
+    failedCount: failures.length,
+    sourceCounts: {
+      subjects: subjectDocs.length,
+      sections: sectionDocs.length,
+      legacyClassesTotal: legacyClassDocsRaw.length,
+      legacyClassesEligible: eligibleLegacyClasses.length,
+      expectedPublicOfferings: subjectDocs.length,
+      expectedPublicSections: sectionDocs.length + eligibleLegacyClasses.length,
+    },
+    destinationCounts,
+    failures,
+  };
+
+  if (!dryRun) {
+    await db
+      .addDoc(
+        'auditLogs',
+        {
+          action: 'PUBLIC_ACADEMIC_CATALOG_BACKFILLED',
+          performedBy: adminEmail,
+          details: `Backfilled ${offeringsWritten}/${subjectsProcessed} publicSubjectOfferings and ${publicSectionsWritten}/${sectionsProcessed + legacyClassesProcessed} publicSections (batchSize=${batchSize}, hasMore=${hasMore}, ${failures.length} failure(s)).`,
+          category: 'academic',
+          status: failures.length === 0 ? 'success' : 'warning',
+          timestamp: nowIso,
+        },
+        idToken
+      )
+      .catch(() => {});
+  }
+
+  return result;
+}
+
 function toEnrollment(id: string, data: Record<string, any>): StudentEnrollment {
   return {
     id: String(data.id || id),
@@ -216,49 +540,40 @@ async function resolveMasterAdmin(
   res: Response,
   deps: AcademicStructureRouterDeps
 ): Promise<AcademicVerifiedCaller | null> {
-  const caller = await deps.authenticate(req);
-  if (!caller) {
-    res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
-    return null;
-  }
-  if (!isMasterAdminEmailPolicy(caller.email)) {
-    res.status(403).json({
-      error: 'Forbidden: Only the authorized Master Administrator can manage academic structure.',
-      code: 'FORBIDDEN_NON_MASTER_ADMIN',
-    });
-    return null;
-  }
-
-  const emailSlug = toEmailSlug(caller.email);
-  const [adminDoc, uidProfile, emailProfile] = await Promise.all([
-    deps.db.getDoc('admins', caller.uid, caller.idToken).catch(() => null),
-    deps.db.getDoc('users', caller.uid, caller.idToken).catch(() => null),
-    deps.db.getDoc('users', emailSlug, caller.idToken).catch(() => null),
-  ]);
-
-  if (adminDoc && (adminDoc.revoked === true || adminDoc.active === false || adminDoc.status === 'revoked')) {
-    res.status(403).json({
-      error: 'Master Admin authorization record has been revoked.',
-      code: 'FORBIDDEN_REVOKED_ADMIN',
-    });
-    return null;
-  }
-
-  const profile = uidProfile || emailProfile;
-  if (profile && (profile.status === 'suspended' || profile.status === 'deleted' || profile.deleted === true)) {
-    res.status(403).json({
-      error: 'Account is suspended or deleted.',
-      code: 'ACCOUNT_SUSPENDED',
-    });
-    return null;
-  }
-
-  return caller;
+  return requireMasterAdminRequest({
+    req,
+    res,
+    authenticate: deps.authenticate,
+    getDoc: (collection, docId, idToken) => deps.db.getDoc(collection, docId, idToken),
+    options: {
+      forbiddenMessage:
+        'Forbidden: Only the authorized Master Administrator can manage academic structure.',
+    },
+  });
 }
 
 export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps) {
   const router = express.Router();
   const getNowMs = deps.now || (() => Date.now());
+
+  // Helper that satisfies firestore.rules constraints for unauthenticated public discovery reads
+  // (`resource.data.status == 'Active' && resource.data.registrationStatus == 'open'`)
+  const listPublicEligibleDocs = (
+    collection: 'academicClasses' | 'publicSections',
+    idToken: string,
+    maxDocs: number,
+    extraFilters: Array<{ field: string; op?: 'EQUAL'; value: any }> = []
+  ) => {
+    const filters = [
+      { field: 'status', op: 'EQUAL' as const, value: 'Active' },
+      { field: 'registrationStatus', op: 'EQUAL' as const, value: 'open' },
+      ...extraFilters,
+    ];
+    if (typeof deps.db.queryDocs === 'function') {
+      return deps.db.queryDocs(collection, filters, idToken, maxDocs);
+    }
+    return deps.db.listDocs(collection, idToken, maxDocs);
+  };
 
   // =========================================================================
   // 1. PUBLIC / REGISTRATION DISCOVERY ROUTES (Active + Open Only, Zero PII)
@@ -268,10 +583,16 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
     const caller = await deps.authenticate(req).catch(() => null);
     const idToken = caller?.idToken || '';
     try {
-      const [classDocs, sectionDocs] = await Promise.all([
-        deps.db.listDocs('academicClasses', idToken, 500),
-        deps.db.listDocs('sections', idToken, 1000),
+      const [classDocs, publicSectionDocs] = await Promise.all([
+        listPublicEligibleDocs('academicClasses', idToken, 500),
+        listPublicEligibleDocs('publicSections', idToken, 1000).catch(() => []),
       ]);
+      const sectionDocs =
+        publicSectionDocs.length > 0
+          ? publicSectionDocs
+          : idToken
+            ? await deps.db.listDocs('sections', idToken, 1000).catch(() => [])
+            : [];
 
       const sections = sectionDocs.map((d) => toAcademicSection(d.id, d.data));
       const classes = classDocs
@@ -292,9 +613,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, classes });
     } catch (err: any) {
-      res.status(500).json({
-        error: err?.message || 'Unable to load available academic classes.',
-        code: 'REGISTRATION_CLASSES_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.registrationClasses',
+        fallbackStatus: 500,
+        fallbackCode: 'REGISTRATION_CLASSES_FAILED',
+        fallbackMessage: 'Unable to load available academic classes.',
       });
     }
   });
@@ -329,7 +654,15 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         return;
       }
 
-      const sectionDocs = await deps.db.listDocs('sections', idToken, 1000);
+      const publicSectionDocs = await listPublicEligibleDocs('publicSections', idToken, 1000, [
+        { field: 'classId', op: 'EQUAL', value: classId },
+      ]).catch(() => []);
+      const sectionDocs =
+        publicSectionDocs.length > 0
+          ? publicSectionDocs
+          : idToken
+            ? await deps.db.listDocs('sections', idToken, 1000).catch(() => [])
+            : [];
       const sections = sectionDocs
         .map((d) => toAcademicSection(d.id, d.data))
         .filter((sec) => isSectionEligibleForRegistration(sec, parentClass))
@@ -353,9 +686,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         sections,
       });
     } catch (err: any) {
-      res.status(500).json({
-        error: err?.message || 'Unable to load available sections for the selected class.',
-        code: 'REGISTRATION_SECTIONS_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.registrationSections',
+        fallbackStatus: 500,
+        fallbackCode: 'REGISTRATION_SECTIONS_FAILED',
+        fallbackMessage: 'Unable to load available sections for the selected class.',
       });
     }
   });
@@ -549,10 +886,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         alreadyEnrolled: outcome.alreadyEnrolled,
       });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to complete student enrollment.',
-        code: err?.code || 'ENROLLMENT_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.registerEnrollment',
+        fallbackStatus: 500,
+        fallbackCode: 'ENROLLMENT_FAILED',
+        fallbackMessage: 'Failed to complete student enrollment.',
       });
     }
   });
@@ -565,13 +905,26 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
     }
 
     try {
-      const [allEnrollments, allSubjects] = await Promise.all([
-        deps.db.listDocs('studentEnrollments', caller.idToken, 1000),
-        deps.db.listDocs('subjects', caller.idToken, 500),
+      const [allEnrollments, publicOfferings] = await Promise.all([
+        typeof deps.db.queryDocs === 'function'
+          ? deps.db
+              .queryDocs(
+                'studentEnrollments',
+                [{ field: 'studentUid', op: 'EQUAL', value: caller.uid }],
+                caller.idToken,
+                50
+              )
+              .catch(() => [] as Array<{ id: string; data: Record<string, any> }>)
+          : deps.db.listDocs('studentEnrollments', caller.idToken, 1000).catch(() => [] as Array<{ id: string; data: Record<string, any> }>),
+        deps.db.listDocs('publicSubjectOfferings', caller.idToken, 500).catch(() => [] as Array<{ id: string; data: Record<string, any> }>),
       ]);
+      const allSubjects =
+        publicOfferings.length > 0
+          ? publicOfferings
+          : await deps.db.listDocs('subjects', caller.idToken, 500).catch(() => [] as Array<{ id: string; data: Record<string, any> }>);
 
       const myActive = allEnrollments
-        .map((d) => toEnrollment(d.id, d.data))
+        .map((d: { id: string; data: Record<string, any> }) => toEnrollment(d.id, d.data))
         .find((e) => e.studentUid === caller.uid && e.status === 'active');
 
       if (!myActive) {
@@ -579,13 +932,16 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         return;
       }
 
-      const [classRaw, sectionRaw] = await Promise.all([
+      const [classRaw, publicSectionRaw] = await Promise.all([
         deps.db.getDoc('academicClasses', myActive.classId, caller.idToken).catch(() => null),
-        deps.db.getDoc('sections', myActive.sectionId, caller.idToken).catch(() => null),
+        deps.db.getDoc('publicSections', myActive.sectionId, caller.idToken).catch(() => null),
       ]);
+      const sectionRaw =
+        publicSectionRaw ||
+        (await deps.db.getDoc('sections', myActive.sectionId, caller.idToken).catch(() => null));
 
       const offerings = allSubjects
-        .map((d) => ({ id: d.id, ...d.data }) as SubjectConfig)
+        .map((d: { id: string; data: Record<string, any> }) => ({ id: d.id, ...d.data }) as SubjectConfig)
         .filter(
           (s) =>
             s.sectionId === myActive.sectionId &&
@@ -595,15 +951,32 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
             s.offeringStatus !== 'inactive'
         );
 
+      const sanitizedSection = sectionRaw ? toAcademicSection(myActive.sectionId, sectionRaw) : null;
+      if (sanitizedSection) {
+        sanitizedSection.assignedCRUid = null;
+        sanitizedSection.assignedCREmail = null;
+        sanitizedSection.assignedCRName = null;
+        sanitizedSection.assignedGRUid = null;
+        sanitizedSection.assignedGREmail = null;
+        sanitizedSection.assignedGRName = null;
+      }
+
       res.json({
         success: true,
         enrollment: myActive,
         academicClass: classRaw ? toAcademicClass(myActive.classId, classRaw) : null,
-        section: sectionRaw ? toAcademicSection(myActive.sectionId, sectionRaw) : null,
+        section: sanitizedSection,
         offerings,
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to load student enrollment.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.myEnrollment',
+        fallbackStatus: 500,
+        fallbackCode: 'ENROLLMENT_LOAD_FAILED',
+        fallbackMessage: 'Failed to load student enrollment.',
+      });
     }
   });
 
@@ -656,7 +1029,14 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, classes });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to load academic classes.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.listClasses',
+        fallbackStatus: 500,
+        fallbackCode: 'LOAD_CLASSES_FAILED',
+        fallbackMessage: 'Failed to load academic classes.',
+      });
     }
   });
 
@@ -738,10 +1118,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.status(201).json({ success: true, academicClass: created });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to create academic class.',
-        code: err?.code || 'CREATE_CLASS_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.createClass',
+        fallbackStatus: 500,
+        fallbackCode: 'CREATE_CLASS_FAILED',
+        fallbackMessage: 'Failed to create academic class.',
       });
     }
   });
@@ -822,17 +1205,19 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         for (const secDoc of childSections) {
           const sec = toAcademicSection(secDoc.id, secDoc.data);
           const nextLabel = formatSectionDisplayLabel(nextName, sec.name);
+          const updatedSecPayload = cleanRecord({
+            ...secDoc.data,
+            className: nextName,
+            academicSession: nextSession,
+            label: nextLabel,
+            updatedAt: nowIso,
+            updatedBy: admin.email,
+          });
+          await tx.setDoc('sections', secDoc.id, updatedSecPayload);
           await tx.setDoc(
-            'sections',
+            'publicSections',
             secDoc.id,
-            cleanRecord({
-              ...secDoc.data,
-              className: nextName,
-              academicSession: nextSession,
-              label: nextLabel,
-              updatedAt: nowIso,
-              updatedBy: admin.email,
-            })
+            toSanitizedPublicSection(toAcademicSection(secDoc.id, updatedSecPayload))
           );
           await tx.setDoc(
             'classes',
@@ -869,10 +1254,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, academicClass: updated });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to update academic class.',
-        code: err?.code || 'UPDATE_CLASS_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.updateClass',
+        fallbackStatus: 500,
+        fallbackCode: 'UPDATE_CLASS_FAILED',
+        fallbackMessage: 'Failed to update academic class.',
       });
     }
   });
@@ -972,11 +1360,14 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, ...result });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to update class status.',
-        code: err?.code || 'CLASS_STATUS_FAILED',
-        dependencies: err?.dependencies,
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.classStatus',
+        fallbackStatus: 500,
+        fallbackCode: 'CLASS_STATUS_FAILED',
+        fallbackMessage: 'Failed to update class status.',
+        ...(err?.dependencies !== undefined ? { extraBody: { dependencies: err.dependencies } } : {}),
       });
     }
   });
@@ -1020,7 +1411,14 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, sections });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to load sections.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.listSections',
+        fallbackStatus: 500,
+        fallbackCode: 'LOAD_SECTIONS_FAILED',
+        fallbackMessage: 'Failed to load sections.',
+      });
     }
   });
 
@@ -1028,8 +1426,9 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
     const admin = await resolveMasterAdmin(req, res, deps);
     if (!admin) return;
 
-    const { classId, name, sectionCode, registrationStatus } = req.body || {};
+    const { classId, className: classNameHint, name, sectionCode, registrationStatus } = req.body || {};
     const cleanClassId = String(classId || '').trim();
+    const cleanClassNameHint = normalizeAcademicText(classNameHint || '');
     const cleanName = normalizeAcademicText(name);
     if (!cleanClassId) {
       res.status(400).json({ error: 'Parent classId is required to create a section.', code: 'MISSING_CLASS_ID' });
@@ -1050,10 +1449,64 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
           tx.listDocs('sections', 1000),
         ]);
 
-        if (!classRaw) {
+        let parentClass: AcademicClass | null = classRaw ? toAcademicClass(cleanClassId, classRaw) : null;
+        let classToMaterialize: AcademicClass | null = null;
+
+        if (!parentClass) {
+          const [allClassDocs, allLegacyClassDocs] = await Promise.all([
+            tx.listDocs('academicClasses', 500).catch(() => []),
+            tx.listDocs('classes', 500).catch(() => []),
+          ]);
+          const matchedCanonical = allClassDocs.find((d) => {
+            const c = toAcademicClass(d.id, d.data);
+            return (
+              c.id === cleanClassId ||
+              (cleanClassNameHint &&
+                (normalizeAcademicKey(c.name) === normalizeAcademicKey(cleanClassNameHint) ||
+                  (c.fullName && normalizeAcademicKey(c.fullName) === normalizeAcademicKey(cleanClassNameHint))))
+            );
+          });
+          if (matchedCanonical) {
+            parentClass = toAcademicClass(matchedCanonical.id, matchedCanonical.data);
+          } else {
+            const matchedLegacy = allLegacyClassDocs.find((d) => {
+              if (!d.data || d.data.isArchived === true || d.data.status === 'Archived') return false;
+              const legClassName = normalizeAcademicText(d.data.class || '');
+              if (!legClassName) return false;
+              const legCanonicalId = d.data.classId || buildAcademicClassId(legClassName, d.data.academicSession || '');
+              return (
+                d.data.classId === cleanClassId ||
+                legCanonicalId === cleanClassId ||
+                (cleanClassNameHint && normalizeAcademicKey(legClassName) === normalizeAcademicKey(cleanClassNameHint))
+              );
+            });
+            if (matchedLegacy) {
+              const legName = normalizeAcademicText(matchedLegacy.data.class || cleanClassNameHint);
+              const legSession = normalizeAcademicText(matchedLegacy.data.academicSession || '');
+              parentClass = {
+                id: cleanClassId,
+                name: legName,
+                fullName: legName,
+                classCode: normalizeAcademicCode(legName.replace(/[^A-Za-z0-9]/g, '').slice(0, 12)),
+                academicSession: legSession,
+                description: '',
+                status: 'Active',
+                registrationStatus: 'open',
+                createdAt: nowIso,
+                createdBy: admin.email,
+                updatedAt: nowIso,
+                updatedBy: admin.email,
+                archivedAt: null,
+                archivedBy: null,
+              };
+              classToMaterialize = parentClass;
+            }
+          }
+        }
+
+        if (!parentClass) {
           throw { status: 404, code: 'CLASS_NOT_FOUND', message: 'Parent academic class does not exist.' };
         }
-        const parentClass = toAcademicClass(cleanClassId, classRaw);
         if (parentClass.status === 'Archived') {
           throw {
             status: 409,
@@ -1063,7 +1516,7 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         }
 
         const existingSections = allSectionDocs.map((d) => toAcademicSection(d.id, d.data));
-        const dup = hasDuplicateSectionInClass(existingSections, cleanClassId, cleanName);
+        const dup = hasDuplicateSectionInClass(existingSections, parentClass.id, cleanName);
         if (dup) {
           throw {
             status: 409,
@@ -1072,11 +1525,15 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
           };
         }
 
-        const canonicalSectionId = buildAcademicSectionId(cleanClassId, cleanName);
+        const canonicalSectionId = buildAcademicSectionId(parentClass.id, cleanName);
         const canonicalSecRaw = await tx.getDoc('sections', canonicalSectionId);
         let sectionId = canonicalSectionId;
         if (canonicalSecRaw || existingSections.some((s) => s.id === sectionId)) {
           sectionId = `${sectionId}_${crypto.randomBytes(3).toString('hex')}`;
+        }
+
+        if (classToMaterialize) {
+          await tx.setDoc('academicClasses', classToMaterialize.id, cleanRecord(classToMaterialize));
         }
 
         const label = formatSectionDisplayLabel(parentClass.name, cleanName);
@@ -1102,6 +1559,7 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         };
 
         await tx.setDoc('sections', sectionId, cleanRecord(record));
+        await tx.setDoc('publicSections', sectionId, toSanitizedPublicSection(record));
         // Mirror to legacy `classes/{sectionId}` collection so attendance/timetables/legacy CR lookups remain 100% compatible
         await tx.setDoc(
           'classes',
@@ -1137,10 +1595,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.status(201).json({ success: true, section: created });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to create section.',
-        code: err?.code || 'CREATE_SECTION_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.createSection',
+        fallbackStatus: 500,
+        fallbackCode: 'CREATE_SECTION_FAILED',
+        fallbackMessage: 'Failed to create section.',
       });
     }
   });
@@ -1200,6 +1661,7 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         };
 
         await tx.setDoc('sections', sectionId, cleanRecord(nextRecord));
+        await tx.setDoc('publicSections', sectionId, toSanitizedPublicSection(nextRecord));
         await tx.setDoc(
           'classes',
           sectionId,
@@ -1224,10 +1686,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, section: updated });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to update section.',
-        code: err?.code || 'UPDATE_SECTION_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.updateSection',
+        fallbackStatus: 500,
+        fallbackCode: 'UPDATE_SECTION_FAILED',
+        fallbackMessage: 'Failed to update section.',
       });
     }
   });
@@ -1299,6 +1764,7 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         };
 
         await tx.setDoc('sections', sectionId, cleanRecord(nextRecord));
+        await tx.setDoc('publicSections', sectionId, toSanitizedPublicSection(nextRecord));
         await tx.setDoc(
           'classes',
           sectionId,
@@ -1334,11 +1800,14 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, ...result });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to update section status.',
-        code: err?.code || 'SECTION_STATUS_FAILED',
-        dependencies: err?.dependencies,
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.sectionStatus',
+        fallbackStatus: 500,
+        fallbackCode: 'SECTION_STATUS_FAILED',
+        fallbackMessage: 'Failed to update section status.',
+        ...(err?.dependencies !== undefined ? { extraBody: { dependencies: err.dependencies } } : {}),
       });
     }
   });
@@ -1379,7 +1848,14 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, subjects: items });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to load subject catalogue.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.listCatalog',
+        fallbackStatus: 500,
+        fallbackCode: 'LOAD_CATALOG_FAILED',
+        fallbackMessage: 'Failed to load subject catalogue.',
+      });
     }
   });
 
@@ -1448,10 +1924,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.status(201).json({ success: true, subject: created });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to add subject to catalogue.',
-        code: err?.code || 'CREATE_CATALOG_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.createCatalog',
+        fallbackStatus: 500,
+        fallbackCode: 'CREATE_CATALOG_FAILED',
+        fallbackMessage: 'Failed to add subject to catalogue.',
       });
     }
   });
@@ -1509,10 +1988,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, subject: updated });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to update catalogue subject.',
-        code: err?.code || 'UPDATE_CATALOG_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.updateCatalog',
+        fallbackStatus: 500,
+        fallbackCode: 'UPDATE_CATALOG_FAILED',
+        fallbackMessage: 'Failed to update catalogue subject.',
       });
     }
   });
@@ -1537,7 +2019,14 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, offerings });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to load section subject offerings.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.listOfferings',
+        fallbackStatus: 500,
+        fallbackCode: 'LOAD_OFFERINGS_FAILED',
+        fallbackMessage: 'Failed to load section subject offerings.',
+      });
     }
   });
 
@@ -1545,10 +2034,21 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
     const admin = await resolveMasterAdmin(req, res, deps);
     if (!admin) return;
 
-    const { classId, sectionId, catalogSubjectId, customName, customCode, creditHours, description } =
-      req.body || {};
+    const {
+      classId,
+      sectionId,
+      className: classNameHint,
+      sectionName: sectionNameHint,
+      catalogSubjectId,
+      customName,
+      customCode,
+      creditHours,
+      description,
+    } = req.body || {};
     const cleanClassId = String(classId || '').trim();
     const cleanSectionId = String(sectionId || '').trim();
+    const cleanClassNameHint = normalizeAcademicText(classNameHint || '');
+    const cleanSectionNameHint = normalizeAcademicText(sectionNameHint || '');
     const cleanCatalogId = String(catalogSubjectId || '').trim();
 
     if (!cleanClassId || !cleanSectionId) {
@@ -1571,19 +2071,177 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
           tx.listDocs('subjectCatalog', 500),
         ]);
 
-        if (!classRaw) {
+        let parentClass: AcademicClass | null = classRaw ? toAcademicClass(cleanClassId, classRaw) : null;
+        let targetSection: AcademicSection | null = sectionRaw ? toAcademicSection(cleanSectionId, sectionRaw) : null;
+        let classToMaterialize: AcademicClass | null = null;
+        let sectionToMaterialize: AcademicSection | null = null;
+
+        if (!parentClass || !targetSection) {
+          const [legacySectionRaw, allClassDocs, allLegacyClassDocs, allSectionDocs] = await Promise.all([
+            tx.getDoc('classes', cleanSectionId).catch(() => null),
+            tx.listDocs('academicClasses', 500).catch(() => []),
+            tx.listDocs('classes', 500).catch(() => []),
+            tx.listDocs('sections', 1000).catch(() => []),
+          ]);
+
+          const matchedLegacySec =
+            legacySectionRaw && legacySectionRaw.isArchived !== true && legacySectionRaw.status !== 'Archived'
+              ? { id: cleanSectionId, data: legacySectionRaw }
+              : allLegacyClassDocs.find(
+                  (d) =>
+                    d.data &&
+                    d.data.isArchived !== true &&
+                    d.data.status !== 'Archived' &&
+                    (d.id === cleanSectionId || d.data.sectionId === cleanSectionId)
+                ) || null;
+
+          if (!targetSection) {
+            if (matchedLegacySec) {
+              const legClassName = normalizeAcademicText(matchedLegacySec.data.class || cleanClassNameHint);
+              const legSecName = normalizeAcademicText(matchedLegacySec.data.section || cleanSectionNameHint);
+              const legBoundClassId =
+                String(matchedLegacySec.data.classId || '').trim() ||
+                cleanClassId ||
+                buildAcademicClassId(legClassName, matchedLegacySec.data.academicSession || '');
+              targetSection = {
+                id: cleanSectionId,
+                classId: legBoundClassId,
+                className: legClassName,
+                academicSession: normalizeAcademicText(matchedLegacySec.data.academicSession || ''),
+                name: legSecName,
+                sectionCode: normalizeAcademicCode(legSecName.replace(/^section\s+/i, '')),
+                label: formatSectionDisplayLabel(legClassName, legSecName),
+                status: matchedLegacySec.data.status === 'Inactive' ? 'Inactive' : 'Active',
+                registrationStatus:
+                  matchedLegacySec.data.registrationStatus === 'closed' ||
+                  matchedLegacySec.data.status === 'Inactive'
+                    ? 'closed'
+                    : 'open',
+                assignedCRUid: matchedLegacySec.data.assignedCRUid || null,
+                assignedCRName: matchedLegacySec.data.assignedCR || null,
+                assignedCREmail: matchedLegacySec.data.assignedCREmail || null,
+                assignedGRUid: matchedLegacySec.data.assignedGRUid || null,
+                assignedGRName: matchedLegacySec.data.assignedGR || null,
+                assignedGREmail: matchedLegacySec.data.assignedGREmail || null,
+                createdAt: nowIso,
+                createdBy: admin.email,
+                updatedAt: nowIso,
+                updatedBy: admin.email,
+                archivedAt: null,
+                archivedBy: null,
+              };
+              sectionToMaterialize = targetSection;
+            } else if (cleanSectionNameHint && cleanClassNameHint) {
+              const matchedByName = allSectionDocs.find((d) => {
+                const s = toAcademicSection(d.id, d.data);
+                return (
+                  normalizeAcademicKey(s.name) === normalizeAcademicKey(cleanSectionNameHint) &&
+                  (s.classId === cleanClassId ||
+                    normalizeAcademicKey(s.className) === normalizeAcademicKey(cleanClassNameHint))
+                );
+              });
+              if (matchedByName) {
+                targetSection = toAcademicSection(matchedByName.id, matchedByName.data);
+              }
+            }
+          }
+
+          if (!parentClass) {
+            const derivedClassName = normalizeAcademicText(
+              cleanClassNameHint || targetSection?.className || matchedLegacySec?.data?.class || ''
+            );
+            const matchedCanonicalClass = allClassDocs.find((d) => {
+              const c = toAcademicClass(d.id, d.data);
+              if (c.id === cleanClassId) return true;
+              if (targetSection?.classId && c.id === targetSection.classId) return true;
+              if (
+                derivedClassName &&
+                (normalizeAcademicKey(c.name) === normalizeAcademicKey(derivedClassName) ||
+                  (c.fullName && normalizeAcademicKey(c.fullName) === normalizeAcademicKey(derivedClassName)))
+              ) {
+                return true;
+              }
+              return false;
+            });
+
+            if (matchedCanonicalClass) {
+              parentClass = toAcademicClass(matchedCanonicalClass.id, matchedCanonicalClass.data);
+            } else {
+              const matchedLegacyClass = allLegacyClassDocs.find((d) => {
+                if (!d.data || d.data.isArchived === true || d.data.status === 'Archived') return false;
+                const legClassName = normalizeAcademicText(d.data.class || '');
+                if (!legClassName) return false;
+                const legCanonicalId =
+                  String(d.data.classId || '').trim() ||
+                  buildAcademicClassId(legClassName, d.data.academicSession || '');
+                return (
+                  d.data.classId === cleanClassId ||
+                  legCanonicalId === cleanClassId ||
+                  (targetSection?.classId && legCanonicalId === targetSection.classId) ||
+                  (derivedClassName && normalizeAcademicKey(legClassName) === normalizeAcademicKey(derivedClassName))
+                );
+              });
+
+              const fallbackName = normalizeAcademicText(
+                matchedLegacyClass?.data?.class || derivedClassName
+              );
+              if (matchedLegacyClass || targetSection) {
+                const resolvedClassId =
+                  cleanClassId ||
+                  targetSection?.classId ||
+                  buildAcademicClassId(fallbackName, matchedLegacyClass?.data?.academicSession || '');
+                parentClass = {
+                  id: resolvedClassId,
+                  name: fallbackName || resolvedClassId,
+                  fullName: fallbackName || resolvedClassId,
+                  classCode: normalizeAcademicCode(fallbackName.replace(/[^A-Za-z0-9]/g, '').slice(0, 12)),
+                  academicSession: normalizeAcademicText(
+                    matchedLegacyClass?.data?.academicSession || targetSection?.academicSession || ''
+                  ),
+                  description: '',
+                  status: 'Active',
+                  registrationStatus: 'open',
+                  createdAt: nowIso,
+                  createdBy: admin.email,
+                  updatedAt: nowIso,
+                  updatedBy: admin.email,
+                  archivedAt: null,
+                  archivedBy: null,
+                };
+                classToMaterialize = parentClass;
+              }
+            }
+          }
+
+          if (parentClass && sectionToMaterialize && sectionToMaterialize.classId !== parentClass.id) {
+            sectionToMaterialize = {
+              ...sectionToMaterialize,
+              classId: parentClass.id,
+              className: parentClass.name,
+              label: formatSectionDisplayLabel(parentClass.name, sectionToMaterialize.name),
+            };
+            targetSection = sectionToMaterialize;
+          }
+        }
+
+        if (!parentClass) {
           throw { status: 404, code: 'CLASS_NOT_FOUND', message: 'Parent class not found.' };
         }
-        const parentClass = toAcademicClass(cleanClassId, classRaw);
         if (parentClass.status === 'Archived') {
           throw { status: 409, code: 'CLASS_ARCHIVED', message: 'Cannot add offerings to an archived class.' };
         }
 
-        if (!sectionRaw) {
+        if (!targetSection) {
           throw { status: 404, code: 'SECTION_NOT_FOUND', message: 'Target section not found.' };
         }
-        const targetSection = toAcademicSection(cleanSectionId, sectionRaw);
-        if (targetSection.classId !== parentClass.id) {
+        const sameClassById = targetSection.classId === parentClass.id;
+        const sameClassByName = Boolean(
+          targetSection.className &&
+            (normalizeAcademicKey(targetSection.className) === normalizeAcademicKey(parentClass.name) ||
+              (parentClass.fullName &&
+                normalizeAcademicKey(targetSection.className) === normalizeAcademicKey(parentClass.fullName)))
+        );
+        if (!sameClassById && !sameClassByName) {
           throw {
             status: 400,
             code: 'SECTION_CLASS_MISMATCH',
@@ -1613,7 +2271,9 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
           };
         }
 
-        // If admin creates a quick subject directly from section workspace, also register it cleanly in Central Subject Catalogue
+        // If admin creates a quick subject directly from section workspace, prepare it here and persist
+        // in the write phase below AFTER all transactional reads complete (required by Firestore Admin SDK).
+        let catalogToCreate: SubjectCatalogItem | null = null;
         if (!resolvedCatalog) {
           const cleanName = normalizeAcademicText(customName);
           const cleanCode = normalizeAcademicCode(customCode);
@@ -1665,7 +2325,7 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
               archivedAt: null,
               archivedBy: null,
             };
-            await tx.setDoc('subjectCatalog', newCatId, cleanRecord(resolvedCatalog));
+            catalogToCreate = resolvedCatalog;
           }
         }
 
@@ -1689,6 +2349,22 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         let offeringId = canonicalOfferingId;
         if (canonicalOfferingRaw || existingOfferings.some((o) => o.id === offeringId)) {
           offeringId = `${offeringId}_${crypto.randomBytes(3).toString('hex')}`;
+        }
+
+        // Write Phase: strictly after all transactional reads above.
+        if (catalogToCreate) {
+          await tx.setDoc('subjectCatalog', catalogToCreate.id, cleanRecord(catalogToCreate));
+        }
+        if (classToMaterialize) {
+          await tx.setDoc('academicClasses', classToMaterialize.id, cleanRecord(classToMaterialize));
+        }
+        if (sectionToMaterialize) {
+          await tx.setDoc('sections', sectionToMaterialize.id, cleanRecord(sectionToMaterialize));
+          await tx.setDoc(
+            'publicSections',
+            sectionToMaterialize.id,
+            toSanitizedPublicSection(sectionToMaterialize)
+          );
         }
 
         const assignedClassLabel = formatSectionDisplayLabel(parentClass.name, targetSection.name);
@@ -1721,15 +2397,17 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
           invitationStatus: null,
         };
 
+        const offeringPayload = cleanRecord({
+          ...newOffering,
+          createdAt: nowIso,
+          createdBy: admin.email,
+          updatedAt: nowIso,
+        });
+        await tx.setDoc('subjects', offeringId, offeringPayload);
         await tx.setDoc(
-          'subjects',
+          'publicSubjectOfferings',
           offeringId,
-          cleanRecord({
-            ...newOffering,
-            createdAt: nowIso,
-            createdBy: admin.email,
-            updatedAt: nowIso,
-          })
+          toSanitizedPublicSubjectOffering(offeringPayload, offeringId)
         );
         await tx.addDoc('auditLogs', {
           action: 'SECTION_OFFERING_CREATED',
@@ -1745,10 +2423,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.status(201).json({ success: true, offering });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to add subject to section.',
-        code: err?.code || 'CREATE_OFFERING_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.createOffering',
+        fallbackStatus: 500,
+        fallbackCode: 'CREATE_OFFERING_FAILED',
+        fallbackMessage: 'Failed to add subject to section.',
       });
     }
   });
@@ -1794,6 +2475,11 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         });
 
         await tx.setDoc('subjects', offeringId, nextDoc);
+        await tx.setDoc(
+          'publicSubjectOfferings',
+          offeringId,
+          toSanitizedPublicSubjectOffering(nextDoc, offeringId)
+        );
         // SECURITY & INTEGRITY: Central Subject Catalogue entry is NEVER deleted or altered here.
         await tx.addDoc('auditLogs', {
           action: `SECTION_OFFERING_${targetStatus.toUpperCase()}`,
@@ -1809,10 +2495,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, offering: updated });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to update offering status.',
-        code: err?.code || 'OFFERING_STATUS_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.offeringStatus',
+        fallbackStatus: 500,
+        fallbackCode: 'OFFERING_STATUS_FAILED',
+        fallbackMessage: 'Failed to update offering status.',
       });
     }
   });
@@ -1958,7 +2647,14 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
       filteredStudents.sort((a, b) => a.name.localeCompare(b.name));
       res.json({ success: true, section, students: filteredStudents });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to load section students.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.sectionStudents',
+        fallbackStatus: 500,
+        fallbackCode: 'LOAD_SECTION_STUDENTS_FAILED',
+        fallbackMessage: 'Failed to load section students.',
+      });
     }
   });
 
@@ -2053,6 +2749,37 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
           };
         }
 
+        // Pre-read all old section docs before any transactional write (required by Firestore Admin SDK)
+        const studentEmail = String(userRaw.email || '').trim().toLowerCase();
+        const oldActiveCRs = allCRAssignments.filter(
+          (d) =>
+            d.data.status === 'active' &&
+            (d.data.uid === cleanUid ||
+              (studentEmail && String(d.data.email || '').trim().toLowerCase() === studentEmail))
+        );
+        const oldActiveGRs = allGRAssignments.filter(
+          (d) =>
+            d.data.status === 'active' &&
+            (d.data.uid === cleanUid ||
+              (studentEmail && String(d.data.email || '').trim().toLowerCase() === studentEmail))
+        );
+        const oldSectionIds = new Set<string>();
+        for (const crDoc of oldActiveCRs) {
+          const secId = String(crDoc.data.sectionId || previousEnrollment?.sectionId || '');
+          if (secId) oldSectionIds.add(secId);
+        }
+        for (const grDoc of oldActiveGRs) {
+          const secId = String(grDoc.data.sectionId || previousEnrollment?.sectionId || '');
+          if (secId) oldSectionIds.add(secId);
+        }
+        const oldSectionMap = new Map<string, Record<string, any> | null>();
+        await Promise.all(
+          Array.from(oldSectionIds).map(async (secId) => {
+            const raw = await tx.getDoc('sections', secId);
+            oldSectionMap.set(secId, raw);
+          })
+        );
+
         // Transition all existing active enrollments for this student to 'transferred'
         for (const oldEnr of activeEnrollments) {
           await tx.setDoc(
@@ -2070,19 +2797,6 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         }
 
         // Revalidate CR & GR appointments: revoke any active appointment in the old section automatically
-        const studentEmail = String(userRaw.email || '').trim().toLowerCase();
-        const oldActiveCRs = allCRAssignments.filter(
-          (d) =>
-            d.data.status === 'active' &&
-            (d.data.uid === cleanUid ||
-              (studentEmail && String(d.data.email || '').trim().toLowerCase() === studentEmail))
-        );
-        const oldActiveGRs = allGRAssignments.filter(
-          (d) =>
-            d.data.status === 'active' &&
-            (d.data.uid === cleanUid ||
-              (studentEmail && String(d.data.email || '').trim().toLowerCase() === studentEmail))
-        );
         let crRevokedOnTransfer = false;
         let grRevokedOnTransfer = false;
 
@@ -2102,36 +2816,34 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
           const oldSecId = String(crDoc.data.sectionId || previousEnrollment?.sectionId || '');
           if (oldSecId) {
-            const oldSecRaw = await tx.getDoc('sections', oldSecId);
+            const oldSecRaw = oldSectionMap.get(oldSecId) || null;
             if (oldSecRaw && (oldSecRaw.assignedCRUid === cleanUid || normalizeAcademicKey(oldSecRaw.assignedCREmail) === studentEmail)) {
-              await tx.setDoc(
-                'sections',
-                oldSecId,
-                cleanRecord({
-                  ...oldSecRaw,
-                  assignedCRUid: null,
-                  assignedCRName: null,
-                  assignedCREmail: null,
-                  updatedAt: nowIso,
-                })
-              );
+              const nextSec = cleanRecord({
+                ...oldSecRaw,
+                assignedCRUid: null,
+                assignedCRName: null,
+                assignedCREmail: null,
+                updatedAt: nowIso,
+              });
+              oldSectionMap.set(oldSecId, nextSec);
+              await tx.setDoc('sections', oldSecId, nextSec);
               await tx.setDoc(
                 'classes',
                 oldSecId,
                 cleanRecord({
                   id: oldSecId,
-                  class: oldSecRaw.className || '',
-                  section: oldSecRaw.name || '',
-                  classId: oldSecRaw.classId || '',
+                  class: nextSec.className || '',
+                  section: nextSec.name || '',
+                  classId: nextSec.classId || '',
                   sectionId: oldSecId,
                   assignedCR: null,
                   assignedCREmail: null,
                   assignedCRUid: null,
-                  assignedGR: oldSecRaw.assignedGRName || null,
-                  assignedGREmail: oldSecRaw.assignedGREmail || null,
-                  assignedGRUid: oldSecRaw.assignedGRUid || null,
-                  status: oldSecRaw.status || 'Active',
-                  isArchived: oldSecRaw.status === 'Archived',
+                  assignedGR: nextSec.assignedGRName || null,
+                  assignedGREmail: nextSec.assignedGREmail || null,
+                  assignedGRUid: nextSec.assignedGRUid || null,
+                  status: nextSec.status || 'Active',
+                  isArchived: nextSec.status === 'Archived',
                   updatedAt: nowIso,
                 })
               );
@@ -2155,36 +2867,34 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
           const oldSecId = String(grDoc.data.sectionId || previousEnrollment?.sectionId || '');
           if (oldSecId) {
-            const oldSecRaw = await tx.getDoc('sections', oldSecId);
+            const oldSecRaw = oldSectionMap.get(oldSecId) || null;
             if (oldSecRaw && (oldSecRaw.assignedGRUid === cleanUid || normalizeAcademicKey(oldSecRaw.assignedGREmail) === studentEmail)) {
-              await tx.setDoc(
-                'sections',
-                oldSecId,
-                cleanRecord({
-                  ...oldSecRaw,
-                  assignedGRUid: null,
-                  assignedGRName: null,
-                  assignedGREmail: null,
-                  updatedAt: nowIso,
-                })
-              );
+              const nextSec = cleanRecord({
+                ...oldSecRaw,
+                assignedGRUid: null,
+                assignedGRName: null,
+                assignedGREmail: null,
+                updatedAt: nowIso,
+              });
+              oldSectionMap.set(oldSecId, nextSec);
+              await tx.setDoc('sections', oldSecId, nextSec);
               await tx.setDoc(
                 'classes',
                 oldSecId,
                 cleanRecord({
                   id: oldSecId,
-                  class: oldSecRaw.className || '',
-                  section: oldSecRaw.name || '',
-                  classId: oldSecRaw.classId || '',
+                  class: nextSec.className || '',
+                  section: nextSec.name || '',
+                  classId: nextSec.classId || '',
                   sectionId: oldSecId,
-                  assignedCR: oldSecRaw.assignedCRName || null,
-                  assignedCREmail: oldSecRaw.assignedCREmail || null,
-                  assignedCRUid: oldSecRaw.assignedCRUid || null,
+                  assignedCR: nextSec.assignedCRName || null,
+                  assignedCREmail: nextSec.assignedCREmail || null,
+                  assignedCRUid: nextSec.assignedCRUid || null,
                   assignedGR: null,
                   assignedGREmail: null,
                   assignedGRUid: null,
-                  status: oldSecRaw.status || 'Active',
-                  isArchived: oldSecRaw.status === 'Archived',
+                  status: nextSec.status || 'Active',
+                  isArchived: nextSec.status === 'Archived',
                   updatedAt: nowIso,
                 })
               );
@@ -2296,10 +3006,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, ...result });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to transfer student.',
-        code: err?.code || 'TRANSFER_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.transferStudent',
+        fallbackStatus: 500,
+        fallbackCode: 'TRANSFER_FAILED',
+        fallbackMessage: 'Failed to transfer student.',
       });
     }
   });
@@ -2340,7 +3053,14 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
       const activeCR = history.find((a: any) => a.status === 'active') || null;
       res.json({ success: true, section, activeCR, history });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to load section CR details.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.loadSectionCR',
+        fallbackStatus: 500,
+        fallbackCode: 'LOAD_SECTION_CR_FAILED',
+        fallbackMessage: 'Failed to load section CR details.',
+      });
     }
   });
 
@@ -2541,10 +3261,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.status(201).json({ success: true, ...outcome });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to appoint Section CR.',
-        code: err?.code || 'APPOINT_CR_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.appointCR',
+        fallbackStatus: 500,
+        fallbackCode: 'APPOINT_CR_FAILED',
+        fallbackMessage: 'Failed to appoint Section CR.',
       });
     }
   });
@@ -2580,6 +3303,21 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
         const revokedUids = new Set<string>();
         for (const crDoc of activeSectionCRs) {
+          if (crDoc.data.uid) revokedUids.add(String(crDoc.data.uid));
+        }
+        if (section.assignedCRUid) {
+          revokedUids.add(section.assignedCRUid);
+        }
+
+        const userDocsByUid = new Map<string, Record<string, any> | null>();
+        await Promise.all(
+          Array.from(revokedUids).map(async (uid) => {
+            const uRaw = await tx.getDoc('users', uid);
+            userDocsByUid.set(uid, uRaw);
+          })
+        );
+
+        for (const crDoc of activeSectionCRs) {
           await tx.setDoc(
             'crAssignments',
             crDoc.id,
@@ -2591,14 +3329,10 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
               revocationReason: cleanReason,
             })
           );
-          if (crDoc.data.uid) revokedUids.add(String(crDoc.data.uid));
-        }
-        if (section.assignedCRUid) {
-          revokedUids.add(section.assignedCRUid);
         }
 
         for (const uid of revokedUids) {
-          const uRaw = await tx.getDoc('users', uid);
+          const uRaw = userDocsByUid.get(uid);
           if (uRaw) {
             await tx.setDoc(
               'users',
@@ -2680,10 +3414,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, ...outcome });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to revoke Section CR.',
-        code: err?.code || 'REVOKE_CR_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.revokeCR',
+        fallbackStatus: 500,
+        fallbackCode: 'REVOKE_CR_FAILED',
+        fallbackMessage: 'Failed to revoke Section CR.',
       });
     }
   });
@@ -2724,7 +3461,14 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
       const activeGR = history.find((a: any) => a.status === 'active') || null;
       res.json({ success: true, section, activeGR, history });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to load section GR details.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.loadSectionGR',
+        fallbackStatus: 500,
+        fallbackCode: 'LOAD_SECTION_GR_FAILED',
+        fallbackMessage: 'Failed to load section GR details.',
+      });
     }
   });
 
@@ -2931,10 +3675,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.status(201).json({ success: true, ...outcome });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to appoint Section GR.',
-        code: err?.code || 'APPOINT_GR_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.appointGR',
+        fallbackStatus: 500,
+        fallbackCode: 'APPOINT_GR_FAILED',
+        fallbackMessage: 'Failed to appoint Section GR.',
       });
     }
   });
@@ -2970,6 +3717,21 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
         const revokedUids = new Set<string>();
         for (const grDoc of activeSectionGRs) {
+          if (grDoc.data.uid) revokedUids.add(String(grDoc.data.uid));
+        }
+        if (section.assignedGRUid) {
+          revokedUids.add(section.assignedGRUid);
+        }
+
+        const userDocsByUid = new Map<string, Record<string, any> | null>();
+        await Promise.all(
+          Array.from(revokedUids).map(async (uid) => {
+            const uRaw = await tx.getDoc('users', uid);
+            userDocsByUid.set(uid, uRaw);
+          })
+        );
+
+        for (const grDoc of activeSectionGRs) {
           await tx.setDoc(
             'grAssignments',
             grDoc.id,
@@ -2981,14 +3743,10 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
               revocationReason: cleanReason,
             })
           );
-          if (grDoc.data.uid) revokedUids.add(String(grDoc.data.uid));
-        }
-        if (section.assignedGRUid) {
-          revokedUids.add(section.assignedGRUid);
         }
 
         for (const uid of revokedUids) {
-          const uRaw = await tx.getDoc('users', uid);
+          const uRaw = userDocsByUid.get(uid);
           if (uRaw) {
             await tx.setDoc(
               'users',
@@ -3073,10 +3831,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, ...outcome });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to revoke Section GR.',
-        code: err?.code || 'REVOKE_GR_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.revokeGR',
+        fallbackStatus: 500,
+        fallbackCode: 'REVOKE_GR_FAILED',
+        fallbackMessage: 'Failed to revoke Section GR.',
       });
     }
   });
@@ -3163,9 +3924,13 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
         skippedAlreadySetCount,
       });
     } catch (err: any) {
-      res.status(500).json({
-        error: err?.message || 'Failed to backfill legacy student genders.',
-        code: 'GENDER_BACKFILL_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.backfillGender',
+        fallbackStatus: 500,
+        fallbackCode: 'GENDER_BACKFILL_FAILED',
+        fallbackMessage: 'Failed to backfill legacy student genders.',
       });
     }
   });
@@ -3277,10 +4042,62 @@ export function createAcademicStructureRouter(deps: AcademicStructureRouterDeps)
 
       res.json({ success: true, ...outcome });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      res.status(status).json({
-        error: err?.message || 'Failed to update student gender.',
-        code: err?.code || 'UPDATE_GENDER_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.updateGender',
+        fallbackStatus: 500,
+        fallbackCode: 'UPDATE_GENDER_FAILED',
+        fallbackMessage: 'Failed to update student gender.',
+      });
+    }
+  });
+
+  router.post('/admin/backfill-public-catalog', async (req: Request, res: Response) => {
+    const admin = await resolveMasterAdmin(req, res, deps);
+    if (!admin) return;
+
+    const dryRun = req.body?.dryRun === true;
+    const rawBatchSize = req.body?.batchSize;
+    let batchSize: number | undefined;
+    if (rawBatchSize !== undefined && rawBatchSize !== null && rawBatchSize !== '') {
+      const parsed = Number(rawBatchSize);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 500) {
+        res.status(400).json({
+          error: 'batchSize must be a whole number between 1 and 500.',
+          code: 'INVALID_BATCH_SIZE',
+        });
+        return;
+      }
+      batchSize = parsed;
+    }
+    const rawCursor = req.body?.cursor;
+    const cursor = typeof rawCursor === 'string' && rawCursor.trim() ? rawCursor.trim() : null;
+    const nowIso = new Date(getNowMs()).toISOString();
+
+    try {
+      const result = await backfillPublicAcademicCatalog({
+        db: deps.db,
+        idToken: admin.idToken,
+        adminEmail: admin.email,
+        nowIso,
+        dryRun,
+        batchSize,
+        cursor,
+      });
+      if (!result.success) {
+        res.status(207).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err: any) {
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academicStructure.backfillPublicCatalog',
+        fallbackStatus: 500,
+        fallbackCode: 'PUBLIC_CATALOG_BACKFILL_FAILED',
+        fallbackMessage: 'Failed to backfill public academic catalog collections.',
       });
     }
   });

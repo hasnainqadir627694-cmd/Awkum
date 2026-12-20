@@ -37,12 +37,12 @@ import {
   subscribeToAcademicClasses,
   subscribeToAcademicSections,
 } from '../../lib/academicStructureService';
+import { normalizeAcademicKey } from '../../lib/academicStructurePolicy';
 import {
   SubjectRevocationHistoryItem,
   getSubjectRevocationHistory,
   revokeSubjectTeacher,
   subscribeToAllSubjectAssignments,
-  subscribeToAllSubjectRevocationHistory,
   subscribeToCurriculumSubjects,
 } from '../../lib/subjectService';
 import {
@@ -64,6 +64,7 @@ import {
   computeEffectiveInvitationStatus,
   evaluateSubjectActiveTeacherConflict,
   formatTeacherClassSectionBadge,
+  isStandardInvitationCode,
   reconcileSubjectsWithActiveAssignments,
 } from '../../lib/multiSubjectTeachingPolicy';
 import { ReactivateTeacherModal } from './ReactivateTeacherModal';
@@ -88,14 +89,24 @@ function doesSubjectBelongToSection(
   parentClass: AcademicClass
 ): boolean {
   if (subject.sectionId && subject.sectionId === section.id) return true;
-  if (subject.sectionId && subject.sectionId !== section.id) return false;
+  if (subject.sectionId && normalizeAcademicKey(subject.sectionId) === normalizeAcademicKey(section.id)) return true;
+  if (subject.sectionName && normalizeAcademicKey(subject.sectionName) === normalizeAcademicKey(section.name)) {
+    if (subject.classId && (subject.classId === parentClass.id || normalizeAcademicKey(subject.classId) === normalizeAcademicKey(parentClass.id))) return true;
+    if (subject.className && (normalizeAcademicKey(subject.className) === normalizeAcademicKey(parentClass.name) || (parentClass.fullName && normalizeAcademicKey(subject.className) === normalizeAcademicKey(parentClass.fullName)))) return true;
+  }
   const subjAssigned = normalizeClassMatch(subject.assignedClass);
   if (!subjAssigned) return false;
+  const shortSec = section.name.replace(/^(?:section|sec)[\s\-_]+/i, '').trim();
   const candidates = [
     normalizeClassMatch(section.label),
     normalizeClassMatch(`${parentClass.name} ${section.name}`),
+    shortSec ? normalizeClassMatch(`${parentClass.name} ${shortSec}`) : '',
     normalizeClassMatch(`${parentClass.name} section ${section.name}`),
     normalizeClassMatch(`${parentClass.name} sec ${section.name}`),
+    parentClass.fullName ? normalizeClassMatch(`${parentClass.fullName} ${section.name}`) : '',
+    parentClass.fullName && shortSec ? normalizeClassMatch(`${parentClass.fullName} ${shortSec}`) : '',
+    parentClass.fullName ? normalizeClassMatch(`${parentClass.fullName} section ${section.name}`) : '',
+    parentClass.fullName ? normalizeClassMatch(`${parentClass.fullName} sec ${section.name}`) : '',
     normalizeClassMatch(
       formatTeacherClassSectionBadge({ className: parentClass.name, sectionName: section.name })
     ),
@@ -111,9 +122,6 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
   const [sections, setSections] = useState<AcademicSection[]>([]);
   const [subjects, setSubjects] = useState<SubjectConfig[]>([]);
   const [allAssignments, setAllAssignments] = useState<SubjectTeacherAssignment[]>([]);
-  const [allRevocationHistory, setAllRevocationHistory] = useState<SubjectRevocationHistoryItem[]>(
-    []
-  );
   const [invitations, setInvitations] = useState<SubjectInvitation[]>([]);
 
   // 3-Level Drill-Down Navigation: Classes -> Sections -> Section Subjects + Faculty Summary mode
@@ -180,9 +188,6 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
     const unsubAllAssignments = subscribeToAllSubjectAssignments((list) => {
       setAllAssignments(list);
     });
-    const unsubAllHistory = subscribeToAllSubjectRevocationHistory((list) => {
-      setAllRevocationHistory(list);
-    });
     const unsubInvitations = subscribeToSubjectInvitations((list) => {
       setInvitations(list);
     });
@@ -192,7 +197,6 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
       unsubSections();
       unsubSubjects();
       unsubAllAssignments();
-      unsubAllHistory();
       unsubInvitations();
     };
   }, []);
@@ -227,14 +231,30 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
 
   const sectionsByClassId = useMemo(() => {
     const map = new Map<string, AcademicSection[]>();
-    sections.forEach((sec) => {
-      const list = map.get(sec.classId) || [];
-      list.push(sec);
-      map.set(sec.classId, list);
-    });
-    map.forEach((list) => list.sort((a, b) => a.name.localeCompare(b.name)));
+    for (const cls of classes) {
+      const clsKey = normalizeAcademicKey(cls.id);
+      const nameKey = normalizeAcademicKey(cls.name);
+      const fullKey = cls.fullName ? normalizeAcademicKey(cls.fullName) : '';
+
+      const matched = sections.filter((sec) => {
+        if (sec.classId === cls.id) return true;
+        const secClassKey = normalizeAcademicKey(sec.classId);
+        if (secClassKey && (secClassKey === clsKey || secClassKey === nameKey || (fullKey && secClassKey === fullKey))) {
+          return true;
+        }
+        if (sec.className) {
+          const secNameKey = normalizeAcademicKey(sec.className);
+          if (secNameKey === nameKey || (fullKey && secNameKey === fullKey) || secNameKey === clsKey) {
+            return true;
+          }
+        }
+        return false;
+      });
+      matched.sort((a, b) => a.name.localeCompare(b.name));
+      map.set(cls.id, matched);
+    }
     return map;
-  }, [sections]);
+  }, [classes, sections]);
 
   const activeAssignments = useMemo(
     () => allAssignments.filter((a) => a.status === 'active'),
@@ -382,6 +402,8 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
       const res = await createSectionOffering({
         classId: selectedClass.id,
         sectionId: selectedSection.id,
+        className: selectedClass.name,
+        sectionName: selectedSection.name,
         customName: newName.trim(),
         customCode: newCode.trim().toUpperCase(),
         creditHours: Number(newCreditHours) || 3,
@@ -427,6 +449,7 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
         className: selectedClass.name,
         sectionId: selectedSection.id,
         sectionName: selectedSection.name,
+        revokePreviousUnused: true,
       });
 
       if (!res.success) {
@@ -513,17 +536,36 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
     }
   };
 
-  const openHistoryModal = async (subject: SubjectConfig) => {
+  const openHistoryModal = async (subject: SubjectConfig, forceRefresh = false) => {
     setHistorySubject(subject);
     setRevocationHistory([]);
     setIsLoadingHistory(true);
     try {
-      const list = await getSubjectRevocationHistory(subject.id);
+      const list = await getSubjectRevocationHistory(subject.id, { forceRefresh });
       setRevocationHistory(list);
     } catch {
       setRevocationHistory([]);
     } finally {
       setIsLoadingHistory(false);
+    }
+  };
+
+  const openReactivateModalWithHistory = async (subject: ReconciledSubjectConfig) => {
+    const initialCandidates = buildRevokedCandidatesForSubject(subject, allAssignments, []);
+    setReactivateModalState({
+      subject,
+      candidates: initialCandidates,
+      initialCandidate: null,
+    });
+    try {
+      const hist = await getSubjectRevocationHistory(subject.id);
+      if (hist.length === 0) return;
+      const merged = buildRevokedCandidatesForSubject(subject, allAssignments, hist);
+      setReactivateModalState((curr) =>
+        curr && curr.subject.id === subject.id ? { ...curr, candidates: merged } : curr
+      );
+    } catch {
+      // Initial assignment-derived candidates remain usable
     }
   };
 
@@ -901,9 +943,19 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {filteredClasses.map((cls) => {
               const childSections = sectionsByClassId.get(cls.id) || [];
-              const classSubjectsCount = childSections.reduce(
-                (acc, sec) => acc + getSubjectsForSection(sec, cls).length,
-                0
+              const classSubjects = reconciledSubjects.filter(
+                (s) =>
+                  s.classId === cls.id ||
+                  normalizeAcademicKey(s.classId) === normalizeAcademicKey(cls.id) ||
+                  (s.className && normalizeAcademicKey(s.className) === normalizeAcademicKey(cls.name)) ||
+                  (cls.fullName && s.className && normalizeAcademicKey(s.className) === normalizeAcademicKey(cls.fullName)) ||
+                  (s.assignedClass && normalizeClassMatch(s.assignedClass) === normalizeClassMatch(cls.name)) ||
+                  (cls.fullName && s.assignedClass && normalizeClassMatch(s.assignedClass) === normalizeClassMatch(cls.fullName)) ||
+                  childSections.some((sec) => doesSubjectBelongToSection(s, sec, cls))
+              );
+              const classSubjectsCount = Math.max(
+                classSubjects.length,
+                childSections.reduce((acc, sec) => acc + getSubjectsForSection(sec, cls).length, 0)
               );
 
               return (
@@ -1070,7 +1122,7 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
               const revokedCandidates = buildRevokedCandidatesForSubject(
                 subj,
                 allAssignments,
-                allRevocationHistory
+                []
               );
 
               return (
@@ -1181,9 +1233,17 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
                           <span className="text-[10px] font-bold uppercase tracking-wider text-[#806A56] block">
                             Unique Teacher Invite Code
                           </span>
-                          <span className="font-mono text-xs font-bold text-[#493222] tracking-wide">
-                            {activeInv.invitationCode}
-                          </span>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-mono text-xs font-bold text-[#493222] tracking-wide">
+                              {activeInv.invitationCode}
+                            </span>
+                            {activeInv.status !== 'claimed' &&
+                              !isStandardInvitationCode(activeInv.invitationCode) && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-bold">
+                                  Legacy — Regenerate
+                                </span>
+                              )}
+                          </div>
                         </div>
                         <button
                           type="button"
@@ -1222,13 +1282,7 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
                           {!isAssigned && revokedCandidates.length > 0 && (
                             <button
                               type="button"
-                              onClick={() =>
-                                setReactivateModalState({
-                                  subject: subj,
-                                  candidates: revokedCandidates,
-                                  initialCandidate: null,
-                                })
-                              }
+                              onClick={() => void openReactivateModalWithHistory(subj)}
                               className="min-h-[40px] px-3 py-2 bg-[#EAF2E9] hover:bg-[#dcead9] border border-[#C5DEC3] text-[#2F4F2E] text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                             >
                               <RotateCcw className="w-3.5 h-3.5" />
@@ -1249,13 +1303,7 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
                       <>
                         <button
                           type="button"
-                          onClick={() =>
-                            setReactivateModalState({
-                              subject: subj,
-                              candidates: revokedCandidates,
-                              initialCandidate: null,
-                            })
-                          }
+                          onClick={() => void openReactivateModalWithHistory(subj)}
                           className="flex-1 min-h-[42px] px-3.5 py-2 bg-[#EAF2E9] hover:bg-[#dcead9] border border-[#C5DEC3] text-[#2F4F2E] text-xs font-bold rounded-xl inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
@@ -1440,6 +1488,12 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
                         <span className="font-mono text-lg font-extrabold text-[#493222] tracking-wider">
                           {activeInvitation.invitationCode}
                         </span>
+                        {activeInvitation.status !== 'claimed' &&
+                          !isStandardInvitationCode(activeInvitation.invitationCode) && (
+                            <span className="mt-1 inline-block px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold">
+                              Legacy format — click Regenerate Code below to issue XXXX-XXXX credentials
+                            </span>
+                          )}
                       </div>
                       <button
                         type="button"
@@ -1609,14 +1663,26 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
                   {historySubject.name} · {selectedSectionBadge}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setHistorySubject(null)}
-                aria-label="Close history modal"
-                className="p-1.5 rounded-lg text-[#806A56] hover:bg-[#EFE3D3] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => historySubject && void openHistoryModal(historySubject, true)}
+                  disabled={isLoadingHistory}
+                  title="Refresh assignment history"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E6D8C7] bg-[#F8F0E5] hover:bg-[#EFE3D3] disabled:opacity-50 text-[11px] font-bold text-[#493222] cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingHistory ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistorySubject(null)}
+                  aria-label="Close history modal"
+                  className="p-1.5 rounded-lg text-[#806A56] hover:bg-[#EFE3D3] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
             <div className="p-6 max-h-96 overflow-y-auto space-y-2.5">
               {isLoadingHistory ? (
@@ -1704,7 +1770,7 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
                               const allCands = buildRevokedCandidatesForSubject(
                                 liveSubject,
                                 allAssignments,
-                                allRevocationHistory
+                                revocationHistory
                               );
                               setHistorySubject(null);
                               setReactivateModalState({

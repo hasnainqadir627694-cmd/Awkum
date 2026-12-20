@@ -7,7 +7,6 @@ import {
   History,
   BarChart3,
   FileSpreadsheet,
-  Megaphone,
   BellRing,
   User,
   UserCheck,
@@ -15,6 +14,8 @@ import {
   ShieldCheck,
   ChevronRight,
   X,
+  Activity,
+  Code2,
 } from 'lucide-react';
 import { motion, AnimatePresence, useReducedMotion } from 'motion/react';
 import { AdminUser, isUserCR, isUserGR, RepresentativeRoleType } from '../../data/adminData';
@@ -35,6 +36,7 @@ export interface CRSideDrawerProps {
   representativeMode?: RepresentativeRoleType;
   onReturnToStudentPortal: () => void;
   onOpenAssignAssistant?: () => void;
+  onOpenFirestoreDiagnostics?: () => void;
 }
 
 interface DrawerNavItem {
@@ -58,11 +60,10 @@ export const CR_DRAWER_OPERATIONS_TABS: readonly CRTabType[] = [
 export const CR_DRAWER_REPORTS_TABS: readonly CRTabType[] = [
   'weekly',
   'monthly',
-  'coordination',
   'notify',
 ];
 
-export const CR_DRAWER_ACCOUNT_TABS: readonly CRTabType[] = ['profile'];
+export const CR_DRAWER_ACCOUNT_TABS: readonly CRTabType[] = ['profile', 'about-developer'];
 
 export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
   isOpen,
@@ -77,6 +78,7 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
   representativeMode,
   onReturnToStudentPortal,
   onOpenAssignAssistant,
+  onOpenFirestoreDiagnostics,
 }) => {
   const prefersReducedMotion = useReducedMotion();
   const isGR =
@@ -161,11 +163,6 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
       icon: FileSpreadsheet,
     },
     {
-      id: 'coordination',
-      label: 'Coordination Hub & Notices',
-      icon: Megaphone,
-    },
-    {
       id: 'notify',
       label: 'Notify Subject Teacher',
       icon: BellRing,
@@ -177,6 +174,11 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
       id: 'profile',
       label: `${repShort} Profile & Governance`,
       icon: User,
+    },
+    {
+      id: 'about-developer',
+      label: 'About Developer',
+      icon: Code2,
     },
   ];
 
@@ -384,7 +386,29 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
                 <span className="px-2 text-[10px] font-bold uppercase tracking-wider text-[#806A56]/80 block mb-1.5">
                   Account &amp; Governance
                 </span>
-                <div className="space-y-1">{accountItems.map(renderNavItem)}</div>
+                <div className="space-y-1">
+                  {accountItems.map(renderNavItem)}
+                  {onOpenFirestoreDiagnostics && (
+                    <motion.button
+                      type="button"
+                      whileTap={prefersReducedMotion ? undefined : { scale: 0.98 }}
+                      onClick={() => {
+                        onClose();
+                        onOpenFirestoreDiagnostics();
+                      }}
+                      className="w-full min-h-[44px] flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-[#38271C] hover:bg-[#F3E9DD] transition-colors cursor-pointer touch-manipulation"
+                      aria-label="Open Firestore Client Diagnostics"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="p-1.5 rounded-lg shrink-0 bg-[#EFE3D3] text-[#493222]">
+                          <Activity className="w-4 h-4" />
+                        </div>
+                        <span className="truncate">Firestore Diagnostics</span>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-[#806A56] shrink-0" aria-hidden="true" />
+                    </motion.button>
+                  )}
+                </div>
               </div>
 
               {/* Section 4: Dual-Experience Workspace Switcher */}

@@ -7,17 +7,14 @@ import {
   ClipboardCheck,
   TrendingUp,
   User,
-  Settings,
   HelpCircle,
   LogOut,
   X,
-  Database,
   Phone,
   Shield,
   ShieldCheck,
   ChevronRight,
-  Megaphone,
-  MessageSquare,
+  Code2,
 } from 'lucide-react';
 import { isAttendanceAssistantTaskEffectivelyActive } from '../../lib/smartAttendancePolicy';
 import type { AttendanceAssistantTaskDoc } from '../../lib/smartAttendancePolicy';
@@ -35,22 +32,17 @@ interface SideDrawerProps {
   onChangeTab?: (tab: TabType) => void;
   student: StudentProfile;
   viewer?: AdminUser | null;
-  unreadAnnouncementsCount?: number;
   pendingAssignmentsCount?: number;
-  onOpenAllAnnouncements?: () => void;
-  onOpenCoordinationHub?: () => void;
   onOpenProfile: () => void;
-  onOpenSettings: () => void;
   onOpenHelp: () => void;
   onLogout: () => void;
   isCR?: boolean;
   isGR?: boolean;
   assignedClass?: string;
   onOpenCRPanel?: () => void;
-  activeQuizTasksCount?: number;
-  onOpenManageQuiz?: () => void;
   activeAssistantTask?: AttendanceAssistantTaskDoc | null;
   onOpenAttendanceAssistant?: () => void;
+  onOpenAboutDeveloper?: () => void;
 }
 
 export const SideDrawer: React.FC<SideDrawerProps> = ({
@@ -60,22 +52,17 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   onChangeTab,
   student,
   viewer,
-  unreadAnnouncementsCount = 0,
   pendingAssignmentsCount = 0,
-  onOpenAllAnnouncements,
-  onOpenCoordinationHub,
   onOpenProfile,
-  onOpenSettings,
   onOpenHelp,
   onLogout,
   isCR = false,
   isGR = false,
   assignedClass,
   onOpenCRPanel,
-  activeQuizTasksCount = 0,
-  onOpenManageQuiz,
   activeAssistantTask = null,
   onOpenAttendanceAssistant,
+  onOpenAboutDeveloper,
 }) => {
   const hasRepAccess = Boolean(isCR || isGR);
   const repShort = isGR && !isCR ? 'GR' : 'CR';
@@ -292,33 +279,6 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
                     )}
                   </motion.button>
 
-                  {activeQuizTasksCount > 0 && onOpenManageQuiz && (
-                    <motion.button
-                      whileTap={{ scale: 0.98 }}
-                      onClick={() => {
-                        onOpenManageQuiz();
-                        onClose();
-                      }}
-                      className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-bold text-[#38271C] bg-amber-50 hover:bg-amber-100 border border-amber-300 transition-colors cursor-pointer"
-                      aria-label="Manage Quiz Temporary Assistant Task"
-                    >
-                      <div className="flex items-center gap-3">
-                        <div className="p-1.5 rounded-lg bg-[#493222] text-amber-300">
-                          <ClipboardList className="w-4 h-4" />
-                        </div>
-                        <div className="text-left leading-tight">
-                          <span className="block font-bold text-[#38271C]">Manage Quiz</span>
-                          <span className="text-[10px] font-medium text-[#806A56]">
-                            Temporary Marks Entry
-                          </span>
-                        </div>
-                      </div>
-                      <span className="px-2 py-0.5 bg-[#493222] text-[#FFF9F1] text-[10px] font-bold rounded-full">
-                        {activeQuizTasksCount} Active
-                      </span>
-                    </motion.button>
-                  )}
-
                   {activeAssistantTask &&
                     isAttendanceAssistantTaskEffectivelyActive(activeAssistantTask) &&
                     onOpenAttendanceAssistant && (
@@ -374,55 +334,6 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
                     </div>
                     <ChevronRight className="w-4 h-4 text-[#806A56]" />
                   </motion.button>
-
-                  {onOpenAllAnnouncements && (
-                    <motion.button
-                      whileTap={{ scale: 0.98 }}
-                      onClick={() => {
-                        onOpenAllAnnouncements();
-                        onClose();
-                      }}
-                      className="w-full min-h-[44px] flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-bold text-[#38271C] bg-[#F8F0E5] hover:bg-[#EFE3D3] border border-[#E6D8C7] transition-colors cursor-pointer"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="p-1.5 rounded-lg bg-[#493222] text-[#FFF9F1] shrink-0">
-                          <Megaphone className="w-4 h-4" />
-                        </div>
-                        <div className="text-left min-w-0">
-                          <span className="block font-bold text-[#38271C] truncate">
-                            All Announcements
-                          </span>
-                          <span className="text-[10px] font-medium text-[#806A56] truncate block">
-                            Recent &amp; All · CR/GR, Teachers, Admin
-                          </span>
-                        </div>
-                      </div>
-                      {unreadAnnouncementsCount > 0 ? (
-                        <span className="px-2 py-0.5 bg-[#C84B31] text-[#FFF9F1] text-[10px] font-bold rounded-full tabular-nums shrink-0">
-                          {unreadAnnouncementsCount} new
-                        </span>
-                      ) : (
-                        <ChevronRight className="w-4 h-4 text-[#806A56] shrink-0" />
-                      )}
-                    </motion.button>
-                  )}
-
-                  <motion.button
-                    whileTap={{ scale: 0.98 }}
-                    onClick={() => {
-                      if (onOpenCoordinationHub) onOpenCoordinationHub();
-                      onClose();
-                    }}
-                    className="w-full min-h-[44px] flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-[#38271C] hover:bg-[#F3E9DD] transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="p-1.5 rounded-lg bg-[#EFE3D3] text-[#493222]">
-                        <MessageSquare className="w-4 h-4" />
-                      </div>
-                      <span>Coordination Hub &amp; Q&amp;A</span>
-                    </div>
-                    <ChevronRight className="w-4 h-4 text-[#806A56]" />
-                  </motion.button>
                 </div>
               </div>
 
@@ -432,41 +343,24 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
                   Settings & Services
                 </span>
                 <div className="space-y-1">
-                  <motion.button
-                    whileTap={{ scale: 0.98 }}
-                    onClick={() => {
-                      onOpenSettings();
-                      onClose();
-                    }}
-                    className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-[#38271C] hover:bg-[#F3E9DD] transition-colors"
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="p-1.5 rounded-lg bg-[#EFE3D3] text-[#493222]">
-                        <Settings className="w-4 h-4" />
+                  {onOpenAboutDeveloper && (
+                    <motion.button
+                      whileTap={{ scale: 0.98 }}
+                      onClick={() => {
+                        onOpenAboutDeveloper();
+                        onClose();
+                      }}
+                      className="w-full min-h-[44px] flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-[#38271C] hover:bg-[#F3E9DD] transition-colors cursor-pointer touch-manipulation"
+                    >
+                      <div className="flex items-center gap-3">
+                        <div className="p-1.5 rounded-lg bg-[#EFE3D3] text-[#493222]">
+                          <Code2 className="w-4 h-4" />
+                        </div>
+                        <span>About Developer</span>
                       </div>
-                      <span>Portal Preferences</span>
-                    </div>
-                    <ChevronRight className="w-4 h-4 text-[#806A56]" />
-                  </motion.button>
-
-                  <motion.button
-                    whileTap={{ scale: 0.98 }}
-                    onClick={() => {
-                      onOpenProfile();
-                      onClose();
-                    }}
-                    className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-[#38271C] hover:bg-[#F3E9DD] transition-colors"
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="p-1.5 rounded-lg bg-[#EFE3D3] text-[#493222]">
-                        <Database className="w-4 h-4" />
-                      </div>
-                      <span>Cloud & Firebase Status</span>
-                    </div>
-                    <span className="text-[10px] font-bold text-[#668064]">
-                      Online
-                    </span>
-                  </motion.button>
+                      <ChevronRight className="w-4 h-4 text-[#806A56]" />
+                    </motion.button>
+                  )}
 
                   <motion.button
                     whileTap={{ scale: 0.98 }}

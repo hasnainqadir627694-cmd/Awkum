@@ -297,3 +297,91 @@ test('Static Regression Guards: zero global search in CRAssignmentsView and zero
   assert.equal(teacherLayout.includes("|| 'All'"), false);
   assert.equal(crLayout.includes("|| 'BSCS 3A'"), false);
 });
+
+test('Strict Section Roster Persistence: active enrollment without sectionId matches targetSection via canonical label and prevents student disappearance', () => {
+  const targetSecA = {
+    sectionId: 'sec_firestore_custom_123',
+    className: 'BSSE',
+    sectionName: '2B',
+    sectionLabel: 'BSSE 2B',
+  };
+  const targetSecB = {
+    sectionId: 'sec_firestore_custom_456',
+    className: 'BSSE',
+    sectionName: '2A',
+    sectionLabel: 'BSSE 2A',
+  };
+
+  const studentWithLegacyEnrollment = makeStudent({
+    uid: 'stu_legacy_enr',
+    email: 'legacy@awkum.edu.pk',
+    assignedClass: 'BSSE 2B',
+  });
+
+  // Enrollment doc created with assignedClass and className/sectionName, but empty sectionId
+  const legacyEnr = makeEnrollment({
+    id: 'enr_legacy_1',
+    studentUid: 'stu_legacy_enr',
+    studentEmail: 'legacy@awkum.edu.pk',
+    sectionId: '',
+    className: 'BSSE',
+    sectionName: '2B',
+    assignedClass: 'BSSE 2B',
+    status: 'active',
+  });
+
+  // Must belong to targetSecA (BSSE 2B) despite targetSecA having a custom sectionId
+  assert.equal(
+    doesStudentBelongToSection({
+      user: studentWithLegacyEnrollment,
+      activeEnrollment: legacyEnr,
+      targetSection: targetSecA,
+    }),
+    true
+  );
+
+  // Must strictly NOT belong to targetSecB (BSSE 2A)
+  assert.equal(
+    doesStudentBelongToSection({
+      user: studentWithLegacyEnrollment,
+      activeEnrollment: legacyEnr,
+      targetSection: targetSecB,
+    }),
+    false
+  );
+});
+
+test('Strict Section Roster Persistence: synthetic vs Firestore sectionId differences resolve via canonical label matching', () => {
+  const targetSec = {
+    sectionId: 'firestore_sec_doc_999',
+    className: 'BSCS',
+    sectionName: 'Morning A',
+    sectionLabel: 'BSCS Morning A',
+  };
+
+  const studentWithSyntheticIdEnr = makeStudent({
+    uid: 'stu_synth',
+    email: 'synth@awkum.edu.pk',
+    assignedClass: 'BSCS Morning A',
+  });
+
+  const syntheticEnr = makeEnrollment({
+    id: 'enr_synth_1',
+    studentUid: 'stu_synth',
+    studentEmail: 'synth@awkum.edu.pk',
+    sectionId: 'sec_bscs_morning_a', // synthetic ID differs from firestore_sec_doc_999
+    className: 'BSCS',
+    sectionName: 'Morning A',
+    assignedClass: 'BSCS Morning A',
+    status: 'active',
+  });
+
+  assert.equal(
+    doesStudentBelongToSection({
+      user: studentWithSyntheticIdEnr,
+      activeEnrollment: syntheticEnr,
+      targetSection: targetSec,
+    }),
+    true
+  );
+});

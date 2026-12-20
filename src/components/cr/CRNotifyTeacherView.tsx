@@ -218,8 +218,10 @@ export const CRNotifyTeacherView: React.FC<CRNotifyTeacherViewProps> = ({
         </div>
       )}
 
+      {/* Today's Classes + Dispatched Reminder History (2-column split on desktop) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
       {/* Today's Classes — One-Click Instant Send */}
-      <div className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl space-y-3 shadow-2xs">
+      <div className="lg:col-span-7 p-4 sm:p-5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl space-y-3 shadow-2xs">
         <div className="flex items-center justify-between gap-2">
           <div>
             <h2 className="text-xs font-bold text-[#38271C] flex items-center gap-1.5">
@@ -298,7 +300,7 @@ export const CRNotifyTeacherView: React.FC<CRNotifyTeacherViewProps> = ({
       </div>
 
       {/* Dispatched Reminder History */}
-      <div className="p-4 bg-white border border-[#E6D8C7] rounded-3xl space-y-3 shadow-2xs">
+      <div className="lg:col-span-5 p-4 sm:p-5 bg-white border border-[#E6D8C7] rounded-3xl space-y-3 shadow-2xs">
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-bold text-[#38271C] flex items-center gap-1.5">
             <History className="w-4 h-4 text-[#806A56]" />
@@ -341,6 +343,7 @@ export const CRNotifyTeacherView: React.FC<CRNotifyTeacherViewProps> = ({
             })}
           </div>
         )}
+      </div>
       </div>
     </div>
   );

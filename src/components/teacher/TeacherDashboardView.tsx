@@ -2,16 +2,25 @@ import React from 'react';
 import {
   Plus,
   Upload,
-  Bell,
   ChevronRight,
   FileText,
   Clock,
   BellRing,
   BookOpen,
   CalendarDays,
+  CalendarCheck,
 } from 'lucide-react';
-import { AdminUser, SubjectConfig, SubjectTeacherAssignment } from '../../data/adminData';
-import { AssignmentItem, NoticeItem, DocumentItem } from '../../data/portalData';
+import {
+  AdminUser,
+  normalizeStudentGender,
+  SubjectConfig,
+  SubjectTeacherAssignment,
+} from '../../data/adminData';
+import { ClassStudentItem } from '../../data/classRosterData';
+import { AssignmentItem, DocumentItem } from '../../data/portalData';
+import { AttendanceSession } from '../../lib/attendanceService';
+import { getKarachiDateTime } from '../../lib/scheduleEngine';
+import { computeCombinedSectionAttendanceSummary } from '../../lib/smartAttendancePolicy';
 import { TeacherAlertRecord } from '../../lib/teacherAlertService';
 import {
   formatAssignmentSectionLabel,
@@ -28,7 +37,8 @@ interface TeacherDashboardViewProps {
   onSelectSubject: (subj: SubjectConfig) => void;
   assignments: AssignmentItem[];
   documents: DocumentItem[];
-  notices: NoticeItem[];
+  roster?: ClassStudentItem[];
+  sectionAttendanceSessions?: AttendanceSession[];
   totalEnrolledStudents: number;
   incomingAlerts?: TeacherAlertRecord[];
   onNavigateTab: (
@@ -38,12 +48,10 @@ interface TeacherDashboardViewProps {
       | 'students'
       | 'documents'
       | 'assignments'
-      | 'notices'
       | 'profile'
   ) => void;
   onOpenCreateAssignment: () => void;
   onOpenUploadDocument: () => void;
-  onOpenCreateNotice: () => void;
   onSelectAssignmentForSubmissions: (asg: AssignmentItem) => void;
 }
 
@@ -57,20 +65,64 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
   onSelectSubject,
   assignments,
   documents,
-  notices,
+  roster = [],
+  sectionAttendanceSessions = [],
   totalEnrolledStudents,
   incomingAlerts = [],
   onNavigateTab,
   onOpenCreateAssignment,
   onOpenUploadDocument,
-  onOpenCreateNotice,
   onSelectAssignmentForSubmissions,
 }) => {
+  const [attendanceDate, setAttendanceDate] = React.useState<string>(
+    () => getKarachiDateTime().date
+  );
+  const enrolledMaleCount = roster.filter(
+    (st) => normalizeStudentGender(st.gender, 'male') === 'male'
+  ).length;
+  const enrolledFemaleCount = roster.filter(
+    (st) => normalizeStudentGender(st.gender, 'male') === 'female'
+  ).length;
+  const matchedDailySession = React.useMemo(() => {
+    const forDate = sectionAttendanceSessions.filter((s) => s.date === attendanceDate);
+    if (forDate.length === 0) return null;
+    const isFinalizedAny = (s: (typeof forDate)[number]) =>
+      Boolean(s.finalized || s.maleTrack?.finalized || s.femaleTrack?.finalized);
+    const exactSubjFinalized = forDate.find(
+      (s) =>
+        isFinalizedAny(s) &&
+        ((selectedSubject.id && s.subjectId === selectedSubject.id) ||
+          (selectedSubject.name &&
+            s.subjectName &&
+            s.subjectName.toLowerCase() === selectedSubject.name.toLowerCase()))
+    );
+    if (exactSubjFinalized) return exactSubjFinalized;
+    const anyFinalized = forDate.find(isFinalizedAny);
+    if (anyFinalized) return anyFinalized;
+    const exactSubj = forDate.find(
+      (s) =>
+        (selectedSubject.id && s.subjectId === selectedSubject.id) ||
+        (selectedSubject.name &&
+          s.subjectName &&
+          s.subjectName.toLowerCase() === selectedSubject.name.toLowerCase())
+    );
+    return exactSubj || forDate[0];
+  }, [sectionAttendanceSessions, attendanceDate, selectedSubject.id, selectedSubject.name]);
+
+  const combinedAttendance = React.useMemo(
+    () =>
+      computeCombinedSectionAttendanceSummary({
+        session: matchedDailySession,
+        enrolledMaleCount,
+        enrolledFemaleCount,
+      }),
+    [matchedDailySession, enrolledMaleCount, enrolledFemaleCount]
+  );
+
   const activeAssignments = assignments.filter(
     (a) => a.status === 'active' || a.status === 'todo'
   );
   const subjectDocsCount = documents.length;
-  const subjectNoticesCount = notices.length;
   const teachingList = activeTeachingAssignments || [];
   const totalSubjectsCount =
     teachingList.length > 0 ? teachingList.length : assignedSubjectsList.length;
@@ -163,7 +215,7 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
       </div>
 
       {/* 2. Key Metrics Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div
           onClick={() => onNavigateTab('students')}
           className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs hover:border-[#493222] transition-colors cursor-pointer"
@@ -208,25 +260,10 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
             Uploaded Files
           </span>
         </div>
-
-        <div
-          onClick={() => onNavigateTab('notices')}
-          className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs hover:border-[#493222] transition-colors cursor-pointer"
-        >
-          <span className="text-[11px] font-bold text-[#806A56] uppercase tracking-wider block">
-            Notices
-          </span>
-          <div className="text-2xl font-bold text-[#38271C] mt-1">
-            {subjectNoticesCount}
-          </div>
-          <span className="text-[10px] text-[#806A56] font-medium block mt-1">
-            Announcements
-          </span>
-        </div>
       </div>
 
       {/* 3. Quick Action Buttons Bar */}
-      <div className="grid grid-cols-3 gap-2.5">
+      <div className="grid grid-cols-2 gap-2.5">
         <button
           type="button"
           onClick={onOpenCreateAssignment}
@@ -244,20 +281,161 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
           <Upload className="w-4 h-4 text-[#493222] shrink-0" />
           <span>Upload File</span>
         </button>
-
-        <button
-          type="button"
-          onClick={onOpenCreateNotice}
-          className="p-3 min-h-[46px] bg-[#FFF9F1] hover:bg-[#EFE3D3] active:scale-[0.97] border border-[#E6D8C7] hover:border-[#493222]/40 text-[#38271C] rounded-2xl text-xs font-bold transition-transform transition-colors duration-100 shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer select-none touch-manipulation focus:outline-none focus:ring-2 focus:ring-[#493222] focus:ring-offset-1"
-        >
-          <Bell className="w-4 h-4 text-[#493222] shrink-0" />
-          <span>Post Notice</span>
-        </button>
       </div>
 
+      {/* 3.5 Section Daily Attendance Summary (Combined CR + GR Breakdown) */}
+      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[#EFE3D3] text-[#493222] flex items-center justify-center shrink-0">
+              <CalendarCheck className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-[#38271C]">
+                Section Attendance Summary — {formatTeacherClassSectionBadge(selectedAssignment || selectedSubject)}
+              </h2>
+              <p className="text-[11px] text-[#806A56]">
+                Combined Boys (CR) &amp; Girls (GR) daily section attendance record
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <input
+              type="date"
+              value={attendanceDate}
+              onChange={(e) => setAttendanceDate(e.target.value)}
+              aria-label="Attendance summary date"
+              className="px-2.5 py-1.5 bg-white border border-[#E6D8C7] rounded-xl text-xs font-bold text-[#38271C]"
+            />
+            <span
+              className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
+                combinedAttendance.status === 'completed'
+                  ? 'bg-[#EAF2E9] text-[#4E694C]'
+                  : combinedAttendance.status === 'boys_only' ||
+                    combinedAttendance.status === 'girls_only'
+                  ? 'bg-[#F0F5FA] text-[#3A7BD5]'
+                  : combinedAttendance.status === 'pending'
+                  ? 'bg-[#FFF3CD] text-[#856404]'
+                  : 'bg-[#F8F0E5] text-[#806A56]'
+              }`}
+            >
+              {combinedAttendance.statusLabel}
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="p-3.5 bg-white border border-[#E6D8C7] rounded-2xl">
+            <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wider block">
+              Combined Section
+            </span>
+            <div className="flex items-baseline justify-between mt-1">
+              <span className="text-xl font-bold text-[#38271C] tabular-nums">
+                {combinedAttendance.hasAnyTrackFinalized
+                  ? `${combinedAttendance.combinedPresent} / ${
+                      combinedAttendance.allTracksFinalized
+                        ? combinedAttendance.combinedEnrolled
+                        : combinedAttendance.combinedMarkedEnrolled || combinedAttendance.combinedEnrolled
+                    }`
+                  : `0 / ${combinedAttendance.combinedEnrolled}`}
+              </span>
+              <span className="text-xs font-bold text-[#668064] tabular-nums">
+                {combinedAttendance.combinedPercentage}%
+              </span>
+            </div>
+            <span className="text-[11px] text-[#806A56] block mt-0.5">
+              {combinedAttendance.hasAnyTrackFinalized
+                ? combinedAttendance.allTracksFinalized
+                  ? `${combinedAttendance.combinedAbsent} absent recorded`
+                  : `${combinedAttendance.combinedAbsent} absent · of ${combinedAttendance.combinedEnrolled} enrolled (track pending)`
+                : 'Awaiting CR & GR roll call'}
+            </span>
+          </div>
+
+          <div className="p-3.5 bg-white border border-[#E6D8C7] rounded-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-bold text-[#493222] uppercase tracking-wider">
+                Boys Track (CR)
+              </span>
+              <span
+                className={`text-[10px] font-bold ${
+                  combinedAttendance.boys.finalized ? 'text-[#668064]' : 'text-[#856404]'
+                }`}
+              >
+                {combinedAttendance.boys.finalized
+                  ? 'Finalized'
+                  : combinedAttendance.boys.enrolled > 0
+                  ? 'Pending'
+                  : 'None'}
+              </span>
+            </div>
+            <div className="flex items-baseline justify-between mt-1">
+              <span className="text-xl font-bold text-[#38271C] tabular-nums">
+                {combinedAttendance.boys.finalized
+                  ? `${combinedAttendance.boys.present} / ${combinedAttendance.boys.enrolled}`
+                  : `0 / ${combinedAttendance.boys.enrolled}`}
+              </span>
+              <span className="text-xs font-bold text-[#493222] tabular-nums">
+                {combinedAttendance.boys.percentage}%
+              </span>
+            </div>
+            <span className="text-[11px] text-[#806A56] block mt-0.5 truncate">
+              {combinedAttendance.boys.finalized
+                ? `${combinedAttendance.boys.absent} absent${
+                    combinedAttendance.boys.repName ? ` · ${combinedAttendance.boys.repName}` : ''
+                  }`
+                : combinedAttendance.boys.enrolled > 0
+                ? 'Awaiting Boys CR submission'
+                : 'No boys enrolled'}
+            </span>
+          </div>
+
+          <div className="p-3.5 bg-white border border-[#E6D8C7] rounded-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-bold text-[#4E694C] uppercase tracking-wider">
+                Girls Track (GR)
+              </span>
+              <span
+                className={`text-[10px] font-bold ${
+                  combinedAttendance.girls.finalized ? 'text-[#668064]' : 'text-[#856404]'
+                }`}
+              >
+                {combinedAttendance.girls.finalized
+                  ? 'Finalized'
+                  : combinedAttendance.girls.enrolled > 0
+                  ? 'Pending'
+                  : 'None'}
+              </span>
+            </div>
+            <div className="flex items-baseline justify-between mt-1">
+              <span className="text-xl font-bold text-[#38271C] tabular-nums">
+                {combinedAttendance.girls.finalized
+                  ? `${combinedAttendance.girls.present} / ${combinedAttendance.girls.enrolled}`
+                  : `0 / ${combinedAttendance.girls.enrolled}`}
+              </span>
+              <span className="text-xs font-bold text-[#4E694C] tabular-nums">
+                {combinedAttendance.girls.percentage}%
+              </span>
+            </div>
+            <span className="text-[11px] text-[#806A56] block mt-0.5 truncate">
+              {combinedAttendance.girls.finalized
+                ? `${combinedAttendance.girls.absent} absent${
+                    combinedAttendance.girls.repName ? ` · ${combinedAttendance.girls.repName}` : ''
+                  }`
+                : combinedAttendance.girls.enrolled > 0
+                ? 'Awaiting Girls GR submission'
+                : 'No girls enrolled'}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* 4 & 5. Teaching Subjects + Active Assignments Queue */}
+      <div className={`grid grid-cols-1 ${hasMultipleSubjects ? 'lg:grid-cols-12' : ''} gap-5 items-start`}>
       {/* 4. Compact "My Teaching Subjects" Section (only visible when managing 2+ subjects) */}
       {hasMultipleSubjects && (
-        <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-3">
+        <div className="lg:col-span-6 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <BookOpen className="w-4 h-4 text-[#493222]" />
@@ -357,7 +535,7 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
       )}
 
       {/* 5. Upcoming / Active Assignments Queue */}
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-3">
+      <div className={`${hasMultipleSubjects ? 'lg:col-span-6' : ''} bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-3`}>
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <FileText className="w-4 h-4 text-[#493222]" />
@@ -418,6 +596,7 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
             ))}
           </div>
         )}
+      </div>
       </div>
     </div>
   );

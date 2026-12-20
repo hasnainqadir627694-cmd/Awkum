@@ -301,7 +301,7 @@ export function buildDynamicManifestPayload(doc: BrandingDocumentRecord | null) 
     name: 'AWKUM ClassHub',
     short_name: 'ClassHub',
     description:
-      'Abdul Wali Khan University Mardan (AWKUM) campus portal for schedules, announcements, documents, assignments, and attendance.',
+      'Abdul Wali Khan University Mardan (AWKUM) campus portal for schedules, documents, assignments, and attendance.',
     start_url: '/',
     scope: '/',
     display: 'standalone',
@@ -310,7 +310,7 @@ export function buildDynamicManifestPayload(doc: BrandingDocumentRecord | null) 
       client_mode: 'focus-existing',
     },
     prefer_related_applications: false,
-    orientation: 'portrait',
+    orientation: 'any',
     background_color: '#F8F0E5',
     theme_color: '#493222',
     categories: ['education', 'productivity'],

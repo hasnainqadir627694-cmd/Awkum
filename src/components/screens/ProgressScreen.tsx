@@ -431,10 +431,10 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
   return (
     <>
       {/* =========================================================================
-          VIEW A: MOBILE VIEW (Screens < 1024px)
+          VIEW A: MOBILE VIEW (Screens < 768px)
           Strictly preserves the exact existing mobile layout & vertical flow
          ========================================================================= */}
-      <div className="space-y-4 pb-20 lg:hidden">
+      <div className="space-y-4 pb-20 md:hidden">
         {/* Screen Title */}
         <div className="flex items-center justify-between pt-1">
           <div>
@@ -469,12 +469,12 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
       </div>
 
       {/* =========================================================================
-          VIEW B: DESKTOP VIEW (Screens >= 1024px)
+          VIEW B: DESKTOP VIEW (Screens >= 768px)
           Side-by-side Top row (Gauge + Trend), 3-col Subject Breakdown & Generous History
          ========================================================================= */}
-      <div className="hidden lg:block space-y-6 pb-8">
+      <div className="hidden md:block space-y-6 pb-8">
         {/* Header */}
-        <div className="flex items-center justify-between pb-1">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
           <div>
             <h2 className="text-2xl font-bold tracking-tight text-[#38271C]">
               My Progress &amp; Attendance
@@ -492,13 +492,13 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
         </div>
 
         {/* Top 2-Column Grid: Gauge & Breakdown + Attendance Trend Chart */}
-        <div className="grid grid-cols-2 gap-5 items-stretch">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-stretch">
           {renderOverallAttendance()}
           {renderTrendChart()}
         </div>
 
-        {/* Subject-Wise Attendance Breakdown in 3 Balanced Columns */}
-        {renderSubjectWiseBreakdown('grid-cols-3 gap-4')}
+        {/* Subject-Wise Attendance Breakdown */}
+        {renderSubjectWiseBreakdown('grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4')}
 
         {/* Date-wise Daily Attendance History Records */}
         {renderHistoryRecords()}

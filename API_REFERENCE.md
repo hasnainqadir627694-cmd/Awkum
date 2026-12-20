@@ -435,33 +435,7 @@ Server-authoritative router (`src/server/academicStructureHandler.ts`) governing
 
 ---
 
-## 10. Quiz & Assessment Management Endpoints (`/api/quizzes`)
-
-Server-authoritative Express router (`src/server/quizHandler.ts`) enforcing active teaching assignment verification, exact-section student snapshots, optimistic concurrency (`version`), temporary student mark-entry task scoping, chunked auto-zero finalization, controlled reopening, and official export retrieval. All endpoints require a verified Firebase ID Token (`Authorization: Bearer <token>`).
-
-- **Teacher Quiz Lifecycle**:
-  - `GET /api/quizzes?assignmentId=...&sectionSubjectId=...`: Lists quizzes owned by the authenticated active teacher via a `createdByTeacherUid == caller.uid` filtered query (`:runQuery`) scoped to the selected teaching assignment.
-  - `POST /api/quizzes`: Server-verifies the teacher's active assignment and section-subject offering, creates `quizzes/{quizId}`, initializes exact-section enrolled students into `quizzes/{quizId}/students/{studentUid}`, marks `rosterStatus: 'ready'`, and writes an audit event.
-  - `GET /api/quizzes/:quizId`: Returns full quiz + roster + summary + active task for owning teacher/admin, or privacy-stripped restricted view (`isOwnRow`, `isTeacherLocked`, zero emails/PII) for the active non-expired student assistant; rejects unauthorized callers (`403`).
-  - `PATCH /api/quizzes/:quizId`: Updates pre-finalized quiz metadata (`quizName`, `quizNumber`, `questionCount`, `totalMarks`, `quizDate`); rejects lowering `totalMarks` below existing entered marks (`409`).
-  - `POST /api/quizzes/:quizId/refresh-roster`: Appends newly approved enrolled section students pre-finalization without overwriting existing rows.
-  - `POST /api/quizzes/:quizId/teacher-marks`: Atomic transactional version-checked `patchDoc` marks save with optional teacher authoritative override (`forceOverwrite: true`), supporting 2-decimal precision and explicit `0` vs blank (`null`).
-- **Optional Temporary Student Assistant**:
-  - `GET /api/quizzes/:quizId/eligible-assistants?q=...`: Lists eligible active enrolled students of the exact quiz section (both ordinary students and CRs).
-  - `POST /api/quizzes/:quizId/assistant`: Atomically assigns or replaces a single active temporary assistant (`quizMarkEntryTasks/{taskId}`) with configurable expiry (`1–168` hours, default `24h`). Never modifies `users/{uid}` permanent roles or CR status.
-  - `POST /api/quizzes/:quizId/assistant/revoke`: Atomically revokes active temporary access immediately while preserving saved marks.
-  - `GET /api/quizzes/student/active-tasks`: Returns active, non-expired, non-revoked, non-submitted tasks for the authenticated student via a `helperUid == caller.uid` filtered query (`Manage Quiz` visibility source of truth).
-  - `POST /api/quizzes/:quizId/assistant-marks`: Atomically updates changed student mark rows using strict field-masked `patchDoc` (`updateMask`), task progress, quiz summary counters, and audit log inside one transaction; enforces helper identity, active task status, server-clock expiry, own-row write block (`403 OWN_RESULT_FORBIDDEN`), teacher-mark protection (`409 TEACHER_MARK_PROTECTED`), and optimistic concurrency (`409 VERSION_CONFLICT`).
-  - `POST /api/quizzes/:quizId/assistant-submit`: Saves optional final draft rows, closes task (`submitted`), sets quiz to `awaiting_review`, logs `assistant_submitted`, and ends temporary permission atomically in one `documents:commit` transaction without auto-zeroing blanks or finalizing the quiz.
-- **Finalization, Reopening, Official Exports & Audit**:
-  - `POST /api/quizzes/:quizId/finalize`: Requires `confirmAutoZero: true` when blanks exist, transitions `finalizing -> finalized`, revokes active assistant tasks, processes in 200-row idempotent chunks, converts blanks to `0` (`entryStatus: 'auto_zero'`, `automaticallyZeroed: true`), preserves explicit zeros (`entryStatus: 'entered'`), increments `resultRevision`, and appends `finalizationHistory`.
-  - `POST /api/quizzes/:quizId/reopen`: Owner-only audited reopen returning quiz to `in_progress` while preserving all marks and prior `finalizationHistory`.
-  - `GET /api/quizzes/:quizId/finalized-results` & `POST /api/quizzes/:quizId/export-audit`: Authoritative finalized dataset for official A4 PDF (`jspdf` + `jspdf-autotable`) and paginated high-resolution PNG exports, plus export audit logging.
-  - `GET /api/quizzes/:quizId/audit-history`: Owner/Admin-only chronological audit trail (`403` for assistants and unauthorized users).
-
----
-
-## 11. Teacher Subject Reactivation Endpoint (`/api/admin/reactivate-subject-assignment`)
+## 10. Teacher Subject Reactivation Endpoint (`/api/admin/reactivate-subject-assignment`)
 
 Server-authoritative Master Admin endpoint (`src/server/teacherInvitationHandler.ts`) that reactivates a previously revoked teacher for a specific subject offering while strictly enforcing an active-teacher conflict guard.
 
@@ -552,7 +526,7 @@ Safely archives or deletes an individual subject (including pre-migration legacy
   ```
   - `mode`: `'auto'` (default) | `'archive'` | `'delete'`.
 - **Behavior & Safety Rules**:
-  1. Re-runs `auditSubjectDependencies` server-side across `subjectTeacherAssignments`, `subjectInvitations`, `subjectRevocationHistory`, `invitationRedemptions`, `assignments`, `submissions`, `documents`, `quizzes`, `notices`, `announcements`, `subjectQuestions`, `schedules`, `scheduleDrafts`, `scheduleOverrides`, and `attendanceSessions`.
+  1. Re-runs `auditSubjectDependencies` server-side across `subjectTeacherAssignments`, `subjectInvitations`, `subjectRevocationHistory`, `invitationRedemptions`, `assignments`, `submissions`, `documents`, `notices`, `announcements`, `subjectQuestions`, `schedules`, `scheduleDrafts`, `scheduleOverrides`, and `attendanceSessions`.
   2. Returns `409 ACTIVE_TEACHER_ASSIGNED` if an active teacher is currently assigned to the subject (Master Admin must revoke the teacher first).
   3. Returns `409 DEPENDENCIES_EXIST` if `mode === 'delete'` is requested while any invitation or historical dependency exists.
   4. When archiving (`mode === 'archive'` or `mode === 'auto'` with dependencies/invitations): revokes all non-claimed, non-revoked `subjectInvitations` for `subjectId`, updates `subjects/{subjectId}` with `{ status: 'Archived', offeringStatus: 'archived', isArchived: true, isActive: false, archivedAt, archivedBy, archivedByUid, archiveReason, invitationStatus }`, and writes an `auditLogs` entry.
@@ -653,11 +627,12 @@ Authoritative server-side router (`src/server/classCancellationHandler.ts`) enab
 - **Route**: `POST /api/push/subscribe`
 - **Authorization**: Authenticated active user (`Authorization: Bearer <firebase_id_token>`).
 - **Request Body**: `{ subscription, role, roles, gender, isCR, isGR, classId, sectionId, assignedClass, displayMode, preferences }`.
-- **Behavior**: Stores/updates owner-scoped `pushSubscriptions/{hash}` in Firestore (including `displayMode: 'standalone' | 'browser'`) and mirrors `notificationPreferences` onto `users/{uid}`. Service Worker `notificationclick` normalizes legacy `/notifications` target URLs to `/home`.
+- **Behavior**: Stores/updates owner-scoped `pushSubscriptions/{hash}` in Firestore (including `displayMode: 'standalone' | 'browser'`), mirrors `notificationPreferences` onto `users/{uid}`, and asynchronously enqueues deduplicated `sectionNotificationIndexes` synchronization without blocking the HTTP response. Service Worker `notificationclick` normalizes legacy `/notifications` target URLs to `/home`.
+- **Diagnostics & Error Classification**: Every `/api/push/*` route (`subscription-status`, `subscribe`, `unsubscribe`, `preferences`, `test-self`) includes a `correlationId` in error payloads and structured sanitized server logs (`durationMs`, `httpStatus`, `code`, `reason`), distinguishing `403` (`FIRESTORE_RULES_PERMISSION_DENIED`), `503` (`ADMIN_FIRESTORE_PERMISSION_DENIED` / `FIRESTORE_UNAVAILABLE` / `FIRESTORE_QUOTA_EXHAUSTED`), `504` (`FIRESTORE_TIMEOUT`), and `500` (`SUBSCRIPTION_SAVE_FAILED` / `SUBSCRIPTION_STATUS_FAILED`).
 
 ### 15.3 Unsubscribe Push Endpoint
 - **Route**: `POST /api/push/unsubscribe`
-- **Authorization**: Authenticated user (deletes only subscriptions owned by `caller.uid`).
+- **Authorization**: Authenticated user (deletes only subscriptions owned by `caller.uid`) and enqueues non-blocking `sectionNotificationIndexes` update.
 
 ### 15.4 Update Notification Preferences
 - **Route**: `PUT /api/push/preferences`
@@ -721,7 +696,7 @@ Authoritative server-side router (`src/server/classCancellationHandler.ts`) enab
 ### 16.8 Health & Non-Sensitive Scheduler Diagnostics
 - **Route**: `GET /api/health`
 - **Authorization**: Public read-only health check (strictly non-sensitive aggregate metadata — never leaks `NOTIFICATION_CRON_SECRET`, `VAPID_PRIVATE_KEY`, push endpoints, `p256dh`, or `auth` keys).
-- **Behavior**: Returns `notifications` diagnostics including `schedulerMode: 'external_cron_job'`, `schedulerAuthMode`, `schedulerAuthConfigured`, `webPushConfigured`, `backgroundTickerEnabled`, `clientPollingAuthoritative: false`, `firebaseAdminFirestoreMode`, `lastSuccessfulSchedulerTickAt`, `lastSchedulerTickStatus`, `pendingSchedulerWorkCount`, and `lastSchedulerProcessingDurationMs`.
+- **Behavior**: Performs a live bounded Admin SDK Firestore probe (`notificationSchedulerState/runtime`) with timeout protection and returns HTTP `200` (`status: 'healthy' | 'degraded'`) with `firebaseAdmin` diagnostics (`projectId`, `firestoreMode`, `credentialSource`, `cloudRunDetected`, `cloudRunService`, `cloudRunRevision`, `initialized`, `firestoreConnected`, `firestoreHealthy`, `firestoreStatus`, `firestoreErrorCode`, `firestoreLatencyMs`, `fallbackActive`, `lastFallbackAt`, `lastVerifiedAt`, sanitized `lastError`) alongside `notifications` diagnostics (`schedulerMode: 'external_cron_job'`, `schedulerAuthMode`, `schedulerAuthConfigured`, `webPushConfigured`, `backgroundTickerEnabled`, `clientPollingAuthoritative: false`, `firebaseAdminFirestoreMode`, `lastSuccessfulSchedulerTickAt`, `lastSchedulerTickStatus`, `pendingSchedulerWorkCount`, `lastSchedulerProcessingDurationMs`).
 
 ### 16.9 Admin-Only Scheduler Diagnostics
 - **Route**: `GET /api/notifications/scheduler/diagnostics`
@@ -733,3 +708,28 @@ Authoritative server-side router (`src/server/classCancellationHandler.ts`) enab
 - **Authorization**: Strictly **Master Admin** (`Authorization: Bearer <firebase_id_token>`; returns `401` if unauthenticated, `403 FORBIDDEN` for non-admin users).
 - **Request Body**: `{ date?: "YYYY-MM-DD", time?: "HH:MM", simulatedNowIso?: string, sectionKey?: string }`.
 - **Behavior**: Strict read-only PKT dry-run (`dryRun: true`, `sideEffectsExecuted: false` — dispatches **0** Web Push notifications and writes **0** Firestore documents). Evaluates published and draft timetables against the Admin Academic Calendar, overrides/cancellations, `notificationSchedulerLog`, and active subscribed devices, returning per-section `firstValidClass`, `calculatedPre30Time12h`, `eligibleRecipientCount`, `subscribedDeviceCount`, `decision` (`would_dispatch` | `skipped`), `dueJobTypes`, and explicit `skipReason`.
+
+---
+
+## 17. Developer Profile Endpoints
+
+### 17.1 Developer Profile Write Readiness Diagnostics
+- **Route**: `GET /api/admin/developer-profile/status`
+- **Authorization**: Strictly active **Master Admin** (`Authorization: Bearer <firebase_id_token>`; returns `401` if unauthenticated, `403` for non-admin or suspended/inactive/revoked accounts).
+- **Behavior**: Returns whether Firestore writes to `appConfig/developerProfile` can succeed in the active runtime (`canPersist`, `firestoreMode`, `projectId`, `uid`, `emailVerified`, `adminRecordPresent`, `userProfileRoleConflict`, `blockingCode`, `blockingReason`).
+
+### 17.2 Save & Publish Developer Profile Text Metadata
+- **Route**: `POST /api/admin/developer-profile`
+- **Authorization**: Strictly active, email-verified **Master Admin** (`Authorization: Bearer <firebase_id_token>`).
+- **Behavior**: Validates required identity/biography fields and `http(s)` social links (`400` on unsafe URLs or missing fields), clears `profileImage: null` (because the portrait is served from the fixed bundled static asset `/assets/developer-portrait.jpg`), preserves the authoritative allowlisted `teamMembers[]` public projection from `developerTeamMembers`, and persists `appConfig/developerProfile` to Cloud Firestore.
+- **Note**: `POST /api/admin/developer-profile/cleanup-image` and `folder: "awkum_classhub/developer_profile"` uploads via `POST /api/upload` are intentionally removed (`404` / `403 FORBIDDEN_FOLDER`).
+
+### 17.3 Master Admin Team Showcase Management
+- **Routes**:
+  - `GET /api/admin/developer-team` — Lists all `developerTeamMembers` records (`published`, `draft`, and `archived`) sorted by `displayOrder`.
+  - `POST /api/admin/developer-team` — Validates and creates a new member in `developerTeamMembers/{id}` (`draft`, `published`, or `archived`) and atomically updates `appConfig/developerProfile.teamMembers` with the strictly allowlisted projection of published members only.
+  - `PATCH /api/admin/developer-team/:memberId` — Updates member info, Cloudinary portrait URL, display order, or publication status (`draft` / `published` / `archived`) and atomically syncs the public projection.
+  - `POST /api/admin/developer-team/reorder` — Atomically updates `displayOrder` across ordered member IDs and syncs the sorted public projection.
+  - `POST /api/admin/developer-team/:memberId/archive` — Soft-archives a member (`status: 'archived'`, `archivedAt`, `archivedBy`) while immediately removing them from `appConfig/developerProfile.teamMembers`.
+- **Authorization**: Strictly active, email-verified **Master Admin** (`Authorization: Bearer <firebase_id_token>`; rejects unauthenticated `401` and Student/Teacher/CR/GR/suspended/unverified callers `403`).
+

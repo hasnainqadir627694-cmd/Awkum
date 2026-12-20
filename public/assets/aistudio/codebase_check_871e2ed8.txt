@@ -1,0 +1,653 @@
+AWKUM ClassHub — Complete Codebase Performance Audit & Optimization Recommendations
+
+Act as a Principal Software Architect, Senior Frontend Performance Engineer, Backend Performance Engineer, Firebase/Firestore Architect, and UI/UX Performance Specialist.
+
+I want you to conduct a comprehensive, evidence-based performance audit of my entire AWKUM ClassHub application.
+
+Your objective is to inspect the complete current codebase, identify performance bottlenecks, and recommend additional optimizations that can make the application:
+
+- Load pages faster.
+- Navigate between portals and pages more smoothly.
+- Respond faster to user interactions.
+- Reduce unnecessary API requests.
+- Reduce Firestore reads and writes.
+- Consume less memory and CPU.
+- Perform better on low-end Android devices.
+- Work reliably on slower mobile Internet connections.
+- Maintain a responsive, premium user experience.
+
+IMPORTANT: This is an AUDIT AND RECOMMENDATION TASK ONLY.
+
+Do not modify, create, delete, refactor, or rewrite any source files. Do not deploy anything.
+
+I will review your recommendations first and decide which optimizations should be implemented.
+
+---
+
+1. Understand the Existing Application Architecture
+
+First inspect the complete project structure and identify the actual architecture currently in use.
+
+Expected technology stack includes:
+
+Frontend:
+
+- React 19.
+- Vite.
+- TypeScript.
+- Tailwind CSS.
+- Progressive Web App.
+- Service Worker.
+- Firebase Web SDK.
+
+Backend:
+
+- Node.js.
+- Express.
+- TypeScript.
+- Firebase Admin SDK.
+- Google Cloud Run.
+
+Data and infrastructure:
+
+- Firebase Authentication.
+- Cloud Firestore.
+- Cloudinary.
+- Standard Web Push with VAPID.
+- cron-job.org external scheduler.
+
+Existing architecture also includes:
+
+- Multiple role-based portals.
+- Student, Teacher, CR, GR and Master Admin workspaces.
+- Precomputed notificationDailyPlans.
+- sectionNotificationIndexes.
+- Shared Firestore cache.
+- Client-side Firestore diagnostics.
+- Controlled manual refresh for Student assignments, documents and schedules.
+- Firestore listener deduplication.
+- Account-switch cache isolation.
+- PWA offline caching.
+
+Do not assume that every previous optimization report accurately describes the current workspace. Inspect the actual current source files before making conclusions.
+
+---
+
+2. Frontend Performance Audit
+
+Inspect all React components, routes, hooks, contexts, services and state-management patterns.
+
+Focus on:
+
+A. Initial Application Loading
+
+Identify:
+
+- What loads before the application becomes interactive.
+- Large synchronous imports.
+- Heavy initialization logic.
+- Unnecessary blocking API requests.
+- Authentication hydration delays.
+- Components mounted before their required data is available.
+- Repeated initialization of Firebase or application services.
+- Expensive work performed during initial rendering.
+
+Recommend improvements such as:
+
+- Route-based code splitting.
+- React.lazy and Suspense where appropriate.
+- Deferred initialization of non-critical services.
+- Smaller initial JavaScript bundles.
+- Better loading skeletons.
+- Optimized authentication bootstrap.
+
+Do not recommend lazy-loading components that must be available immediately without explaining the trade-off.
+
+B. React Rendering Performance
+
+Inspect:
+
+- Unnecessary component rerenders.
+- Expensive useEffect dependencies.
+- Unstable object and function references.
+- Excessive useState updates.
+- Large context providers causing widespread rerenders.
+- Expensive calculations during render.
+- Duplicate derived state.
+- Unnecessary component remounting.
+- Missing or incorrect React keys.
+- Inefficient list rendering.
+
+Evaluate appropriate use of:
+
+- React.memo.
+- useMemo.
+- useCallback.
+- State colocation.
+- Context splitting.
+- Selective rendering.
+- Virtualization for genuinely large lists.
+
+Do not recommend adding memoization everywhere. Identify measurable bottlenecks first.
+
+C. Navigation and Page Transitions
+
+Inspect page navigation across all five portals.
+
+Evaluate:
+
+- Route loading times.
+- Unnecessary remounting.
+- Repeated data fetching on navigation.
+- Data preservation between pages.
+- Cache reuse.
+- Loading-state transitions.
+- Slow navigation caused by global providers or effects.
+
+Recommend ways to make navigation feel immediate without displaying stale or unauthorized data.
+
+---
+
+3. Mobile Android Performance Audit
+
+Mobile performance is a primary priority.
+
+Evaluate the application on realistic Android conditions:
+
+- Low-end Android devices.
+- Limited RAM.
+- Slower CPUs.
+- 3G and unstable 4G connections.
+- Large browser storage.
+- Multiple open tabs.
+- PWA installed mode.
+- Browser reopen after inactivity.
+
+Inspect:
+
+1. JavaScript execution time.
+2. Main-thread blocking.
+3. Large React render trees.
+4. Heavy images.
+5. Large DOM trees.
+6. Expensive animations.
+7. Layout shifts.
+8. Long event handlers.
+9. Unnecessary background tasks.
+10. Excessive memory retention.
+
+Recommend changes that improve perceived speed, not just benchmark scores.
+
+Pay particular attention to the first screen the student sees after login.
+
+---
+
+4. Firestore and Firebase Performance Audit
+
+This section is extremely important because the project previously experienced excessive Firestore reads and RESOURCE_EXHAUSTED errors.
+
+Inspect the complete current Firestore usage.
+
+A. Query Efficiency
+
+Inspect every important:
+
+- getDocs.
+- getDoc.
+- getDocsFromServer.
+- getDocFromServer.
+- onSnapshot.
+- collectionGroup.
+- query.
+- where.
+- orderBy.
+- limit.
+- pagination.
+- transaction.
+- batch operation.
+
+Identify:
+
+- Unbounded collection queries.
+- Duplicate queries.
+- Repeated reads of identical documents.
+- Queries returning substantially more documents than needed.
+- Inefficient filtering in memory.
+- Missing pagination.
+- Excessive historical data retrieval.
+- Unnecessary realtime listeners.
+
+B. Current Manual Refresh Architecture
+
+Respect the existing architecture.
+
+Student assignments, teacher documents and published schedules have been moved to manual-refresh workflows.
+
+Verify that:
+
+- They do not silently recreate real-time listeners.
+- Initial loading uses the existing safe cache.
+- Explicit refresh checks authoritative server data.
+- Duplicate refresh requests are prevented.
+- Failed refreshes preserve last-known-good data.
+- Schedule version validation remains correct.
+- Account switching does not leak cached content.
+
+Do not recommend restoring automatic listeners for these features without a compelling technical reason.
+
+C. Shared Cache and Persistent Cache
+
+Inspect:
+
+- firestoreSharedCache.ts.
+- instantHydrationCache.ts.
+- Service Worker IndexedDB caching.
+- Firestore client caching.
+- Account-switch cache invalidation.
+- Multi-tab synchronization.
+
+Determine:
+
+- Which caches genuinely reduce server reads.
+- Where duplicate caching layers create unnecessary complexity.
+- Whether stale data can remain visible after permissions or enrollment changes.
+- Whether logout clears the correct user-specific state.
+- Whether cache storage can grow without bounds.
+
+D. Notification Queue
+
+Audit notificationDailyPlans and sectionNotificationIndexes.
+
+Verify that:
+
+- Idle scheduler ticks avoid global scans.
+- Due-job queries remain indexed and bounded.
+- Existing idempotency protections are preserved.
+- Completed jobs are not unnecessarily reread or rewritten.
+- Plan generation is bounded and resumable.
+- Recipient targeting avoids global collection scans.
+- Cache invalidation is correct.
+
+Recommend additional optimizations only when they are supported by measurable evidence.
+
+E. Firestore Cost Optimization
+
+Estimate the operational impact of proposed improvements.
+
+Separate:
+
+- SDK operations.
+- Documents returned.
+- Estimated document reads.
+- Actual Firebase billed reads.
+- Writes.
+- Listener reconnect costs.
+- Transaction reads.
+- Index-entry reads.
+
+Do not confuse query count with billed document-read count.
+
+Do not claim actual cost savings without production measurement.
+
+Preserve Firebase Spark compatibility wherever practical. Do not recommend paid infrastructure as the default solution.
+
+---
+
+5. Backend and API Performance Audit
+
+Inspect the entire Express backend, including server.ts and route handlers.
+
+Evaluate:
+
+- API response times.
+- Slow Firestore operations.
+- Sequential requests that could safely execute concurrently.
+- Duplicate database lookups.
+- Excessive payload sizes.
+- Missing pagination.
+- Inefficient data transformations.
+- Repeated Firebase Admin initialization.
+- Memory consumption.
+- Event-loop blocking.
+- Unnecessary synchronous operations.
+- Cold-start overhead.
+- Timeout handling.
+- Error handling and retry behavior.
+- Connection management.
+
+Inspect every critical endpoint used during:
+
+- Authentication.
+- Student dashboard loading.
+- Attendance.
+- Assignments.
+- Teacher document uploads.
+- Class schedule loading.
+- CR/GR operations.
+- Admin operations.
+- Push subscription synchronization.
+
+Identify endpoints that return much more data than the frontend actually needs.
+
+Recommend optimized API response shapes when appropriate.
+
+Preserve RBAC, authentication, tenant/section boundaries and data ownership validation.
+
+---
+
+6. Vite Bundle and Asset Optimization
+
+Inspect the production build output.
+
+Analyze:
+
+- Initial JavaScript bundle size.
+- Individual chunk sizes.
+- Duplicate dependencies.
+- Large third-party libraries.
+- Heavy icon imports.
+- Unused dependencies.
+- Tree-shaking effectiveness.
+- CSS bundle size.
+- Unnecessary CSS.
+- Dynamic import opportunities.
+- Source map configuration.
+
+Evaluate:
+
+- Route-based splitting.
+- Vendor chunk strategy.
+- Lazy-loaded heavy dashboards.
+- Deferring rarely used admin tools.
+- Removing unused dependencies only when safe.
+
+Recommend image optimization:
+
+- WebP or AVIF where supported.
+- Responsive image sizes.
+- Lazy loading below the fold.
+- Width and height attributes to prevent layout shifts.
+- Appropriate Cloudinary transformations.
+
+Never apply long-lived immutable caching to index.html, sw.js or dynamically generated configuration.
+
+---
+
+7. Service Worker and PWA Audit
+
+Inspect:
+
+- public/sw.js.
+- Web App Manifest.
+- Cache versioning.
+- Install behavior.
+- Offline functionality.
+- Navigation fallback.
+- Cache invalidation.
+- Update lifecycle.
+- Push event handling.
+- Notification click handling.
+
+Identify:
+
+- Duplicate cached resources.
+- Stale content risks.
+- Unnecessary cache entries.
+- Cache storage growth.
+- Incorrect cache-first/network-first strategies.
+- Service worker update problems.
+
+Preserve Web Push delivery and existing Android notification functionality.
+
+Do not introduce another service worker.
+
+Do not cache authenticated API responses in a shared cross-user cache.
+
+---
+
+8. UI/UX Interaction Performance Audit
+
+Audit the quality of interactions, not just raw execution speed.
+
+Inspect:
+
+- Button response latency.
+- Loading feedback.
+- Form submission behavior.
+- Modal performance.
+- Dropdown rendering.
+- Search functionality.
+- Table performance.
+- Long student lists.
+- Attendance interfaces.
+- File upload progress.
+- Page transition smoothness.
+- Empty states.
+- Error recovery.
+- Network feedback.
+
+Identify places where users experience:
+
+- Buttons that feel unresponsive.
+- Repeated loading indicators.
+- Screen flickering.
+- Content jumping.
+- Delayed navigation.
+- Multiple simultaneous requests.
+- Unclear refresh status.
+
+Recommend specific improvements for each affected screen.
+
+Do not redesign the visual identity, colors, theme or existing design language.
+
+---
+
+9. Performance Metrics and Benchmarking
+
+Evaluate whether the application currently measures the right performance indicators.
+
+Recommend reliable measurement for:
+
+Core Web Vitals
+
+- Largest Contentful Paint (LCP).
+- Interaction to Next Paint (INP).
+- Cumulative Layout Shift (CLS).
+
+Application Performance
+
+- First Contentful Paint.
+- Time to first usable screen.
+- Authentication hydration duration.
+- Route transition duration.
+- API p50, p95 and p99 response times.
+- JavaScript long tasks.
+- Memory usage.
+- Bundle sizes.
+
+Firebase Performance
+
+- Active listeners.
+- Listener creation and removal frequency.
+- Query execution counts.
+- Documents returned.
+- Cache vs server snapshots.
+- Estimated client reads.
+- Actual billed reads from Firebase Usage.
+
+Do not create instrumentation that itself generates additional Firestore reads or writes.
+
+All diagnostic telemetry must avoid storing:
+
+- Names.
+- Emails.
+- Firebase ID tokens.
+- Push endpoints.
+- Authentication secrets.
+- Sensitive student data.
+
+---
+
+10. Security and Reliability Review
+
+Performance improvements must not weaken security.
+
+Check:
+
+- Authentication boundaries.
+- Role permissions.
+- CR/GR section ownership.
+- Student enrollment access.
+- Cache isolation between users.
+- API authorization.
+- File access controls.
+- Firestore Security Rules.
+- Web Push subscription ownership.
+- Scheduler authentication.
+
+Identify any performance optimization that could accidentally introduce stale unauthorized data.
+
+Do not recommend weakening security rules to improve speed.
+
+---
+
+11. Identify the 20 Highest-Value Optimization Opportunities
+
+After completing the audit, rank the strongest optimization opportunities.
+
+For each recommendation provide:
+
+1. Priority: Critical / High / Medium / Low.
+2. Affected feature or portal.
+3. Exact source files and functions.
+4. Existing problem.
+5. Technical root cause.
+6. Proposed solution.
+7. Expected performance benefit.
+8. Expected Firestore read/write impact.
+9. Mobile user experience impact.
+10. Implementation complexity.
+11. Regression risk.
+12. Required tests.
+13. Whether the change requires database migration.
+14. Whether it requires production configuration changes.
+
+Use evidence from actual source files rather than generic optimization advice.
+
+Do not invent performance numbers.
+
+Use estimates only when clearly labelled as estimates and explain the assumptions.
+
+---
+
+12. Special Instructions — Do Not Break Existing Architecture
+
+Preserve all working functionality:
+
+- Student Portal.
+- Teacher Portal.
+- CR/GR Portal.
+- Master Admin Portal.
+- Authentication and role management.
+- Attendance.
+- Assignments.
+- Teacher Documents and Study Material.
+- Course Q&A.
+- Manual content refresh.
+- Published schedule version management.
+- Schedule cancellations and overrides.
+- Web Push and VAPID.
+- notificationDailyPlans.
+- sectionNotificationIndexes.
+- Shared Firestore caching.
+- Client Firestore Diagnostics.
+- Account-switch cache isolation.
+- Existing PWA functionality.
+- Existing Firebase security rules and indexes.
+
+The Announcement feature has already been intentionally removed. Do not reintroduce it.
+
+Do not remove required real-time listeners without demonstrating that their functionality can safely work another way.
+
+Do not change working features just to reduce a metric.
+
+---
+
+13. Strict Audit-Only Mode
+
+This is the most important instruction.
+
+DO NOT:
+
+- Edit source files.
+- Modify firestore.rules.
+- Modify firestore.indexes.json.
+- Change package dependencies.
+- Generate new code files.
+- Modify environment variables.
+- Change Firebase secrets.
+- Change VAPID keys.
+- Modify cron-job.org configuration.
+- Modify Firebase billing.
+- Deploy the application.
+- Delete database data.
+- Apply any proposed optimization automatically.
+
+You may run read-only analysis, inspect build outputs, and execute existing tests without modifying the workspace.
+
+If running a tool might modify source files or configuration, do not run it.
+
+---
+
+14. Final Deliverable — Professional Performance Audit Report
+
+Organize your final response into these sections:
+
+A. Executive Summary.
+
+B. Current Architecture Assessment.
+
+C. Frontend Performance Findings.
+
+D. React Rendering and Listener Findings.
+
+E. Firebase/Firestore Read Optimization Findings.
+
+F. Backend and API Performance Findings.
+
+G. Mobile Android Performance Findings.
+
+H. Bundle, Asset and PWA Findings.
+
+I. UI/UX Interaction Improvements.
+
+J. Security and Reliability Considerations.
+
+K. Top 20 Ranked Optimization Recommendations.
+
+L. Quick Wins (Low Risk, High Impact).
+
+M. Long-Term Architectural Improvements.
+
+N. Recommended Implementation Roadmap.
+
+O. Existing Features That Must Not Be Changed.
+
+P. Missing Performance Measurements and Limitations.
+
+Include precise file paths and function/component names for every important finding.
+
+Clearly distinguish:
+
+- Confirmed source-code problems.
+- Measured runtime problems.
+- Potential issues requiring profiling.
+- Suggestions that are optional rather than necessary.
+
+Do not give generic recommendations that could apply to any React application.
+
+Your recommendations must be specifically grounded in the actual AWKUM ClassHub codebase.
+
+At the end, provide a proposed phased implementation roadmap, starting with the safest and highest-impact improvements.
+
+Do not implement anything. I will review your audit report and select the improvements myself.

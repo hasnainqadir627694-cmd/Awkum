@@ -6,7 +6,12 @@ import {
   TeacherScopeSubject,
   evaluateProfileImageVisibility,
 } from '../../lib/profileImagePolicy';
-import { resolveAuthorizedAvatarUrl, AvatarLoadStatus } from '../../lib/profileImageService';
+import {
+  AvatarLoadStatus,
+  peekCachedAvatarUrl,
+  resolveAuthorizedAvatarUrl,
+  subscribeToAvatarUpdates,
+} from '../../lib/profileImageService';
 
 export interface UserAvatarProps {
   name: string;
@@ -66,6 +71,13 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
   const [loadStatus, setLoadStatus] = useState<AvatarLoadStatus>('empty');
   const [imgFailed, setImgFailed] = useState(false);
+  const [avatarSyncTick, setAvatarSyncTick] = useState(0);
+
+  useEffect(() => {
+    return subscribeToAvatarUpdates(() => {
+      setAvatarSyncTick((tick) => tick + 1);
+    });
+  }, []);
 
   const initials = useMemo(() => getAvatarInitials(name), [name]);
   const shapeClass = shape === 'circle' ? 'rounded-full' : 'rounded-xl';
@@ -126,6 +138,20 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
       return;
     }
 
+    const syncCachedUrl = peekCachedAvatarUrl({
+      viewerUid: viewer?.uid || viewer?.id,
+      targetUid,
+      publicId,
+      version,
+      isOwner: visibility.reason === 'owner',
+    });
+
+    if (syncCachedUrl) {
+      setResolvedUrl(syncCachedUrl);
+      setLoadStatus('loaded');
+      return;
+    }
+
     if (!publicId) {
       // Optional non-Unsplash legacy fallback URL only when viewer is authorized
       const cleanFallback =
@@ -160,7 +186,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visibility.allowed, publicId, version, targetUid, targetEmail, targetClass, targetRole, targetRolesKey, targetTeacherStatus, viewerKey, portalContext, teacherScopeKey, studentScopeKey, fallbackAvatarUrl]);
+  }, [visibility.allowed, visibility.reason, publicId, version, targetUid, targetEmail, targetClass, targetRole, targetRolesKey, targetTeacherStatus, viewerKey, portalContext, teacherScopeKey, studentScopeKey, fallbackAvatarUrl, avatarSyncTick]);
 
   const showImage = Boolean(visibility.allowed && resolvedUrl && !imgFailed && loadStatus === 'loaded');
   const showLoadingShimmer = Boolean(visibility.allowed && publicId && loadStatus === 'loading');

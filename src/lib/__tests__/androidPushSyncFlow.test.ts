@@ -1079,14 +1079,14 @@ test('Regression: Non-admin student subscription sync & status check succeed via
     await savePwaNotificationPreferences('uid_student_rest', {
       ...DEFAULT_PWA_NOTIFICATION_PREFS,
       enabled: true,
-      announcements: false,
+      cancellations: false,
       marks: true,
     });
     const deviceHash = await computeOpaqueDeviceKeyHash(sub.endpoint);
     assert.ok(deviceHash);
     const savedSubDoc = mem.getAll('pushSubscriptions').find((d) => d.id === `uid_student_rest_${deviceHash}`);
     assert.ok(savedSubDoc);
-    assert.equal(savedSubDoc.data.preferences.announcements, false);
+    assert.equal(savedSubDoc.data.preferences.cancellations, false);
     assert.equal(savedSubDoc.data.preferences.marks, true);
   } finally {
     env.restore();

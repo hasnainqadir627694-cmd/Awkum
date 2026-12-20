@@ -13,7 +13,6 @@ import type {
 import type { PushDbAdapter } from '../../server/pushNotificationHandler';
 import {
   evaluateSectionScheduleAlertWindows,
-  formatAnnouncementMinimalPayload,
   formatAssignmentMinimalPayload,
   formatMarksMinimalPayload,
   formatTimetableMinimalPayload,
@@ -574,62 +573,6 @@ function buildUnifiedSeed() {
         ],
       },
     },
-    quizzes: {
-      quiz_b_1: {
-        id: 'quiz_b_1',
-        quizName: 'Quiz 1 · Loops & Arrays',
-        title: 'Quiz 1 · Loops & Arrays',
-        sectionSubjectId: 'off_bsse_b_pf101',
-        subjectId: 'off_bsse_b_pf101',
-        subjectName: 'Programming Fundamentals',
-        subjectCode: 'PF101',
-        classId: 'cls_bsse',
-        className: 'BSSE',
-        sectionId: 'sec_bsse_b',
-        sectionName: 'B',
-        assignedClass: 'BSSE - Section B',
-        createdByTeacherUid: 'teacher_1',
-        createdByTeacherName: 'Dr. Ahmad Khan',
-        createdByTeacherEmail: 'dr.ahmad@awkum.edu.pk',
-        teacherUid: 'teacher_1',
-        teacherAssignmentId: 'asg_t1_b_pf',
-        totalMarks: 20,
-        status: 'draft',
-        rosterStatus: 'ready',
-        rosterCount: 2,
-        enteredCount: 1,
-        blankCount: 1,
-        autoZeroCount: 0,
-        resultRevision: 1,
-        finalizationHistory: [],
-      },
-    },
-    'quizzes/quiz_b_1/students': {
-      student_b_m1: {
-        uid: 'student_b_m1',
-        studentUid: 'student_b_m1',
-        studentNameSnapshot: 'Usman Ali',
-        rollNumberSnapshot: 'BSSE-B-01',
-        gender: 'male',
-        obtainedMarks: 18,
-        entryStatus: 'entered',
-        entrySource: 'teacher',
-        version: 1,
-        automaticallyZeroed: false,
-      },
-      student_b_f1: {
-        uid: 'student_b_f1',
-        studentUid: 'student_b_f1',
-        studentNameSnapshot: 'Hira Bibi',
-        rollNumberSnapshot: 'BSSE-B-05',
-        gender: 'female',
-        obtainedMarks: null,
-        entryStatus: 'blank',
-        entrySource: 'none',
-        version: 1,
-        automaticallyZeroed: false,
-      },
-    },
   };
 }
 
@@ -672,8 +615,6 @@ async function withUnifiedServer(
     teacherInvitationDbOverride: db.adapter,
     classCancellationDbOverride: db.adapter,
     classCancellationNowOverride: getNow,
-    quizDbOverride: db.adapter,
-    quizNowOverride: getNow,
     attendanceDbOverride: db.adapter,
     attendanceNowOverride: getNow,
     notificationDbOverride: db.adapter,
@@ -845,15 +786,6 @@ test('Minimal notification templates stay concise and information-first', () => 
   });
   assert.equal(tt.title, 'Timetable Updated · BSSE - Section B');
   assert.equal(tt.body, '12 classes across 5 days · 2026-11-23 – 2027-03-15');
-
-  const anc = formatAnnouncementMinimalPayload({
-    authorRole: 'gr',
-    authorName: 'Ayesha Noor',
-    title: 'Lab Room Shift',
-    message: 'Move to Lab 3 at 10 AM.',
-  });
-  assert.equal(anc.title, 'GR: Lab Room Shift');
-  assert.equal(anc.body, 'Ayesha Noor · Move to Lab 3 at 10 AM.');
 });
 
 test('Scheduler Tick & Student Sync: enforces auth/cron secret, sends 7:30 AM & T-30m alerts to Section B only, and guarantees zero duplicates', async () => {
@@ -1039,40 +971,11 @@ test('Class Cancellation Auto-Alert + Manual Push/Resend Button & RBAC Enforceme
   );
 });
 
-test('Quizzes, Smart Attendance & Gender-Scoped Unified Broadcast emit minimal scoped notifications', async () => {
+test('Smart Attendance & Gender-Scoped Unified Broadcast emit minimal scoped notifications', async () => {
   await withUnifiedServer(
     { nowMs: () => karachiIsoMs(MONDAY_DATE, '09:30') },
     async ({ db, call }) => {
-      // 1. Quiz mark-entry assistant assignment
-      const quizAssign = await call(
-        'POST',
-        '/api/quizzes/quiz_b_1/assistant',
-        { uid: 'teacher_1', email: 'dr.ahmad@awkum.edu.pk' },
-        { helperUid: 'student_b_f1', expiryHours: 2 }
-      );
-      assert.equal(quizAssign.status, 201);
-      const quizTaskNotifs = db
-        .getAll('notifications')
-        .filter((n) => n.data.eventType === 'quiz_assistant_assigned');
-      assert.equal(quizTaskNotifs.length, 1);
-      assert.equal(quizTaskNotifs[0].data.recipientUid, 'student_b_f1');
-      assert.equal(quizTaskNotifs[0].data.title, 'Quiz Task · Quiz 1 · Loops & Arrays');
-
-      // 2. Quiz finalization notifies section students/CR/GR
-      const quizFin = await call(
-        'POST',
-        '/api/quizzes/quiz_b_1/finalize',
-        { uid: 'teacher_1', email: 'dr.ahmad@awkum.edu.pk' },
-        { confirmAutoZero: true }
-      );
-      assert.equal(quizFin.status, 200);
-      const quizMarksNotifs = db
-        .getAll('notifications')
-        .filter((n) => n.data.eventType === 'quiz_marks_published');
-      assert.equal(quizMarksNotifs.length, 2);
-      assert.equal(quizMarksNotifs[0].data.title, 'Quiz Marks · Quiz 1 · Loops & Arrays');
-
-      // 3. Attendance assistant assignment (CR -> Male assistant)
+      // 1. Attendance assistant assignment (CR -> Male assistant)
       const attAssign = await call(
         'POST',
         '/api/attendance/assistants/assign',
@@ -1127,17 +1030,17 @@ test('Quizzes, Smart Attendance & Gender-Scoped Unified Broadcast emit minimal s
         false
       );
 
-      // 5. Unified gender-scoped broadcast (Girls Only in Section B)
+      // 5. Unified gender-scoped system broadcast (Girls Only in Section B)
       const grBroadcast = await call(
         'POST',
         '/api/notifications/broadcast-event',
         { uid: 'gr_b', email: 'ayesha.gr@awkum.edu.pk' },
         {
-          category: 'announcements',
-          eventType: 'announcement_published',
-          eventId: 'anc_girls_1',
-          title: 'GR: Girls Seminar',
-          body: 'Ayesha Noor · Meet in Seminar Hall at 1 PM',
+          category: 'cancellations',
+          eventType: 'class_cancelled',
+          eventId: 'cls_girls_1',
+          title: 'GR: Girls Seminar Update',
+          body: 'Ayesha Noor · Lab session rescheduled to 1 PM.',
           targetClass: 'BSSE - Section B',
           sectionId: 'sec_bsse_b',
           targetGender: 'female',
@@ -1148,7 +1051,7 @@ test('Quizzes, Smart Attendance & Gender-Scoped Unified Broadcast emit minimal s
       // Exclude caller (gr_b) -> strictly student_b_f1 only (zero male recipients)
       const girlsNotifs = db
         .getAll('notifications')
-        .filter((n) => n.data.sourceId === 'anc_girls_1');
+        .filter((n) => n.data.sourceId === 'cls_girls_1');
       assert.equal(girlsNotifs.length, 1);
       assert.equal(girlsNotifs[0].data.recipientUid, 'student_b_f1');
 
@@ -1158,7 +1061,7 @@ test('Quizzes, Smart Attendance & Gender-Scoped Unified Broadcast emit minimal s
         '/api/notifications/broadcast-event',
         { uid: 'student_b_m1', email: 'usman.b@awkum.edu.pk' },
         {
-          category: 'announcements',
+          category: 'cancellations',
           title: 'Test',
           body: 'Unauthorized',
         }

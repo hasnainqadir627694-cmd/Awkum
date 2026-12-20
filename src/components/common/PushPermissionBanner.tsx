@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Bell, CheckCircle2, Loader2, AlertCircle } from 'lucide-react';
 import type { StudentGender } from '../../data/adminData';
+import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 import {
   DEFAULT_PWA_NOTIFICATION_PREFS,
   enablePwaDeviceNotifications,
@@ -38,6 +39,7 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
   assignedClass,
   className = '',
 }) => {
+  const isOnline = useOnlineStatus();
   const [supported] = useState<boolean>(() => isPushMessagingSupported());
   const [permission, setPermission] = useState<NotificationPermission | 'unsupported'>(() =>
     getBrowserNotificationPermission()
@@ -60,7 +62,7 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
   useEffect(() => {
     let active = true;
 
-    const refreshStatus = async () => {
+    const refreshStatus = async (force = false) => {
       const currentPerm = getBrowserNotificationPermission();
       if (!active) return;
       setPermission(currentPerm);
@@ -74,7 +76,7 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
         setIsPausedByUser(false);
       }
 
-      const diag = await inspectPushSubscriptionLifecycle({ verifyWithServer: true });
+      const diag = await inspectPushSubscriptionLifecycle({ verifyWithServer: true, force });
       if (active) {
         setPermission(diag.permission);
         setLifecycleStatus(diag.status);
@@ -83,29 +85,67 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
           const detail = [
             diag.errorCode,
             typeof diag.httpStatus === 'number' ? `HTTP ${diag.httpStatus}` : null,
+            typeof diag.retryAfterSeconds === 'number' ? `Retry in ${diag.retryAfterSeconds}s` : null,
           ]
             .filter(Boolean)
             .join(' · ');
           setErrorMsg(detail ? `${diag.error} (${detail})` : diag.error);
-        } else if (diag.status === 'active_synced') {
+        } else if (diag.status === 'active_synced' || diag.status === 'offline_paused') {
           setErrorMsg(null);
         }
       }
     };
 
-    void refreshStatus();
+    if (isOnline) {
+      void refreshStatus(false);
+    } else {
+      setErrorMsg(null);
+      setLifecycleStatus('offline_paused');
+      setStatusChecked(true);
+    }
 
-    const handlePrefsChange = () => {
-      void refreshStatus();
+    const handlePrefsChange = (evt: Event) => {
+      const custom = evt as CustomEvent<{
+        uid?: string;
+        prefs?: { enabled?: boolean };
+        pushSubscribed?: boolean;
+        skipServerCheck?: boolean;
+      }>;
+      const detail = custom?.detail;
+      if (detail?.uid && uid && detail.uid !== uid) return;
+
+      const currentPerm = getBrowserNotificationPermission();
+      setPermission(currentPerm);
+
+      if (detail?.pushSubscribed === true) {
+        setIsPausedByUser(false);
+        setLifecycleStatus('active_synced');
+        setStatusChecked(true);
+        setErrorMsg(null);
+        return;
+      }
+
+      if (detail?.prefs && typeof detail.prefs.enabled === 'boolean') {
+        setIsPausedByUser(currentPerm === 'granted' && !detail.prefs.enabled);
+      }
+
+      if (detail?.skipServerCheck) {
+        return;
+      }
+
+      void refreshStatus(false);
     };
     window.addEventListener('classhub_pwa_prefs_changed', handlePrefsChange);
     return () => {
       active = false;
       window.removeEventListener('classhub_pwa_prefs_changed', handlePrefsChange);
     };
-  }, [uid]);
+  }, [uid, isOnline]);
 
   if (!supported || permission === 'unsupported') return null;
+  if (!isOnline || lifecycleStatus === 'offline_paused') {
+    if (!justEnabled) return null;
+  }
   if (permission === 'granted' && (!statusChecked || lifecycleStatus === 'active_synced' || isPausedByUser)) {
     if (!justEnabled) return null;
   }
@@ -142,6 +182,7 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
         const errDetail = [
           res.errorCode,
           typeof res.httpStatus === 'number' ? `HTTP ${res.httpStatus}` : null,
+          typeof res.retryAfterSeconds === 'number' ? `Retry in ${res.retryAfterSeconds}s` : null,
         ]
           .filter(Boolean)
           .join(' · ');

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Search, Users, Mail } from 'lucide-react';
+import { Search, Users, Mail, RefreshCw } from 'lucide-react';
 import { ClassStudentItem } from '../../data/classRosterData';
 import { SubjectConfig, AdminUser, normalizeStudentGender } from '../../data/adminData';
 import { UserAvatar } from '../common/UserAvatar';
@@ -14,6 +14,7 @@ interface TeacherStudentsViewProps {
   viewer?: AdminUser;
   assignedSubjectsList?: SubjectConfig[];
   onBackToDashboard: () => void;
+  onRefreshRoster?: () => void;
 }
 
 export const TeacherStudentsView: React.FC<TeacherStudentsViewProps> = ({
@@ -21,9 +22,11 @@ export const TeacherStudentsView: React.FC<TeacherStudentsViewProps> = ({
   roster,
   viewer,
   assignedSubjectsList,
+  onRefreshRoster,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [genderFilter, setGenderFilter] = useState<RosterGenderFilter>('all');
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
   const { male: maleStudents, female: femaleStudents } = useMemo(
     () => partitionRecordsByGender(roster, (st) => st.gender),
@@ -80,6 +83,22 @@ export const TeacherStudentsView: React.FC<TeacherStudentsViewProps> = ({
             <span className="px-3 py-1 bg-[#EAF2E9] text-[#668064] text-xs font-bold rounded-lg border border-[#C5DEC3] font-mono tabular-nums">
               {filteredStudents.length} Active
             </span>
+            {onRefreshRoster && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsRefreshing(true);
+                  onRefreshRoster();
+                  setTimeout(() => setIsRefreshing(false), 600);
+                }}
+                aria-label="Refresh student roster"
+                title="Refresh student roster"
+                className="min-h-[30px] px-2.5 py-1 bg-white hover:bg-[#EFE3D3] text-[#493222] text-xs font-bold rounded-lg border border-[#D8C7B4] inline-flex items-center gap-1 transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -170,9 +189,21 @@ export const TeacherStudentsView: React.FC<TeacherStudentsViewProps> = ({
               ? 'No male students are currently registered for this section.'
               : 'No students are currently registered for this subject.'}
           </p>
+          {roster.length > 0 && (searchQuery.trim() || genderFilter !== 'all') && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setGenderFilter('all');
+              }}
+              className="mt-1 px-4 py-2 bg-white hover:bg-[#EFE3D3] border border-[#D8C7B4] text-[#493222] text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <span>Reset Search &amp; Filter</span>
+            </button>
+          )}
         </div>
       ) : (
-        <div className="space-y-2.5">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
           {filteredStudents.map((st) => (
             <div
               key={st.id}

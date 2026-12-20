@@ -86,6 +86,8 @@ export interface DocumentItem {
   uploadedBy?: string;
   fileName?: string;
   fileUrl?: string;
+  fileExtension?: string;
+  mimeType?: string;
   totalPages?: number;
   description: string;
   previewSnippet: string[];
@@ -158,7 +160,7 @@ export interface NotificationItem {
   id: string;
   title: string;
   subject?: string;
-  category: 'Assignments' | 'Uploads' | 'Schedule' | 'Cancellations' | 'Notices' | 'Marks' | 'Attendance';
+  category: 'Assignments' | 'Uploads' | 'Schedule' | 'Cancellations' | 'Marks' | 'Attendance';
   message: string;
   timestamp: string;
   read: boolean;
@@ -168,34 +170,6 @@ export interface NotificationItem {
     documentId?: string;
     assignmentId?: string;
   };
-}
-
-export interface NoticeItem {
-  id: string;
-  title: string;
-  subjectId?: string;
-  subjectName?: string;
-  subjectCode?: string;
-  assignmentId?: string;
-  classId?: string;
-  className?: string;
-  sectionId?: string;
-  sectionName?: string;
-  targetClass?: string;
-  department: string;
-  date: string;
-  urgent: boolean;
-  content: string;
-  postedBy?: string;
-  authorUid?: string;
-  authorName?: string;
-  authorRole?: 'admin' | 'teacher' | 'cr' | 'gr';
-  audienceRoles?: Array<'student' | 'cr' | 'gr' | 'teacher'>;
-  teacherAudienceMode?: 'enrolled_students' | 'students_and_cr' | 'cr_only' | 'gr_only' | 'cr_and_gr_only';
-  targetGender?: 'all' | 'male' | 'female';
-  pinPriority?: 'cr_top' | 'normal';
-  createdAtMs?: number;
-  category?: string;
 }
 
 // Clean initial student baseline for new enrollments
@@ -251,6 +225,3 @@ export const ASSIGNMENTS: AssignmentItem[] = [];
 
 // Clean real-time notifications (generated dynamically per student / Firestore alerts)
 export const NOTIFICATIONS: NotificationItem[] = [];
-
-// Clean announcements and notices (populated from Firestore announcements)
-export const NOTICES: NoticeItem[] = [];

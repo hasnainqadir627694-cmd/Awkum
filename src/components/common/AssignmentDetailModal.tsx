@@ -13,29 +13,57 @@ import {
   Download,
   Lock,
   ExternalLink,
+  CloudDownload,
+  Check,
+  WifiOff,
+  Loader2,
+  Eye,
 } from 'lucide-react';
-import { AssignmentItem } from '../../data/portalData';
+import { AssignmentItem, DocumentItem } from '../../data/portalData';
 import { uploadToCloudinary } from '../../lib/cloudinary';
 import { VoiceInstructionPlayer } from './VoiceInstructionPlayer';
 import { UserAvatar } from './UserAvatar';
 import { useOptionalTeacherIdentity } from '../../contexts/TeacherIdentityContext';
-import { isPhysicalAssignment } from '../../lib/assignmentSubmissionPolicy';
+import {
+  canStudentSubmitOnlineAssignment,
+  isPhysicalAssignment,
+  resolveAssignmentDeadlineEpoch,
+} from '../../lib/assignmentSubmissionPolicy';
+import {
+  getDownloadedNoteMetaFromSW,
+  removeDownloadedNoteFromSW,
+  saveNoteForOfflineInSW,
+} from '../../lib/offlineCacheService';
+import {
+  MAX_DOCUMENT_UPLOAD_BYTES,
+  extractFileExtension,
+  inferMimeTypeFromFileName,
+  isBlockedExecutableFile,
+} from '../../lib/documentFiles';
+import { downloadDocumentFile } from '../../lib/documentParsers';
+import { DocumentPreviewModal } from './DocumentPreviewModal';
 
 interface AssignmentDetailModalProps {
   assignment: AssignmentItem | null;
   onClose: () => void;
+  studentUid?: string;
+  isOffline?: boolean;
+  onOfflineCacheChange?: () => void;
   onSubmitWork: (
     assignmentId: string,
     answerText: string,
     fileName: string,
     fileUrl?: string,
     isLate?: boolean
-  ) => void;
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
 }
 
 export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
   assignment,
   onClose,
+  studentUid,
+  isOffline = false,
+  onOfflineCacheChange,
   onSubmitWork,
 }) => {
   const [answerText, setAnswerText] = useState('');
@@ -45,9 +73,20 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
   const [showConfirm, setShowConfirm] = useState(false);
   const [validationError, setValidationError] = useState('');
   const [isEditingSubmission, setIsEditingSubmission] = useState(false);
+  const [isAttachmentCached, setIsAttachmentCached] = useState(false);
+  const [isSavingAttachment, setIsSavingAttachment] = useState(false);
+  const [previewDoc, setPreviewDoc] = useState<DocumentItem | null>(null);
   const teacherIdentity = useOptionalTeacherIdentity();
 
-  // Reset local state whenever assignment prop changes
+  const attachmentDocId = assignment ? `asg_att_${assignment.id}` : '';
+  const attachedUrlRaw = assignment
+    ? assignment.attachedFileUrl || (assignment as any).attachmentUrl || ''
+    : '';
+  const attachedNameRaw = assignment
+    ? assignment.attachedFileName || assignment.attachmentName || ''
+    : '';
+
+  // Reset local state whenever assignment prop changes + auto-cache attachment
   useEffect(() => {
     setAnswerText('');
     setSelectedFile(null);
@@ -56,17 +95,46 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
     setShowConfirm(false);
     setValidationError('');
     setIsEditingSubmission(false);
-  }, [assignment?.id]);
+    setIsAttachmentCached(false);
+    setIsSavingAttachment(false);
+
+    if (!assignment || !studentUid || !attachedUrlRaw) return;
+    let cancelled = false;
+
+    const syncAttachment = async () => {
+      const existing = await getDownloadedNoteMetaFromSW(studentUid, attachmentDocId).catch(() => null);
+      if (!cancelled && existing) {
+        setIsAttachmentCached(true);
+      }
+      if (!isOffline) {
+        const res = await saveNoteForOfflineInSW({
+          uid: studentUid,
+          docId: attachmentDocId,
+          fileUrl: attachedUrlRaw,
+          fileName: attachedNameRaw || `${assignment.title}.pdf`,
+          subjectId: assignment.subjectId,
+          subjectName: assignment.subjectName,
+          title: `${assignment.title} (Attachment)`,
+          sourceType: 'assignment_attachment',
+          pinnedOffline: Boolean(existing?.pinnedOffline),
+        }).catch(() => null);
+        if (!cancelled && res?.record) {
+          setIsAttachmentCached(true);
+          onOfflineCacheChange?.();
+        }
+      }
+    };
+
+    void syncAttachment();
+    return () => {
+      cancelled = true;
+    };
+  }, [assignment?.id, attachedUrlRaw, studentUid, isOffline]);
 
   if (!assignment) return null;
 
   const now = Date.now();
-  let deadlineEpoch = 0;
-  if (assignment.deadlineAt) {
-    deadlineEpoch = new Date(assignment.deadlineAt).getTime();
-  } else if (assignment.dueDate) {
-    deadlineEpoch = new Date(`${assignment.dueDate}T23:59:59`).getTime();
-  }
+  const deadlineEpoch = resolveAssignmentDeadlineEpoch(assignment);
 
   const isPhysical = isPhysicalAssignment(assignment);
   const isPastDeadline = deadlineEpoch > 0 && now > deadlineEpoch;
@@ -80,6 +148,18 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
+      if (file.size === 0) {
+        setValidationError('The selected file appears to be empty (0 bytes).');
+        return;
+      }
+      if (isBlockedExecutableFile(file.name)) {
+        setValidationError('Executable or installer files are blocked for security. Please attach a document, code, image, media, or archive file.');
+        return;
+      }
+      if (file.size > MAX_DOCUMENT_UPLOAD_BYTES) {
+        setValidationError('Solution file exceeds the 15 MB upload limit. Please select a smaller file.');
+        return;
+      }
       setSelectedFile(file);
       setSelectedFileName(file.name);
       setValidationError('');
@@ -88,9 +168,17 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
 
   const handleInitiateSubmit = () => {
     setValidationError('');
-    if (isPhysical) {
+    if (isOffline) {
       setValidationError(
-        'Online submission is disabled for this physical/hardcopy assignment. Please submit your hardcopy to your instructor in class.'
+        'You are currently offline. Connect to the internet to submit your assignment.'
+      );
+      return;
+    }
+    const eligibility = canStudentSubmitOnlineAssignment(assignment, Date.now());
+    if (!eligibility.allowed) {
+      setValidationError(
+        eligibility.reason ||
+          'Submissions are closed for this assignment.'
       );
       return;
     }
@@ -104,7 +192,9 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
   };
 
   const handleFinalSubmit = async () => {
+    if (isSubmitting) return;
     setIsSubmitting(true);
+    setValidationError('');
     try {
       let uploadedUrl = '';
       if (selectedFile) {
@@ -113,21 +203,38 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
           'awkum_classhub/submissions'
         );
         uploadedUrl = uploadResult.secureUrl;
+      } else if (
+        isEditingSubmission &&
+        selectedFileName &&
+        selectedFileName === assignment.submittedFileName &&
+        assignment.submittedFileUrl
+      ) {
+        uploadedUrl = assignment.submittedFileUrl;
       }
 
-      setIsSubmitting(false);
-      setShowConfirm(false);
-      onSubmitWork(
+      const submitResult = await onSubmitWork(
         assignment.id,
         answerText || 'Uploaded solution file.',
         selectedFileName || 'Solution_Submission.pdf',
         uploadedUrl,
         isPastDeadline
       );
+
+      setIsSubmitting(false);
+      setShowConfirm(false);
+
+      if (submitResult && submitResult.ok === false) {
+        setValidationError(
+          submitResult.error || 'Failed to save your submission. Please try again.'
+        );
+        return;
+      }
+
+      setIsEditingSubmission(false);
     } catch (err: any) {
       setIsSubmitting(false);
       setValidationError(
-        err?.message || 'Error uploading file to storage. Please try again.'
+        err?.message || 'Error saving your submission. Please try again.'
       );
       setShowConfirm(false);
     }
@@ -329,7 +436,7 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
 
           {/* Teacher Attached Reference File */}
           {attachedName && (
-            <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl flex items-center justify-between shadow-2xs">
+            <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl flex items-center justify-between gap-2 shadow-2xs">
               <div className="flex items-center gap-2.5 truncate pr-2">
                 <div className="p-2 bg-[#F8F0E5] rounded-xl text-[#493222] shrink-0">
                   <Paperclip className="w-4 h-4" />
@@ -340,19 +447,115 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
                   </h5>
                   <span className="text-[10px] text-[#806A56]">
                     Course Reference Guidelines {attachedSize ? `· ${attachedSize}` : ''}
+                    {isAttachmentCached ? ' · Available offline' : ''}
                   </span>
                 </div>
               </div>
               {attachedUrl && (
-                <a
-                  href={attachedUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-3 py-1.5 text-xs font-bold text-[#493222] bg-[#F8F0E5] hover:bg-[#EFE3D3] rounded-xl transition-colors flex items-center gap-1 shrink-0"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download</span>
-                </a>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {studentUid && (
+                    <button
+                      type="button"
+                      disabled={isSavingAttachment || (isOffline && !isAttachmentCached)}
+                      onClick={async () => {
+                        setIsSavingAttachment(true);
+                        try {
+                          if (isAttachmentCached) {
+                            await removeDownloadedNoteFromSW(studentUid, attachmentDocId);
+                            setIsAttachmentCached(false);
+                          } else {
+                            const saved = await saveNoteForOfflineInSW({
+                              uid: studentUid,
+                              docId: attachmentDocId,
+                              fileUrl: attachedUrl,
+                              fileName: attachedName,
+                              subjectId: assignment.subjectId,
+                              subjectName: assignment.subjectName,
+                              title: `${assignment.title} (Attachment)`,
+                              sourceType: 'assignment_attachment',
+                              pinnedOffline: true,
+                            });
+                            if (saved?.record) setIsAttachmentCached(true);
+                          }
+                          onOfflineCacheChange?.();
+                        } finally {
+                          setIsSavingAttachment(false);
+                        }
+                      }}
+                      className={`px-2.5 py-1.5 text-xs font-semibold rounded-xl border transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                        isAttachmentCached
+                          ? 'bg-[#EAF2E9] border-[#C5DEC3] text-[#446342]'
+                          : 'bg-[#F8F0E5] border-[#E6D8C7] text-[#493222] hover:bg-[#EFE3D3]'
+                      }`}
+                    >
+                      {isSavingAttachment ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : isAttachmentCached ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <CloudDownload className="w-3.5 h-3.5" />
+                      )}
+                      <span className="hidden sm:inline">{isAttachmentCached ? 'Saved' : 'Save Offline'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ext = extractFileExtension({
+                        fileName: attachedName,
+                        fileUrl: attachedUrl,
+                      });
+                      setPreviewDoc({
+                        id: attachmentDocId,
+                        title: attachedName || `${assignment.title} Reference`,
+                        subjectId: assignment.subjectId,
+                        subjectName: assignment.subjectName,
+                        category: 'Others',
+                        fileType: ext || 'file',
+                        fileExtension: ext || undefined,
+                        mimeType: inferMimeTypeFromFileName(attachedName, ext),
+                        fileName: attachedName,
+                        fileSize: attachedSize || '',
+                        fileUrl: attachedUrl,
+                        uploadDate: assignment.dueDate || 'Reference',
+                        uploader: assignment.teacher,
+                        description: '',
+                        previewSnippet: [],
+                      });
+                    }}
+                    className="px-2.5 py-1.5 text-xs font-bold text-[#493222] bg-[#F8F0E5] hover:bg-[#EFE3D3] rounded-xl transition-colors flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Preview</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await downloadDocumentFile({
+                        fileUrl: attachedUrl,
+                        fileName: attachedName || 'assignment-reference',
+                        title: attachedName || assignment.title,
+                        docId: attachmentDocId,
+                        studentUid,
+                        isOffline,
+                        subjectId: assignment.subjectId,
+                        subjectName: assignment.subjectName,
+                        pinnedOffline: isAttachmentCached,
+                        onOfflineCached: () => {
+                          setIsAttachmentCached(true);
+                          onOfflineCacheChange?.();
+                        },
+                      });
+                      if (!res.ok && res.error) {
+                        setValidationError(res.error);
+                      }
+                    }}
+                    className="px-3 py-1.5 text-xs font-bold text-[#493222] bg-[#F8F0E5] hover:bg-[#EFE3D3] rounded-xl transition-colors flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Download</span>
+                  </button>
+                </div>
               )}
             </div>
           )}
@@ -402,14 +605,51 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
                     <span className="truncate">{assignment.submittedFileName}</span>
                   </div>
                   {assignment.submittedFileUrl && (
-                    <a
-                      href={assignment.submittedFileUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-[11px] font-bold text-[#493222] underline shrink-0"
-                    >
-                      View
-                    </a>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const ext = extractFileExtension({
+                            fileName: assignment.submittedFileName,
+                            fileUrl: assignment.submittedFileUrl,
+                          });
+                          setPreviewDoc({
+                            id: `sub_${assignment.id}`,
+                            title: assignment.submittedFileName || 'Submitted Solution',
+                            subjectId: assignment.subjectId,
+                            subjectName: assignment.subjectName,
+                            category: 'Others',
+                            fileType: ext || 'file',
+                            fileExtension: ext || undefined,
+                            mimeType: inferMimeTypeFromFileName(assignment.submittedFileName, ext),
+                            fileName: assignment.submittedFileName,
+                            fileSize: '',
+                            fileUrl: assignment.submittedFileUrl,
+                            uploadDate: assignment.submissionDate || 'Submitted',
+                            uploader: 'You',
+                            description: '',
+                            previewSnippet: [],
+                          });
+                        }}
+                        className="text-[11px] font-bold text-[#493222] underline cursor-pointer"
+                      >
+                        Preview
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void downloadDocumentFile({
+                            fileUrl: assignment.submittedFileUrl,
+                            fileName: assignment.submittedFileName,
+                            title: assignment.submittedFileName || assignment.title,
+                            isOffline,
+                          })
+                        }
+                        className="text-[11px] font-bold text-[#493222] underline cursor-pointer"
+                      >
+                        Download
+                      </button>
+                    </div>
                   )}
                 </div>
               )}
@@ -427,7 +667,9 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
                     type="button"
                     onClick={() => {
                       setAnswerText(assignment.submittedContent || '');
+                      setSelectedFile(null);
                       setSelectedFileName(assignment.submittedFileName || '');
+                      setValidationError('');
                       setIsEditingSubmission(true);
                     }}
                     className="px-3.5 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shadow-2xs active:scale-95"
@@ -461,6 +703,13 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
                 )}
               </div>
 
+              {isOffline && (
+                <div className="p-2.5 bg-[#FFF3CD] border border-[#F7E19C] rounded-xl flex items-center gap-2 text-xs text-[#856404]">
+                  <WifiOff className="w-4 h-4 shrink-0" />
+                  <span>You are offline. You can review task details now and submit once back online.</span>
+                </div>
+              )}
+
               {validationError && (
                 <div className="p-2.5 bg-[#FDE8E4] border border-[#F5C2B8] rounded-xl flex items-center gap-2 text-xs text-[#C84B31]">
                   <AlertCircle className="w-4 h-4 shrink-0" />
@@ -488,14 +737,13 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
               {/* File Attachment / Drag Drop */}
               <div>
                 <label className="block text-xs font-semibold text-[#806A56] mb-1">
-                  Upload Solution File (PDF, ZIP, CPP, DOCX)
+                  Upload Solution File (Any Document, Code, Image, or Archive)
                 </label>
                 <div className="border-2 border-dashed border-[#E6D8C7] hover:border-[#493222] rounded-2xl p-4 text-center bg-white cursor-pointer transition-colors relative">
                   <input
                     type="file"
                     onChange={handleFileSelect}
                     className="absolute inset-0 opacity-0 cursor-pointer"
-                    accept=".pdf,.zip,.cpp,.docx,.txt,.py,.java"
                   />
                   <Upload className="w-5 h-5 text-[#806A56] mx-auto mb-1" />
                   {selectedFileName ? (
@@ -508,7 +756,7 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
                         Tap or drag to select solution file
                       </span>
                       <span className="text-[10px] text-[#806A56] block mt-0.5">
-                        PDF, C++ source, Word, or ZIP up to 25MB
+                        PDF, DOCX, PPTX, XLSX, TXT, Code, Images, or ZIP up to 15 MB
                       </span>
                     </>
                   )}
@@ -544,12 +792,14 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
             <button
               type="button"
               onClick={handleInitiateSubmit}
-              disabled={isSubmitting}
-              className="px-5 py-2.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-xs transition-colors flex items-center gap-1.5 active:scale-98 cursor-pointer disabled:opacity-50"
+              disabled={isSubmitting || isOffline}
+              className="px-5 py-2.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-xs transition-colors flex items-center gap-1.5 active:scale-98 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Send className="w-3.5 h-3.5" />
               <span>
-                {isEditingSubmission
+                {isOffline
+                  ? 'Offline — Submit Online'
+                  : isEditingSubmission
                   ? 'Update & Resubmit Work'
                   : isLateAllowed
                   ? 'Submit (Late)'
@@ -595,6 +845,13 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
           </div>
         </div>
       )}
+      <DocumentPreviewModal
+        document={previewDoc}
+        onClose={() => setPreviewDoc(null)}
+        studentUid={studentUid}
+        isOffline={isOffline}
+        onOfflineCacheChange={onOfflineCacheChange}
+      />
     </div>
   );
 };

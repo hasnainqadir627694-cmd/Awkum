@@ -11,6 +11,9 @@ import {
   buildPhysicalFinalizationRecords,
   resolveStudentAssignmentViewState,
   getStudentGradingKey,
+  buildKarachiDeadlineIso,
+  resolveAssignmentDeadlineEpoch,
+  canStudentSubmitOnlineAssignment,
 } from '../assignmentSubmissionPolicy';
 import type { ClassStudentItem } from '../../data/classRosterData';
 import type { TeacherSubmissionItem } from '../teacherService';
@@ -243,5 +246,90 @@ describe('Teacher Assignment Submission Mode & Physical Copy Workflow', () => {
     assert.equal(id1, id2);
     assert.ok(id1.startsWith('phys_asg_123_'));
     assert.ok(!id1.includes('/'));
+  });
+
+  it('builds Asia/Karachi (+05:00) deadline timestamps and enforces closed/expired assignment blocks', () => {
+    assert.equal(
+      buildKarachiDeadlineIso('2026-12-20', '11:59 PM'),
+      '2026-12-20T18:59:00.000Z'
+    );
+    assert.equal(
+      buildKarachiDeadlineIso('2026-12-20', '12:00 AM'),
+      '2026-12-19T19:00:00.000Z'
+    );
+    assert.equal(
+      buildKarachiDeadlineIso('2026-12-20', '14:30'),
+      '2026-12-20T09:30:00.000Z'
+    );
+
+    const deadlineMs = resolveAssignmentDeadlineEpoch({
+      dueDate: '2026-12-20',
+      dueTime: '11:59 PM',
+      deadlineAt: buildKarachiDeadlineIso('2026-12-20', '11:59 PM'),
+    });
+    assert.equal(deadlineMs, Date.parse('2026-12-20T23:59:00+05:00'));
+
+    // Invalid date returns 0 instead of NaN
+    assert.equal(
+      resolveAssignmentDeadlineEpoch({ dueDate: 'invalid-date', dueTime: 'TBD', deadlineAt: 'bad' }),
+      0
+    );
+
+    const beforeDeadlineMs = Date.parse('2026-12-20T23:00:00+05:00');
+    const afterDeadlineMs = Date.parse('2026-12-21T00:05:00+05:00');
+
+    // Open assignment before deadline -> allowed, not late
+    const onTime = canStudentSubmitOnlineAssignment(
+      {
+        status: 'active',
+        submissionMode: 'online',
+        allowLate: false,
+        dueDate: '2026-12-20',
+        dueTime: '11:59 PM',
+      },
+      beforeDeadlineMs
+    );
+    assert.equal(onTime.allowed, true);
+    assert.equal(onTime.isLate, false);
+
+    // Closed assignment before deadline -> blocked
+    const closed = canStudentSubmitOnlineAssignment(
+      {
+        status: 'closed',
+        submissionMode: 'online',
+        allowLate: true,
+        dueDate: '2026-12-20',
+        dueTime: '11:59 PM',
+      },
+      beforeDeadlineMs
+    );
+    assert.equal(closed.allowed, false);
+
+    // Past deadline with allowLate: false -> blocked
+    const blockedLate = canStudentSubmitOnlineAssignment(
+      {
+        status: 'active',
+        submissionMode: 'online',
+        allowLate: false,
+        dueDate: '2026-12-20',
+        dueTime: '11:59 PM',
+      },
+      afterDeadlineMs
+    );
+    assert.equal(blockedLate.allowed, false);
+
+    // Past deadline with allowLate: true -> allowed as late
+    const allowedLate = canStudentSubmitOnlineAssignment(
+      {
+        status: 'active',
+        submissionMode: 'online',
+        allowLate: true,
+        dueDate: '2026-12-20',
+        dueTime: '11:59 PM',
+      },
+      afterDeadlineMs
+    );
+    assert.equal(allowedLate.allowed, true);
+    assert.equal(allowedLate.isLate, true);
   });
 });

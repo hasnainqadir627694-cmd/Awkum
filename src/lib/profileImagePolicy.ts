@@ -6,9 +6,19 @@ export const ALLOWED_SOURCE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp
 export const ALLOWED_OUTPUT_MIME_TYPES = ['image/webp', 'image/jpeg'] as const;
 
 export const MAX_SOURCE_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
-export const MAX_OPTIMIZED_IMAGE_BYTES = 512 * 1024; // 512 KB
-export const TARGET_AVATAR_DIMENSION = 512; // 512 x 512 px
+export const MAX_OPTIMIZED_IMAGE_BYTES = 512 * 1024; // 512 KB (matches Firestore rules ceiling)
+export const TARGET_AVATAR_DIMENSION = 1024; // Up to 1024 x 1024 px crisp WebP
+export const MIN_AVATAR_DIMENSION = 256;
+export const HIGH_QUALITY_WEBP_QUALITIES = [0.92, 0.9, 0.86] as const;
 export const PROFILE_IMAGES_CLOUDINARY_ROOT = 'awkum_classhub/profile_images';
+
+export function computeAvatarOutputDimension(
+  cropSide: number,
+  maxDimension: number = TARGET_AVATAR_DIMENSION
+): number {
+  if (!Number.isFinite(cropSide) || cropSide <= 0) return maxDimension;
+  return Math.min(maxDimension, Math.max(MIN_AVATAR_DIMENSION, Math.round(cropSide)));
+}
 
 export type AllowedSourceMimeType = (typeof ALLOWED_SOURCE_MIME_TYPES)[number];
 export type AllowedOutputMimeType = (typeof ALLOWED_OUTPUT_MIME_TYPES)[number];

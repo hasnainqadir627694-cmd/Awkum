@@ -125,7 +125,7 @@ export const JoinAnotherSubjectView: React.FC<JoinAnotherSubjectViewProps> = ({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 max-w-2xl mx-auto">
       {/* Header Navigation Back */}
       <div className="flex items-center justify-between gap-2">
         <button
@@ -189,7 +189,7 @@ export const JoinAnotherSubjectView: React.FC<JoinAnotherSubjectViewProps> = ({
                     setInvitationCode(e.target.value);
                     if (errorMessage) setErrorMessage('');
                   }}
-                  placeholder="e.g. CS201-X7K9Q2"
+                  placeholder="e.g. K7M4-P9Q2"
                   autoComplete="off"
                   spellCheck={false}
                   disabled={isSubmitting}
@@ -214,7 +214,7 @@ export const JoinAnotherSubjectView: React.FC<JoinAnotherSubjectViewProps> = ({
                     setInvitationPassword(e.target.value);
                     if (errorMessage) setErrorMessage('');
                   }}
-                  placeholder="Enter exact invitation password"
+                  placeholder="e.g. k9P-4mQ-7xR (case-sensitive)"
                   autoComplete="new-password"
                   spellCheck={false}
                   disabled={isSubmitting}
@@ -273,6 +273,21 @@ export const JoinAnotherSubjectView: React.FC<JoinAnotherSubjectViewProps> = ({
         {/* Step 2: Explicit Verification Preview & Confirmation */}
         {step === 'confirm' && verifiedPreview && (
           <div className="space-y-4">
+            {/* Class > Section > Subject Breadcrumb Banner */}
+            <div className="p-4 bg-[#F8F0E5] border border-[#D8C7B4] rounded-2xl flex items-center gap-3 shadow-2xs">
+              <div className="w-10 h-10 rounded-xl bg-[#493222] text-amber-300 flex items-center justify-center shrink-0">
+                <Layers className="w-5 h-5" />
+              </div>
+              <div className="text-xs text-[#38271C] min-w-0">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-[#806A56] block">
+                  Target Class &amp; Section Assignment
+                </span>
+                <span className="font-serif font-bold text-sm sm:text-base text-[#493222] truncate block mt-0.5">
+                  {verifiedPreview.className || 'Class'} &gt; {verifiedPreview.sectionName || verifiedPreview.assignedClass || 'Section'} &gt; {verifiedPreview.subjectName}
+                </span>
+              </div>
+            </div>
+
             <div className="p-4 bg-[#EAF2E9] border border-[#C5DEC3] rounded-2xl flex items-center gap-3">
               <CheckCircle2 className="w-5 h-5 text-[#668064] shrink-0" />
               <div className="text-xs text-[#38271C]">

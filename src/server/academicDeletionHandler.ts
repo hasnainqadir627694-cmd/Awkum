@@ -1,9 +1,7 @@
 import express, { Request, Response } from 'express';
 import { normalizeClassKey, normalizeEmailKey } from '../lib/profileImagePolicy';
-import {
-  REAUTH_MAX_AGE_SECONDS,
-  isMasterAdminEmailPolicy,
-} from '../lib/systemResetPolicy';
+import { REAUTH_MAX_AGE_SECONDS, isMasterAdminEmailPolicy } from '../lib/systemResetPolicy';
+import { requireMasterAdminRequest, sendSanitizedApiError } from './masterAdminAuth';
 
 export interface AcademicDeletionCaller {
   uid: string;
@@ -55,7 +53,6 @@ export interface SubjectDeletionAuditReport {
   announcementsCount: number;
   questionsCount: number;
   schedulesCount: number;
-  quizzesCount: number;
   attendanceSessionsCount: number;
   invitationsCount: number;
   unclaimedInvitationsCount: number;
@@ -131,36 +128,6 @@ function isMasterAdminUserRecord(docData?: Record<string, any> | null, docId?: s
     role === 'master_admin' ||
     roles.includes('master_admin')
   );
-}
-
-function isMasterAdminProfileAuthorized(
-  profile: Record<string, any> | null,
-  adminRecord: Record<string, any> | null
-): { allowed: boolean; reason?: string } {
-  if (adminRecord) {
-    if (adminRecord.revoked === true || adminRecord.active === false || adminRecord.status === 'revoked') {
-      return { allowed: false, reason: 'Master Admin authorization record has been revoked.' };
-    }
-  }
-
-  if (profile) {
-    if (profile.status === 'suspended' || profile.status === 'deleted' || profile.deleted === true) {
-      return { allowed: false, reason: 'Account is suspended or deleted.' };
-    }
-    const role = String(profile.role || '').toLowerCase();
-    const roles = Array.isArray(profile.roles)
-      ? profile.roles.map((r: unknown) => String(r).toLowerCase())
-      : [];
-    const hasAdminRole = role === 'master_admin' || roles.includes('master_admin');
-    if (role && !hasAdminRole) {
-      return {
-        allowed: false,
-        reason: `Account role "${role}" does not hold active Master Admin authorization.`,
-      };
-    }
-  }
-
-  return { allowed: true };
 }
 
 function isArchivedSubjectDoc(doc?: Record<string, any> | null): boolean {
@@ -296,49 +263,17 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
   const getNowMs = deps.now || (() => Date.now());
 
   async function requireMasterAdmin(req: Request, res: Response): Promise<AcademicDeletionCaller | null> {
-    const caller = await deps.authenticate(req);
-    if (!caller) {
-      res.status(401).json({
-        error: 'Authentication required for academic deletion control.',
-        code: 'UNAUTHENTICATED',
-      });
-      return null;
-    }
-
-    if (caller.emailVerified === false) {
-      res.status(403).json({
-        error: 'Verified email authentication is required.',
-        code: 'EMAIL_NOT_VERIFIED',
-      });
-      return null;
-    }
-
-    if (!isMasterAdminEmailPolicy(caller.email)) {
-      res.status(403).json({
-        error: 'Forbidden: Only the authorized Master Administrator can permanently delete academic units.',
-        code: 'FORBIDDEN_NON_MASTER_ADMIN',
-      });
-      return null;
-    }
-
-    const emailSlug = caller.email.trim().toLowerCase().replace(/[@.]/g, '_');
-    const [adminDoc, uidProfile, emailProfile] = await Promise.all([
-      deps.db.getDoc('admins', caller.uid, caller.idToken).catch(() => null),
-      deps.db.getDoc('users', caller.uid, caller.idToken).catch(() => null),
-      deps.db.getDoc('users', emailSlug, caller.idToken).catch(() => null),
-    ]);
-
-    const effectiveProfile = uidProfile || emailProfile;
-    const authDecision = isMasterAdminProfileAuthorized(effectiveProfile, adminDoc);
-    if (!authDecision.allowed) {
-      res.status(403).json({
-        error: authDecision.reason || 'Master Admin authorization denied.',
-        code: 'AUTHORIZATION_REVOKED',
-      });
-      return null;
-    }
-
-    return caller;
+    return requireMasterAdminRequest({
+      req,
+      res,
+      authenticate: deps.authenticate,
+      getDoc: deps.db.getDoc,
+      options: {
+        emailVerificationMode: 'strict',
+        forbiddenMessage:
+          'Forbidden: Only the authorized Master Administrator can permanently delete academic units.',
+      },
+    });
   }
 
   function requireRecentReauth(caller: AcademicDeletionCaller, res: Response): boolean {
@@ -408,7 +343,6 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
       subjectTeacherAssignments,
       revocationHistory,
       invitationRedemptions,
-      quizzes,
       attendanceSessions,
       schedules,
       scheduleDrafts,
@@ -425,7 +359,6 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
       deps.db.listDocs('subjectTeacherAssignments', idToken, 2500).catch(() => []),
       deps.db.listDocs('subjectRevocationHistory', idToken, 2500).catch(() => []),
       deps.db.listDocs('invitationRedemptions', idToken, 2500).catch(() => []),
-      deps.db.listDocs('quizzes', idToken, 2500).catch(() => []),
       deps.db.listDocs('attendanceSessions', idToken, 2500).catch(() => []),
       deps.db.listDocs('schedules', idToken, 1000).catch(() => []),
       deps.db.listDocs('scheduleDrafts', idToken, 1000).catch(() => []),
@@ -454,11 +387,6 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
     );
     const matchedQuestions = questions.filter((q) =>
       matchesSubjectRecord(q.data, subjectId, subjectNameLower, subjectClassKey)
-    );
-    const matchedQuizzes = quizzes.filter(
-      (q) =>
-        String(q.data?.subjectId || '').trim() === subjectId ||
-        String(q.data?.sectionSubjectId || '').trim() === subjectId
     );
     const matchedAttendanceSessions = attendanceSessions.filter(
       (a) =>
@@ -560,7 +488,6 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
         matchedAnnouncements.length +
         matchedQuestions.length +
         scheduleMatches +
-        matchedQuizzes.length +
         matchedAttendanceSessions.length +
         historicalSta.length +
         matchedRevocationHistory.length +
@@ -576,7 +503,6 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
       matchedAnnouncements.length +
       matchedQuestions.length +
       scheduleMatches +
-      matchedQuizzes.length +
       matchedAttendanceSessions.length +
       activeSta.length +
       historicalSta.length +
@@ -604,7 +530,6 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
       announcementsCount: matchedAnnouncements.length,
       questionsCount: matchedQuestions.length,
       schedulesCount: scheduleMatches,
-      quizzesCount: matchedQuizzes.length,
       attendanceSessionsCount: matchedAttendanceSessions.length,
       invitationsCount: matchedInvitations.length,
       unclaimedInvitationsCount: unclaimedInvitations.length,
@@ -1041,8 +966,34 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
       }
     }
 
-    // 10. Finally permanently delete the subject document itself
+    // 9.5. Clean up subjectCatalog root entry if no other active offerings reference it
+    const catalogSubjectId = String(subjectDoc.catalogSubjectId || '').trim();
+    const cleanCode = (s: unknown) => String(s || '').trim().toUpperCase();
+    const subjectCode = cleanCode(subjectDoc.code);
+    const otherOfferings = allSubjects.filter((s) => s.id !== subjectId);
+    const catalogStillUsed = otherOfferings.some((s) => {
+      const data = s.data || {};
+      return (
+        (catalogSubjectId && String(data.catalogSubjectId || '').trim() === catalogSubjectId) ||
+        (subjectCode && cleanCode(data.code) === subjectCode)
+      );
+    });
+
+    if (!catalogStillUsed) {
+      const catalogDocs = await deps.db.listDocs('subjectCatalog', idToken, 500).catch(() => []);
+      for (const cat of catalogDocs) {
+        if (
+          (catalogSubjectId && cat.id === catalogSubjectId) ||
+          (subjectCode && cleanCode(cat.data?.code) === subjectCode)
+        ) {
+          await deleteDocSafe('subjectCatalog', cat.id);
+        }
+      }
+    }
+
+    // 10. Finally permanently delete the subject document and sanitized public projection
     await deleteDocSafe('subjects', subjectId);
+    await deleteDocSafe('publicSubjectOfferings', subjectId);
     summary.deletedSubjectIds.push(subjectId);
   }
 
@@ -1424,6 +1375,7 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
 
     // 4. Finally delete the class document itself
     await deleteDocSafe('classes', classId);
+    await deleteDocSafe('publicSections', classId);
   }
 
   // 1. Audit Subject Cascade Impact (Read-Only, Master Admin Only)
@@ -1533,9 +1485,12 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
         ...summary,
       });
     } catch (err: any) {
-      res.status(500).json({
-        error: err?.message || 'Failed to permanently delete subject cascade.',
-        code: 'SUBJECT_DELETE_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academic_deletion.delete_subject',
+        fallbackCode: 'SUBJECT_DELETE_FAILED',
+        fallbackMessage: 'Failed to permanently delete subject cascade.',
       });
     }
   });
@@ -1659,6 +1614,23 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
           },
           caller.idToken
         );
+        await deps.db.setDoc(
+          'publicSubjectOfferings',
+          subjectId,
+          {
+            id: subjectId,
+            name: subjectName,
+            code: subjectCode || '',
+            assignedTeacher: subjectDoc.assignedTeacher || null,
+            teacherUid: subjectDoc.teacherUid || null,
+            status: 'Archived',
+            offeringStatus: 'archived',
+            isArchived: true,
+            isActive: false,
+            updatedAt: nowIso,
+          },
+          caller.idToken
+        );
 
         await deps.db
           .addDoc(
@@ -1695,6 +1667,14 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
 
       // Clean single-document delete: strictly zero dependencies and zero invitations
       await deps.db.deleteDoc('subjects', subjectId, caller.idToken);
+      await deps.db
+        .deleteDoc('publicSubjectOfferings', subjectId, caller.idToken)
+        .catch((err: any) => {
+          const msg = String(err?.message || '').toLowerCase();
+          if (err?.status !== 404 && !msg.includes('not found') && !msg.includes('not_found')) {
+            throw err;
+          }
+        });
 
       await deps.db
         .addDoc(
@@ -1725,9 +1705,12 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
         audit,
       });
     } catch (err: any) {
-      res.status(500).json({
-        error: err?.message || 'Failed to remove or archive subject.',
-        code: 'SUBJECT_SAFE_REMOVE_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academic_deletion.safe_remove_subject',
+        fallbackCode: 'SUBJECT_SAFE_REMOVE_FAILED',
+        fallbackMessage: 'Failed to remove or archive subject.',
       });
     }
   });
@@ -1835,9 +1818,12 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
         ...summary,
       });
     } catch (err: any) {
-      res.status(500).json({
-        error: err?.message || 'Failed to permanently delete class cascade.',
-        code: 'CLASS_DELETE_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academic_deletion.delete_class',
+        fallbackCode: 'CLASS_DELETE_FAILED',
+        fallbackMessage: 'Failed to permanently delete class cascade.',
       });
     }
   });
@@ -2017,8 +2003,9 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
       }
     }
 
-    // 4. Delete the section document itself
+    // 4. Delete the section document and sanitized public projection
     await deleteDocSafe('sections', sectionId);
+    await deleteDocSafe('publicSections', sectionId);
   }
 
   // 5. Audit Hierarchical Section Cascade Impact
@@ -2038,10 +2025,11 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
       return;
     }
 
-    const [subjects, enrollments, crAssignments] = await Promise.all([
+    const [subjects, enrollments, crAssignments, grAssignments] = await Promise.all([
       deps.db.listDocs('subjects', caller.idToken, 2000).catch(() => []),
       deps.db.listDocs('studentEnrollments', caller.idToken, 2500).catch(() => []),
       deps.db.listDocs('crAssignments', caller.idToken, 1000).catch(() => []),
+      deps.db.listDocs('grAssignments', caller.idToken, 1000).catch(() => []),
     ]);
 
     const subjectsCount = subjects.filter((s) => String(s.data?.sectionId || '') === sectionId).length;
@@ -2051,7 +2039,10 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
     const activeCRCount = crAssignments.filter(
       (c) => String(c.data?.sectionId || '') === sectionId && c.data?.status === 'active'
     ).length;
-    const totalDependencies = subjectsCount + enrollmentsCount + activeCRCount;
+    const activeGRCount = grAssignments.filter(
+      (g) => String(g.data?.sectionId || '') === sectionId && g.data?.status === 'active'
+    ).length;
+    const totalDependencies = subjectsCount + enrollmentsCount + activeCRCount + activeGRCount;
 
     res.json({
       sectionId,
@@ -2062,6 +2053,7 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
       subjectsCount,
       enrollmentsCount,
       activeCRCount,
+      activeGRCount,
       totalDependencies,
       hasDependencies: totalDependencies > 0,
     });
@@ -2163,9 +2155,12 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
         ...summary,
       });
     } catch (err: any) {
-      res.status(500).json({
-        error: err?.message || 'Failed to permanently delete section.',
-        code: 'SECTION_DELETE_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academic_deletion.delete_section',
+        fallbackCode: 'SECTION_DELETE_FAILED',
+        fallbackMessage: 'Failed to permanently delete section.',
       });
     }
   });
@@ -2187,11 +2182,12 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
       return;
     }
 
-    const [sections, subjects, enrollments, crAssignments] = await Promise.all([
+    const [sections, subjects, enrollments, crAssignments, grAssignments] = await Promise.all([
       deps.db.listDocs('sections', caller.idToken, 1000).catch(() => []),
       deps.db.listDocs('subjects', caller.idToken, 2000).catch(() => []),
       deps.db.listDocs('studentEnrollments', caller.idToken, 2500).catch(() => []),
       deps.db.listDocs('crAssignments', caller.idToken, 1000).catch(() => []),
+      deps.db.listDocs('grAssignments', caller.idToken, 1000).catch(() => []),
     ]);
 
     const childSections = sections.filter((s) => String(s.data?.classId || '') === classId);
@@ -2209,7 +2205,13 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
         (String(c.data?.classId || '') === classId || childSectionIds.has(String(c.data?.sectionId || ''))) &&
         c.data?.status === 'active'
     ).length;
-    const totalDependencies = childSections.length + subjectsCount + enrollmentsCount + activeCRCount;
+    const activeGRCount = grAssignments.filter(
+      (g) =>
+        (String(g.data?.classId || '') === classId || childSectionIds.has(String(g.data?.sectionId || ''))) &&
+        g.data?.status === 'active'
+    ).length;
+    const totalDependencies =
+      childSections.length + subjectsCount + enrollmentsCount + activeCRCount + activeGRCount;
 
     res.json({
       classId,
@@ -2218,6 +2220,7 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
       subjectsCount,
       enrollmentsCount,
       activeCRCount,
+      activeGRCount,
       totalDependencies,
       hasDependencies: totalDependencies > 0,
     });
@@ -2338,9 +2341,12 @@ export function createAcademicDeletionRouter(deps: AcademicDeletionRouterDeps) {
         ...summary,
       });
     } catch (err: any) {
-      res.status(500).json({
-        error: err?.message || 'Failed to permanently delete academic class.',
-        code: 'ACADEMIC_CLASS_DELETE_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'academic_deletion.delete_academic_class',
+        fallbackCode: 'ACADEMIC_CLASS_DELETE_FAILED',
+        fallbackMessage: 'Failed to permanently delete academic class.',
       });
     }
   });

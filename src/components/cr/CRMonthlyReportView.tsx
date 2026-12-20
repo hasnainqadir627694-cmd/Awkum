@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { Calendar, FileDown, ArrowLeft } from 'lucide-react';
+import { Calendar, FileDown, ArrowLeft, RefreshCw } from 'lucide-react';
 import { ClassStudentItem } from '../../data/classRosterData';
 import { RepresentativeRoleType, StudentGender } from '../../data/adminData';
 import { AttendanceSession } from '../../lib/attendanceService';
@@ -12,6 +12,8 @@ interface CRMonthlyReportViewProps {
   representativeMode?: RepresentativeRoleType;
   genderScope?: StudentGender;
   onBackToDashboard: () => void;
+  onRefresh?: () => void;
+  isRefreshing?: boolean;
 }
 
 export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
@@ -21,6 +23,8 @@ export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
   representativeMode = 'cr',
   genderScope,
   onBackToDashboard,
+  onRefresh,
+  isRefreshing = false,
 }) => {
   const isGR = representativeMode === 'gr';
   const resolvedGenderScope: StudentGender = genderScope || (isGR ? 'female' : 'male');
@@ -79,11 +83,19 @@ export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
   };
 
   const handleExportPDF = () => {
-    generateMonthlyAttendancePDF(assignedClass, monthNames[selectedMonth], String(selectedYear), roster, monthSessions);
+    if (monthSessions.length === 0) return;
+    generateMonthlyAttendancePDF(
+      assignedClass,
+      monthNames[selectedMonth],
+      String(selectedYear),
+      roster,
+      monthSessions,
+      { representativeMode, genderScope: resolvedGenderScope }
+    );
   };
 
   return (
-    <div className="space-y-4 pb-20">
+    <div className="space-y-4 pb-20 md:pb-4">
       {/* Top Header */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -109,14 +121,34 @@ export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleExportPDF}
-          className="px-4 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer self-start sm:self-auto"
-        >
-          <FileDown className="w-4 h-4" />
-          <span>Export Monthly PDF</span>
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          {onRefresh && (
+            <button
+              type="button"
+              disabled={isRefreshing}
+              onClick={onRefresh}
+              className="px-3 py-2 bg-[#FFF9F1] hover:bg-[#EFE3D3] border border-[#E6D8C7] text-[#493222] text-xs font-bold rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              title="Refresh monthly attendance data"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={monthSessions.length === 0}
+            onClick={handleExportPDF}
+            title={
+              monthSessions.length === 0
+                ? 'No finalized sessions available to export for this month'
+                : 'Export Monthly PDF'
+            }
+            className="px-4 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+          >
+            <FileDown className="w-4 h-4" />
+            <span>Export Monthly PDF</span>
+          </button>
+        </div>
       </div>
 
       {/* Month Navigation Bar */}
@@ -166,29 +198,33 @@ export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
               {roster.map((st) => {
                 let studentPresent = 0;
                 let studentAbsent = 0;
-                let finalizedSessionsCount = 0;
 
                 const dayStatuses = monthDays.map((d) => {
                   const sess = monthSessions.find((s) => s.date === d.dateStr);
-                  if (!sess || !sess.finalized) {
+                  if (!sess || !isTrackFinalized(sess)) {
                     return { type: 'not_recorded', label: '—' };
                   }
-                  finalizedSessionsCount++;
-                  const rec = sess.records[st.rollNumber];
-                  if (!rec) {
-                    studentAbsent++;
-                    return { type: 'absent', label: '✕' };
+                  const rec =
+                    sess.records?.[st.rollNumber] ||
+                    Object.values(sess.records || {}).find(
+                      (r) =>
+                        (st.uid && r.studentUid === st.uid) ||
+                        (st.id && r.studentId === st.id) ||
+                        r.rollNumber === st.rollNumber
+                    );
+                  if (!rec || rec.status === 'unmarked') {
+                    return { type: 'unmarked', label: '•' };
                   }
                   if (rec.status === 'present') {
                     studentPresent++;
                     return { type: 'present', label: '✓' };
-                  } else {
-                    studentAbsent++;
-                    return { type: 'absent', label: '✕' };
                   }
+                  studentAbsent++;
+                  return { type: 'absent', label: '✕' };
                 });
 
-                const rate = finalizedSessionsCount > 0 ? Math.round((studentPresent / finalizedSessionsCount) * 100) : 0;
+                const markedTotal = studentPresent + studentAbsent;
+                const rate = markedTotal > 0 ? Math.round((studentPresent / markedTotal) * 100) : null;
 
                 return (
                   <tr key={st.id} className="hover:bg-[#F8F0E5]/50 transition-colors">
@@ -202,12 +238,17 @@ export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
                       <td key={idx} className="p-2 text-center whitespace-nowrap font-bold">
                         {ds.type === 'present' && <span className="text-[#668064]">✓</span>}
                         {ds.type === 'absent' && <span className="text-[#C84B31]">✕</span>}
+                        {ds.type === 'unmarked' && (
+                          <span className="text-[#856404]" title="Unmarked">•</span>
+                        )}
                         {ds.type === 'not_recorded' && <span className="text-[#806A56]/30">—</span>}
                       </td>
                     ))}
                     <td className="p-3 text-center font-bold text-[#668064]">{studentPresent}</td>
                     <td className="p-3 text-center font-bold text-[#C84B31]">{studentAbsent}</td>
-                    <td className="p-3 text-center font-extrabold text-[#493222]">{rate}%</td>
+                    <td className="p-3 text-center font-extrabold text-[#493222]">
+                      {rate === null ? '—' : `${rate}%`}
+                    </td>
                   </tr>
                 );
               })}

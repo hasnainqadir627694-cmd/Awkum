@@ -1,10 +1,12 @@
 import { AttendanceSession, StudentAttendanceRecord } from './attendanceService';
+import { RepresentativeRoleType, StudentGender, normalizeStudentGender } from '../data/adminData';
 import {
   ATTENDANCE_INSTITUTION_NAME,
   AttendanceEntryStatus,
   AttendanceShareMethod,
   AttendanceShareStatus,
   DailyAttendanceEntry,
+  computeCombinedSectionAttendanceSummary,
   formatDisplayDateFromIso,
   sortAttendanceEntries,
 } from './smartAttendancePolicy';
@@ -35,6 +37,8 @@ export interface SmartAttendanceImageInput {
   room?: string | null;
   displayTime?: string | null;
   crName?: string | null;
+  representativeMode?: RepresentativeRoleType;
+  genderScope?: StudentGender;
   assistantName?: string | null;
   assistantRollNumber?: string | null;
   isConfirmedByCR: boolean;
@@ -200,10 +204,21 @@ export async function generatePaginatedAttendanceImages(
       86
     );
 
+    const isGRScope =
+      input.representativeMode === 'gr' || input.genderScope === 'female';
+    const repTag = isGRScope ? 'GR' : 'CR';
+    const repFullTitle = isGRScope ? 'Girl Representative' : 'Class Representative';
+    const groupSuffix =
+      input.genderScope === 'female'
+        ? ' · GIRLS TRACK'
+        : input.genderScope === 'male'
+          ? ' · BOYS TRACK'
+          : '';
+
     // Truthful Confirmation Status Pill inside header
     const statusText = input.isConfirmedByCR
-      ? 'OFFICIAL STATUS: CONFIRMED BY CR'
-      : 'STATUS: AWAITING CR CONFIRMATION (ASSISTANT SUBMISSION)';
+      ? `OFFICIAL STATUS: CONFIRMED BY ${repTag}${groupSuffix}`
+      : `STATUS: AWAITING ${repTag} CONFIRMATION (ASSISTANT SUBMISSION)`;
     ctx.font = 'bold 12px monospace';
     ctx.fillStyle = input.isConfirmedByCR ? '#C5DEC3' : '#FDE68A';
     ctx.fillText(`${statusText}  ·  REF: ${input.attendanceRecordId}`, canvasWidth / 2, 112);
@@ -220,7 +235,11 @@ export async function generatePaginatedAttendanceImages(
     ctx.font = 'bold 21px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
     const subjectLine = input.subjectName
       ? `${input.subjectName}${input.subjectCode ? ` (${input.subjectCode})` : ''}`
-      : `Daily Whole-Section Attendance`;
+      : input.genderScope === 'female'
+        ? 'Daily Girls Section Attendance (GR)'
+        : input.genderScope === 'male'
+          ? 'Daily Boys Section Attendance (CR)'
+          : 'Daily Whole-Section Attendance';
     ctx.fillText(subjectLine, 44, 170);
 
     ctx.font = '600 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
@@ -246,8 +265,8 @@ export async function generatePaginatedAttendanceImages(
     ctx.font = '500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
     ctx.fillStyle = '#806A56';
     const attributionLine = input.assistantName
-      ? `CR: ${input.crName || 'Section CR'}   ·   Assistant: ${input.assistantName}${input.assistantRollNumber ? ` (${input.assistantRollNumber})` : ''}`
-      : `Class Representative: ${input.crName || 'Authorized Section CR'}`;
+      ? `${repTag}: ${input.crName || `Section ${repTag}`}   ·   Assistant: ${input.assistantName}${input.assistantRollNumber ? ` (${input.assistantRollNumber})` : ''}`
+      : `${repFullTitle}: ${input.crName || `Authorized Section ${repTag}`}`;
     ctx.fillText(attributionLine, 44, 248);
 
     // Right side summary callout
@@ -395,8 +414,8 @@ export async function generatePaginatedAttendanceImages(
     ctx.font = 'bold 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
     ctx.fillText(
       input.isConfirmedByCR
-        ? 'Official Daily Attendance Record (CR Confirmed)'
-        : 'Attendance Assistant Report (Pending CR Confirmation)',
+        ? `Official Daily ${input.genderScope === 'female' ? 'Girls ' : input.genderScope === 'male' ? 'Boys ' : ''}Attendance Record (${repTag} Confirmed)`
+        : `Attendance Assistant Report (Pending ${repTag} Confirmation)`,
       610,
       footerY + 44
     );
@@ -405,8 +424,8 @@ export async function generatePaginatedAttendanceImages(
     ctx.font = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
     ctx.fillText(
       input.isConfirmedByCR && input.confirmedAt
-        ? `Confirmed by ${input.crName || 'CR'} at ${new Date(input.confirmedAt).toLocaleString('en-US', { timeZone: 'Asia/Karachi' })} PKT`
-        : `Generated at ${new Date().toLocaleString('en-US', { timeZone: 'Asia/Karachi' })} PKT · Awaiting official CR review`,
+        ? `Confirmed by ${input.crName || repTag} at ${new Date(input.confirmedAt).toLocaleString('en-US', { timeZone: 'Asia/Karachi' })} PKT`
+        : `Generated at ${new Date().toLocaleString('en-US', { timeZone: 'Asia/Karachi' })} PKT · Awaiting official ${repTag} review`,
       610,
       footerY + 70
     );
@@ -414,7 +433,7 @@ export async function generatePaginatedAttendanceImages(
     ctx.fillStyle = '#806A56';
     ctx.font = '12px monospace';
     ctx.fillText(
-      `AWKUM ClassHub · Whole-Section Daily Record${totalPages > 1 ? ` · Page ${pageNumber}/${totalPages}` : ''}`,
+      `AWKUM ClassHub · ${input.genderScope === 'female' ? 'Girls Track (GR)' : input.genderScope === 'male' ? 'Boys Track (CR)' : 'Whole-Section Daily Record'}${totalPages > 1 ? ` · Page ${pageNumber}/${totalPages}` : ''}`,
       610,
       footerY + 96
     );
@@ -452,17 +471,48 @@ export async function generatePaginatedAttendanceImages(
 }
 
 /**
- * Backward-compatible single-page image generator for existing CR views.
+ * Backward-compatible single-page image generator for existing CR/GR views.
  */
 export async function generateAttendanceRosterImage(
-  session: AttendanceSession
+  session: AttendanceSession,
+  options?: { representativeMode?: RepresentativeRoleType; genderScope?: StudentGender }
 ): Promise<GeneratedAttendanceImage> {
-  const entries = Object.values(session.records || {}).map((r: StudentAttendanceRecord) => ({
-    studentUid: r.studentUid || r.studentId || r.rollNumber,
-    rollNumber: r.rollNumber,
-    studentName: r.studentName,
-    status: (r.status === 'absent' ? 'absent' : 'present') as AttendanceEntryStatus,
-  }));
+  const hasExplicitScope = Boolean(options?.genderScope || options?.representativeMode);
+  const scopeIsGR =
+    options?.representativeMode === 'gr' || options?.genderScope === 'female';
+  const resolvedGenderScope: StudentGender | undefined = hasExplicitScope
+    ? options?.genderScope || (scopeIsGR ? 'female' : 'male')
+    : undefined;
+
+  const combined = computeCombinedSectionAttendanceSummary({ session });
+  const scopedTrack =
+    resolvedGenderScope === 'female'
+      ? combined.girls
+      : resolvedGenderScope === 'male'
+        ? combined.boys
+        : null;
+
+  const entries = Object.values(session.records || {})
+    .filter(
+      (r: StudentAttendanceRecord) =>
+        !resolvedGenderScope || normalizeStudentGender(r.gender, 'male') === resolvedGenderScope
+    )
+    .map((r: StudentAttendanceRecord) => ({
+      studentUid: r.studentUid || r.studentId || r.rollNumber,
+      rollNumber: r.rollNumber,
+      studentName: r.studentName,
+      status: (r.status === 'absent' ? 'absent' : 'present') as AttendanceEntryStatus,
+    }));
+
+  const isConfirmed = scopedTrack
+    ? scopedTrack.finalized
+    : Boolean(session.finalized || combined.hasAnyTrackFinalized);
+  const confirmedAt = scopedTrack
+    ? scopedTrack.finalizedAt
+    : session.finalizedAt || combined.boys.finalizedAt || combined.girls.finalizedAt || null;
+  const repName = scopedTrack
+    ? scopedTrack.repName || session.recordedByName
+    : combined.authorityLabel || session.recordedByName;
 
   const pages = await generatePaginatedAttendanceImages({
     attendanceRecordId: session.id,
@@ -476,9 +526,11 @@ export async function generateAttendanceRosterImage(
     teacherName: session.teacherName,
     room: session.room,
     displayTime: session.displayTime || session.startTime,
-    crName: session.recordedByName,
-    isConfirmedByCR: Boolean(session.finalized),
-    confirmedAt: session.finalizedAt || null,
+    crName: repName,
+    representativeMode: options?.representativeMode,
+    genderScope: resolvedGenderScope,
+    isConfirmedByCR: isConfirmed,
+    confirmedAt,
     entries,
   });
 
@@ -503,9 +555,10 @@ export function triggerAttendanceImagesDownload(images: ReadonlyArray<GeneratedA
  * Backward-compatible single download helper.
  */
 export async function downloadAttendanceImage(
-  session: AttendanceSession
+  session: AttendanceSession,
+  options?: { representativeMode?: RepresentativeRoleType; genderScope?: StudentGender }
 ): Promise<GeneratedAttendanceImage> {
-  const result = await generateAttendanceRosterImage(session);
+  const result = await generateAttendanceRosterImage(session, options);
   triggerAttendanceImagesDownload([result]);
   return result;
 }
@@ -605,28 +658,62 @@ export async function executeWhatsAppReportShare(params: {
 }
 
 /**
- * Backward-compatible wrapper for existing CR quick-share callers.
+ * Backward-compatible wrapper for existing CR/GR quick-share callers.
  */
 export async function shareAttendanceOnWhatsApp(
   session: AttendanceSession,
-  teacherWhatsAppNumber?: string
+  teacherWhatsAppNumber?: string,
+  options?: { representativeMode?: RepresentativeRoleType; genderScope?: StudentGender }
 ): Promise<{
   success: boolean;
   method: AttendanceShareMethod;
   message: string;
 }> {
-  const imgResult = await generateAttendanceRosterImage(session);
+  const hasExplicitScope = Boolean(options?.genderScope || options?.representativeMode);
+  const scopeIsGR =
+    options?.representativeMode === 'gr' || options?.genderScope === 'female';
+  const resolvedGenderScope: StudentGender | undefined = hasExplicitScope
+    ? options?.genderScope || (scopeIsGR ? 'female' : 'male')
+    : undefined;
+  const combined = computeCombinedSectionAttendanceSummary({ session });
+  const scopedTrack =
+    resolvedGenderScope === 'female'
+      ? combined.girls
+      : resolvedGenderScope === 'male'
+        ? combined.boys
+        : null;
+
+  const imgResult = await generateAttendanceRosterImage(session, options);
+  const trackLabel =
+    resolvedGenderScope === 'female'
+      ? 'Girls Track (GR)'
+      : resolvedGenderScope === 'male'
+        ? 'Boys Track (CR)'
+        : 'Combined Section';
+  const totalCount = scopedTrack ? scopedTrack.enrolled : combined.combinedEnrolled || session.totalEnrolled;
+  const presentCount = scopedTrack ? scopedTrack.present : combined.combinedPresent || session.presentCount;
+  const absentCount = scopedTrack ? scopedTrack.absent : combined.combinedAbsent || session.absentCount;
+  const repLabel = scopedTrack
+    ? `${scopedTrack.repName || session.recordedByName || (scopeIsGR ? 'Girl Representative' : 'Class Representative')} (${scopeIsGR ? 'GR' : 'CR'})`
+    : combined.authorityLabel || session.recordedByName || 'Class Representative';
+  const isConfirmed = scopedTrack ? scopedTrack.finalized : Boolean(session.finalized);
+  const statusLine = scopedTrack
+    ? isConfirmed
+      ? `Official ${resolvedGenderScope === 'female' ? 'Girls' : 'Boys'} Attendance Confirmed by ${scopeIsGR ? 'GR' : 'CR'}`
+      : `Pending ${scopeIsGR ? 'GR' : 'CR'} Confirmation`
+    : combined.statusLabel;
+
   const messageText = `Assalam-o-Alaikum ${session.teacherName || 'Sir/Madam'},
 
-Please find attached the class attendance report:
+Please find attached the class attendance report (${trackLabel}):
 Class / Section: ${session.classId}
 Subject: ${session.subjectName || 'Course Session'}
 Date: ${session.displayDate || session.date}
-Total Students: ${session.totalEnrolled}
-Present: ${session.presentCount}
-Absent: ${session.absentCount}
-Marked By: ${session.recordedByName || 'Class Representative'}
-Status: ${session.finalized ? 'Official Attendance Confirmed by CR' : 'Pending CR Confirmation'}
+Total Students: ${totalCount}
+Present: ${presentCount}
+Absent: ${absentCount}
+Marked By: ${repLabel}
+Status: ${statusLine}
 
 — AWKUM ClassHub`;
 

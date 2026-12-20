@@ -1,16 +1,25 @@
-import { db } from './firebase';
+import { auth, db } from './firebase';
 import {
   doc,
   setDoc,
   getDoc,
+  getDocFromServer,
   deleteDoc,
   collection,
   query,
   where,
+  limit,
   getDocs,
+  getDocsFromServer,
   onSnapshot,
   serverTimestamp,
 } from 'firebase/firestore';
+import { createSharedSubscription, waitForFirebaseAuthReady } from './firestoreSharedCache';
+import {
+  isSnapshotFromCache,
+  recordListenerStart,
+  recordOneShotRead,
+} from './clientFirestoreMetrics';
 import { recordAuditLog } from './authService';
 import {
   RecurringSchedule,
@@ -34,6 +43,9 @@ export interface ScheduleHistoryRecord {
   id: string;
   scheduleId: string;
   classId: string;
+  assignedClass?: string;
+  sectionId?: string;
+  semester?: string;
   version: number;
   startDate: string;
   endDate: string;
@@ -42,10 +54,107 @@ export interface ScheduleHistoryRecord {
     uid: string;
     email: string;
     name: string;
+    role?: 'cr' | 'gr';
   };
   items: RecurringScheduleEntry[];
   activeDays: WeekdayCode[];
   totalClasses: number;
+}
+
+export interface ScheduleSubjectFacultyLike {
+  id: string;
+  name: string;
+  code?: string;
+  assignedTeacher?: string | null;
+  teacherName?: string | null;
+  teacherUid?: string | null;
+  teacherEmail?: string | null;
+  status?: string | null;
+}
+
+/**
+ * Synchronizes recurring timetable entries with live curriculum subject faculty metadata
+ * so previously saved slots never stay stuck on "No Faculty Assigned" once a teacher is assigned.
+ */
+export function enrichScheduleEntriesWithSubjects(
+  items: RecurringScheduleEntry[] | null | undefined,
+  subjects: ScheduleSubjectFacultyLike[] | null | undefined
+): { items: RecurringScheduleEntry[]; updatedCount: number } {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { items: [], updatedCount: 0 };
+  }
+  if (!Array.isArray(subjects) || subjects.length === 0) {
+    return { items: items.map((it) => ({ ...it })), updatedCount: 0 };
+  }
+
+  const byId = new Map<string, ScheduleSubjectFacultyLike>();
+  const byCode = new Map<string, ScheduleSubjectFacultyLike>();
+  const byName = new Map<string, ScheduleSubjectFacultyLike>();
+
+  const norm = (val?: string | null) => String(val || '').trim().toLowerCase();
+
+  for (const subj of subjects) {
+    if (!subj || !subj.id) continue;
+    byId.set(subj.id, subj);
+    const codeKey = norm(subj.code);
+    if (codeKey && !byCode.has(codeKey)) byCode.set(codeKey, subj);
+    const nameKey = norm(subj.name);
+    if (nameKey && !byName.has(nameKey)) byName.set(nameKey, subj);
+  }
+
+  let updatedCount = 0;
+  const enriched = items.map((entry) => {
+    const matched =
+      (entry.subjectId && byId.get(entry.subjectId)) ||
+      (norm(entry.subjectCode || entry.code) && byCode.get(norm(entry.subjectCode || entry.code))) ||
+      (norm(entry.subjectName) && byName.get(norm(entry.subjectName))) ||
+      null;
+
+    if (!matched) {
+      return { ...entry };
+    }
+
+    const isUnassignedStatus = norm(matched.status) === 'unassigned';
+    const nextTeacherName = !isUnassignedStatus
+      ? String(matched.assignedTeacher || matched.teacherName || '').trim() || undefined
+      : undefined;
+    const nextTeacherUid = nextTeacherName
+      ? String(matched.teacherUid || '').trim() || undefined
+      : undefined;
+    const nextTeacherEmail = nextTeacherName
+      ? String(matched.teacherEmail || '').trim() || undefined
+      : undefined;
+
+    const nextSubjectName = matched.name?.trim() || entry.subjectName;
+    const nextSubjectCode = matched.code?.trim() || entry.subjectCode;
+
+    const currTeacherName = String(entry.teacherName || '').trim() || undefined;
+    const currTeacherUid = String(entry.teacherUid || '').trim() || undefined;
+    const currTeacherEmail = String(entry.teacherEmail || '').trim() || undefined;
+
+    const changed =
+      nextTeacherName !== currTeacherName ||
+      nextTeacherUid !== currTeacherUid ||
+      nextTeacherEmail !== currTeacherEmail ||
+      (nextSubjectCode && nextSubjectCode !== entry.subjectCode);
+
+    if (!changed) {
+      return { ...entry };
+    }
+
+    updatedCount += 1;
+    return {
+      ...entry,
+      subjectId: matched.id || entry.subjectId,
+      subjectName: nextSubjectName,
+      subjectCode: nextSubjectCode,
+      teacherName: nextTeacherName,
+      teacherUid: nextTeacherUid,
+      teacherEmail: nextTeacherEmail,
+    };
+  });
+
+  return { items: enriched, updatedCount };
 }
 
 export interface DeleteScheduleEntriesResult {
@@ -229,19 +338,88 @@ export function subscribeToPublishedSchedule(
   onUpdate: (schedule: RecurringSchedule | null) => void
 ): () => void {
   const cleanId = cleanClassId(classId);
-  const docRef = doc(db, 'schedules', `schedule_${cleanId}`);
+  if (!db || !cleanId) {
+    onUpdate(null);
+    return () => {};
+  }
 
-  try {
-    const unsubscribe = onSnapshot(
-      docRef,
-      (snapshot) => {
+  return createSharedSubscription<RecurringSchedule | null>(
+    `schedule:published:${cleanId}`,
+    (emit) => {
+      try {
+        const tracker = recordListenerStart({
+          collection: 'schedules',
+          label: 'published_schedule_doc',
+          source: 'scheduleService.subscribeToPublishedSchedule',
+        });
+        const docRef = doc(db, 'schedules', `schedule_${cleanId}`);
+        const unsub = onSnapshot(
+          docRef,
+          (snapshot) => {
+            tracker.recordSnapshot(snapshot.exists() ? 1 : 0, isSnapshotFromCache(snapshot));
+            if (snapshot.exists()) {
+              const data = snapshot.data();
+              if (data.status === 'published' && Array.isArray(data.items)) {
+                const normalizedItems = normalizeScheduleEntries(data.items);
+                const schedule: RecurringSchedule = {
+                  id: snapshot.id,
+                  classId: data.classId || classId,
+                  assignedClass: data.assignedClass || data.classId || classId,
+                  sectionId: data.sectionId || undefined,
+                  semester: data.semester || 'Fall 2026',
+                  startDate: data.startDate || '2026-09-01',
+                  endDate: data.endDate || '2027-01-31',
+                  status: 'published',
+                  publishedVersion: data.publishedVersion || 1,
+                  publishedAt: data.publishedAt || new Date().toISOString(),
+                  publishedBy: data.publishedBy || undefined,
+                  items: normalizedItems,
+                  activeDays: extractActiveWeekdays(normalizedItems),
+                  notes: data.notes || '',
+                  createdAt: data.createdAt || new Date().toISOString(),
+                  updatedAt: data.updatedAt || new Date().toISOString(),
+                };
+                emit(schedule);
+                return;
+              }
+            }
+            emit(null);
+          },
+          (error) => {
+            console.info('[Schedule Service] Real-time subscription notice:', error.message);
+            if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+              emit(null);
+            }
+          }
+        );
+
+        return () => {
+          unsub();
+          tracker.recordEnd();
+        };
+      } catch (err) {
+        console.info('[Schedule Service] Subscription init notice:', err);
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          emit(null);
+        }
+        return () => {};
+      }
+    },
+    onUpdate,
+    {
+      fetchOnce: async () => {
+        await waitForFirebaseAuthReady(auth);
+        const docRef = doc(db, 'schedules', `schedule_${cleanId}`);
+        const snapshot = await getDoc(docRef);
         if (snapshot.exists()) {
           const data = snapshot.data();
           if (data.status === 'published' && Array.isArray(data.items)) {
             const normalizedItems = normalizeScheduleEntries(data.items);
-            const schedule: RecurringSchedule = {
+            return {
               id: snapshot.id,
               classId: data.classId || classId,
+              assignedClass: data.assignedClass || data.classId || classId,
+              sectionId: data.sectionId || undefined,
               semester: data.semester || 'Fall 2026',
               startDate: data.startDate || '2026-09-01',
               endDate: data.endDate || '2027-01-31',
@@ -254,92 +432,626 @@ export function subscribeToPublishedSchedule(
               notes: data.notes || '',
               createdAt: data.createdAt || new Date().toISOString(),
               updatedAt: data.updatedAt || new Date().toISOString(),
-            };
-            onUpdate(schedule);
-            return;
+            } as RecurringSchedule;
           }
         }
-        onUpdate(null);
+        return null;
       },
-      (error) => {
-        console.info('[Schedule Service] Real-time subscription notice:', error.message);
-        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-          onUpdate(null);
-        }
-      }
-    );
-
-    return unsubscribe;
-  } catch (err) {
-    console.info('[Schedule Service] Subscription init notice:', err);
-    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-      onUpdate(null);
+      metrics: {
+        collection: 'schedules',
+        label: 'published_schedule_doc',
+        source: 'scheduleService.subscribeToPublishedSchedule',
+      },
     }
-    return () => {};
-  }
+  );
 }
 
 /**
- * Subscribes in real time to date-specific overrides (cancellations and reschedules) for a class
+ * Subscribes in real time to date-specific overrides (cancellations and reschedules) for a class.
+ * Deduplicated via createSharedSubscription and bounded to 100 overrides.
  */
 export function subscribeToScheduleOverrides(
   classId: string,
   onUpdate: (overrides: ScheduleOverrideItem[]) => void
 ): () => void {
-  try {
-    const colRef = collection(db, 'scheduleOverrides');
-    const q = query(colRef, where('classId', '==', classId));
-
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const overrides: ScheduleOverrideItem[] = [];
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data();
-          overrides.push({
-            id: docSnap.id,
-            classId: data.classId,
-            date: data.date,
-            entryId: data.entryId,
-            type: data.type,
-            rescheduledStartTime: data.rescheduledStartTime,
-            rescheduledEndTime: data.rescheduledEndTime,
-            rescheduledRoom: data.rescheduledRoom,
-            rescheduledTeacher: data.rescheduledTeacher,
-            reason: data.reason,
-            cancellationReason: data.cancellationReason ?? data.reason ?? null,
-            cancellationNote: data.cancellationNote ?? null,
-            cancelledByUid: data.cancelledByUid,
-            cancelledByName: data.cancelledByName,
-            cancelledAt: data.cancelledAt,
-            restoredAt: data.restoredAt ?? null,
-            restoredByName: data.restoredByName ?? null,
-            exceptionId: data.exceptionId || docSnap.id,
-            sectionId: data.sectionId,
-            academicClassId: data.academicClassId,
-            subjectId: data.subjectId,
-            createdAt: data.createdAt || new Date().toISOString(),
-            createdBy: data.createdBy,
-          });
-        });
-        onUpdate(overrides);
-      },
-      (err) => {
-        console.info('[Schedule Service] Overrides listener notice:', err.message);
-        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-          onUpdate([]);
-        }
-      }
-    );
-
-    return unsubscribe;
-  } catch (err) {
-    console.info('[Schedule Service] Overrides subscription init notice:', err);
-    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-      onUpdate([]);
-    }
+  const trimmedClass = String(classId || '').trim();
+  if (!db || !trimmedClass) {
+    onUpdate([]);
     return () => {};
   }
+
+  return createSharedSubscription<ScheduleOverrideItem[]>(
+    `scheduleOverrides:${trimmedClass.toLowerCase()}`,
+    (emit) => {
+      try {
+        const tracker = recordListenerStart({
+          collection: 'scheduleOverrides',
+          label: 'schedule_overrides_by_class',
+          source: 'scheduleService.subscribeToScheduleOverrides',
+        });
+        const colRef = collection(db, 'scheduleOverrides');
+        const q = query(colRef, where('classId', '==', trimmedClass), limit(100));
+
+        const unsub = onSnapshot(
+          q,
+          (snapshot) => {
+            tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+            const overrides: ScheduleOverrideItem[] = [];
+            snapshot.forEach((docSnap) => {
+              const data = docSnap.data();
+              overrides.push({
+                id: docSnap.id,
+                classId: data.classId,
+                date: data.date,
+                entryId: data.entryId,
+                type: data.type,
+                rescheduledStartTime: data.rescheduledStartTime,
+                rescheduledEndTime: data.rescheduledEndTime,
+                rescheduledRoom: data.rescheduledRoom,
+                rescheduledTeacher: data.rescheduledTeacher,
+                reason: data.reason,
+                cancellationReason: data.cancellationReason ?? data.reason ?? null,
+                cancellationNote: data.cancellationNote ?? null,
+                cancelledByUid: data.cancelledByUid,
+                cancelledByName: data.cancelledByName,
+                cancelledAt: data.cancelledAt,
+                restoredAt: data.restoredAt ?? null,
+                restoredByName: data.restoredByName ?? null,
+                exceptionId: data.exceptionId || docSnap.id,
+                sectionId: data.sectionId,
+                academicClassId: data.academicClassId,
+                subjectId: data.subjectId,
+                createdAt: data.createdAt || new Date().toISOString(),
+                createdBy: data.createdBy,
+              });
+            });
+            emit(overrides);
+          },
+          (err) => {
+            console.info('[Schedule Service] Overrides listener notice:', err.message);
+            if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+              emit([]);
+            }
+          }
+        );
+
+        return () => {
+          unsub();
+          tracker.recordEnd();
+        };
+      } catch (err) {
+        console.info('[Schedule Service] Overrides subscription init notice:', err);
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          emit([]);
+        }
+        return () => {};
+      }
+    },
+    onUpdate,
+    {
+      metrics: {
+        collection: 'scheduleOverrides',
+        label: 'schedule_overrides_by_class',
+        source: 'scheduleService.subscribeToScheduleOverrides',
+      },
+    }
+  );
+}
+
+export type ScheduleValidationFailureReason =
+  | 'missing'
+  | 'draft'
+  | 'invalid'
+  | 'class_mismatch';
+
+export interface ValidatePublishedScheduleResult {
+  valid: boolean;
+  schedule: RecurringSchedule | null;
+  reason?: ScheduleValidationFailureReason;
+}
+
+/**
+ * Validates and normalizes a Firestore `schedules/schedule_*` document before applying
+ * it to the Student Portal. Rejects drafts, malformed records, or wrong-class documents.
+ */
+export function validateAndNormalizePublishedSchedule(
+  rawDoc: {
+    exists: boolean;
+    id: string;
+    data: Record<string, any> | undefined | null;
+  },
+  expectedClassId: string
+): ValidatePublishedScheduleResult {
+  if (!rawDoc.exists || !rawDoc.data || typeof rawDoc.data !== 'object') {
+    return { valid: false, schedule: null, reason: 'missing' };
+  }
+
+  const data = rawDoc.data;
+  const rawStatus = String(data.status || '').trim().toLowerCase();
+  if (rawStatus === 'draft') {
+    return { valid: false, schedule: null, reason: 'draft' };
+  }
+  if (rawStatus !== 'published' || !Array.isArray(data.items)) {
+    return { valid: false, schedule: null, reason: 'invalid' };
+  }
+
+  if (data.classId && expectedClassId) {
+    if (cleanClassId(String(data.classId)) !== cleanClassId(expectedClassId)) {
+      return { valid: false, schedule: null, reason: 'class_mismatch' };
+    }
+  }
+
+  const validRawItems = data.items.filter(
+    (entry: any) =>
+      entry &&
+      typeof entry === 'object' &&
+      typeof entry.subjectName === 'string' &&
+      entry.subjectName.trim().length > 0 &&
+      typeof entry.startTime === 'string' &&
+      typeof entry.endTime === 'string'
+  );
+
+  if (data.items.length > 0 && validRawItems.length === 0) {
+    return { valid: false, schedule: null, reason: 'invalid' };
+  }
+
+  const normalizedItems = normalizeScheduleEntries(validRawItems);
+  const rawVersion = Number(data.publishedVersion);
+  const publishedVersion =
+    Number.isFinite(rawVersion) && rawVersion > 0 ? Math.floor(rawVersion) : 1;
+
+  const schedule: RecurringSchedule = {
+    id: rawDoc.id,
+    classId: String(data.classId || expectedClassId),
+    semester: String(data.semester || 'Fall 2026'),
+    startDate: String(data.startDate || '2026-09-01'),
+    endDate: String(data.endDate || '2027-01-31'),
+    status: 'published',
+    publishedVersion,
+    publishedAt: String(data.publishedAt || data.updatedAt || ''),
+    publishedBy: data.publishedBy || undefined,
+    items: normalizedItems,
+    activeDays: extractActiveWeekdays(normalizedItems),
+    notes: String(data.notes || ''),
+    createdAt: String(data.createdAt || data.publishedAt || ''),
+    updatedAt: String(data.updatedAt || data.publishedAt || ''),
+  };
+
+  return { valid: true, schedule };
+}
+
+export function buildScheduleContentSignature(schedule: RecurringSchedule | null | undefined): string {
+  if (!schedule) return 'none';
+  const sortedItems = normalizeScheduleEntries(schedule.items)
+    .map((it) => ({
+      id: it.id,
+      subjectId: it.subjectId,
+      subjectName: it.subjectName,
+      day: it.day,
+      startTime: it.startTime,
+      endTime: it.endTime,
+      room: it.room || '',
+      teacherName: it.teacherName || '',
+    }))
+    .sort((a, b) => `${a.day}|${a.startTime}|${a.id}`.localeCompare(`${b.day}|${b.startTime}|${b.id}`));
+
+  return JSON.stringify({
+    classId: cleanClassId(schedule.classId || ''),
+    semester: schedule.semester || '',
+    startDate: schedule.startDate || '',
+    endDate: schedule.endDate || '',
+    notes: schedule.notes || '',
+    items: sortedItems,
+  });
+}
+
+export interface EvaluateScheduleUpdateResult {
+  status:
+    | 'applied'
+    | 'up_to_date'
+    | 'ignored_draft'
+    | 'ignored_invalid'
+    | 'no_published_schedule';
+  changed: boolean;
+  schedule: RecurringSchedule | null;
+  message: string;
+}
+
+/**
+ * Compares a newly fetched published schedule against the currently displayed schedule.
+ * Atomically approves replacement ONLY when the fetched schedule is valid, published,
+ * and newer (higher `publishedVersion`, or newer timestamp with changed content on matching version).
+ * Never downgrades or wipes an existing valid schedule.
+ */
+export function evaluatePublishedScheduleUpdate(
+  current: RecurringSchedule | null,
+  validation: ValidatePublishedScheduleResult
+): EvaluateScheduleUpdateResult {
+  if (!validation.valid || !validation.schedule) {
+    if (validation.reason === 'draft') {
+      return {
+        status: 'ignored_draft',
+        changed: false,
+        schedule: current,
+        message: 'Draft schedule ignored. Keeping your published timetable.',
+      };
+    }
+    if (validation.reason === 'invalid' || validation.reason === 'class_mismatch') {
+      return {
+        status: 'ignored_invalid',
+        changed: false,
+        schedule: current,
+        message: 'Received invalid schedule data. Kept your existing timetable.',
+      };
+    }
+    if (current) {
+      return {
+        status: 'up_to_date',
+        changed: false,
+        schedule: current,
+        message: 'Already up to date',
+      };
+    }
+    return {
+      status: 'no_published_schedule',
+      changed: false,
+      schedule: null,
+      message: 'No published timetable found yet for your class.',
+    };
+  }
+
+  const fetched = validation.schedule;
+  if (!current) {
+    return {
+      status: 'applied',
+      changed: true,
+      schedule: fetched,
+      message: `New schedule published and applied (v${fetched.publishedVersion})`,
+    };
+  }
+
+  const currentVer = Number(current.publishedVersion || 1);
+  const fetchedVer = Number(fetched.publishedVersion || 1);
+
+  if (fetchedVer > currentVer) {
+    return {
+      status: 'applied',
+      changed: true,
+      schedule: fetched,
+      message: `New schedule published and applied (v${fetchedVer})`,
+    };
+  }
+
+  if (fetchedVer < currentVer) {
+    return {
+      status: 'up_to_date',
+      changed: false,
+      schedule: current,
+      message: 'Already up to date',
+    };
+  }
+
+  // Same version number: verify whether structural content changed with a >= timestamp
+  const currentSig = buildScheduleContentSignature(current);
+  const fetchedSig = buildScheduleContentSignature(fetched);
+  const currentTs = Date.parse(current.updatedAt || current.publishedAt || '') || 0;
+  const fetchedTs = Date.parse(fetched.updatedAt || fetched.publishedAt || '') || 0;
+
+  if (fetchedSig !== currentSig && (fetchedTs === 0 || currentTs === 0 || fetchedTs >= currentTs)) {
+    return {
+      status: 'applied',
+      changed: true,
+      schedule: fetched,
+      message: `New schedule published and applied (v${fetchedVer})`,
+    };
+  }
+
+  return {
+    status: 'up_to_date',
+    changed: false,
+    schedule: current,
+    message: 'Already up to date',
+  };
+}
+
+export interface FetchPublishedScheduleOnceParams {
+  classId: string;
+  uid?: string;
+  mode: 'initial' | 'manual';
+  currentSchedule?: RecurringSchedule | null;
+  includeOverridesOnManual?: boolean;
+  isCancelled?: () => boolean;
+  isOnline?: () => boolean;
+  fetchScheduleDoc?: (classId: string, mode: 'initial' | 'manual') => Promise<{
+    exists: boolean;
+    id: string;
+    data: Record<string, any> | null;
+    fromCache: boolean;
+  }>;
+  fetchOverridesDocs?: (classId: string) => Promise<{
+    overrides: ScheduleOverrideItem[];
+    fromCache: boolean;
+  }>;
+}
+
+export interface FetchPublishedScheduleOnceResult {
+  ok: boolean;
+  outcome:
+    | 'applied'
+    | 'up_to_date'
+    | 'ignored_draft'
+    | 'ignored_invalid'
+    | 'no_published_schedule'
+    | 'offline'
+    | 'error'
+    | 'cancelled';
+  changed: boolean;
+  schedule: RecurringSchedule | null;
+  overrides?: ScheduleOverrideItem[];
+  fromCache: boolean;
+  checkedAtMs: number;
+  deduplicated: boolean;
+  preservedExisting: boolean;
+  message: string;
+  error?: string;
+}
+
+let activeScheduleSessionEpoch = 1;
+const inFlightScheduleFetches = new Map<string, Promise<FetchPublishedScheduleOnceResult>>();
+
+export function clearInFlightScheduleFetches(): void {
+  activeScheduleSessionEpoch += 1;
+  inFlightScheduleFetches.clear();
+}
+
+export function getActiveInFlightScheduleFetchCount(): number {
+  return inFlightScheduleFetches.size;
+}
+
+async function defaultFetchScheduleDoc(
+  classId: string,
+  mode: 'initial' | 'manual'
+): Promise<{
+  exists: boolean;
+  id: string;
+  data: Record<string, any> | null;
+  fromCache: boolean;
+}> {
+  if (!db) {
+    throw new Error('Firestore database client is not initialized.');
+  }
+  const cleanId = cleanClassId(classId);
+  const docRef = doc(db, 'schedules', `schedule_${cleanId}`);
+  const snap =
+    mode === 'manual'
+      ? await getDocFromServer(docRef)
+      : await getDocFromServer(docRef).catch(() => getDoc(docRef));
+
+  return {
+    exists: snap.exists(),
+    id: snap.id,
+    data: snap.exists() ? (snap.data() as Record<string, any>) : null,
+    fromCache: isSnapshotFromCache(snap),
+  };
+}
+
+async function defaultFetchOverridesDocs(classId: string): Promise<{
+  overrides: ScheduleOverrideItem[];
+  fromCache: boolean;
+}> {
+  if (!db) return { overrides: [], fromCache: false };
+  const trimmedClass = String(classId || '').trim();
+  const q = query(collection(db, 'scheduleOverrides'), where('classId', '==', trimmedClass), limit(100));
+  const snap = await getDocsFromServer(q);
+  const overrides: ScheduleOverrideItem[] = [];
+  snap.forEach((docSnap) => {
+    const data = docSnap.data();
+    overrides.push({
+      id: docSnap.id,
+      classId: data.classId,
+      date: data.date,
+      entryId: data.entryId,
+      type: data.type,
+      rescheduledStartTime: data.rescheduledStartTime,
+      rescheduledEndTime: data.rescheduledEndTime,
+      rescheduledRoom: data.rescheduledRoom,
+      rescheduledTeacher: data.rescheduledTeacher,
+      reason: data.reason,
+      cancellationReason: data.cancellationReason ?? data.reason ?? null,
+      cancellationNote: data.cancellationNote ?? null,
+      cancelledByUid: data.cancelledByUid,
+      cancelledByName: data.cancelledByName,
+      cancelledAt: data.cancelledAt,
+      restoredAt: data.restoredAt ?? null,
+      restoredByName: data.restoredByName ?? null,
+      exceptionId: data.exceptionId || docSnap.id,
+      sectionId: data.sectionId,
+      academicClassId: data.academicClassId,
+      subjectId: data.subjectId,
+      createdAt: data.createdAt || new Date().toISOString(),
+      createdBy: data.createdBy,
+    });
+  });
+  return {
+    overrides,
+    fromCache: isSnapshotFromCache(snap),
+  };
+}
+
+/**
+ * Performs a bounded, server-backed one-shot check for a class's published schedule,
+ * validating schema/status/class and comparing `publishedVersion` before applying updates.
+ */
+export async function fetchPublishedScheduleOnce(
+  params: FetchPublishedScheduleOnceParams
+): Promise<FetchPublishedScheduleOnceResult> {
+  const cleanId = cleanClassId(params.classId || '');
+  const cleanUid = String(params.uid || '').trim();
+  const currentSchedule = params.currentSchedule ?? null;
+
+  if (!cleanId) {
+    return {
+      ok: false,
+      outcome: 'error',
+      changed: false,
+      schedule: currentSchedule,
+      fromCache: false,
+      checkedAtMs: Date.now(),
+      deduplicated: false,
+      preservedExisting: true,
+      message: 'Class assignment is not ready yet.',
+      error: 'Missing classId.',
+    };
+  }
+
+  const online = params.isOnline
+    ? params.isOnline()
+    : typeof navigator === 'undefined' || navigator.onLine !== false;
+
+  if (!online) {
+    return {
+      ok: false,
+      outcome: 'offline',
+      changed: false,
+      schedule: currentSchedule,
+      fromCache: true,
+      checkedAtMs: Date.now(),
+      deduplicated: false,
+      preservedExisting: true,
+      message: 'You are offline. Showing your last saved schedule.',
+      error: 'Device is offline.',
+    };
+  }
+
+  const requestKey = `${cleanUid || 'anon'}::${cleanId}::${params.mode}`;
+  const existingPromise = inFlightScheduleFetches.get(requestKey);
+  if (existingPromise) {
+    const shared = await existingPromise;
+    if (params.isCancelled?.()) {
+      return {
+        ...shared,
+        ok: false,
+        outcome: 'cancelled',
+        deduplicated: true,
+        preservedExisting: true,
+      };
+    }
+    return {
+      ...shared,
+      deduplicated: true,
+    };
+  }
+
+  const capturedEpoch = activeScheduleSessionEpoch;
+  let runnerPromise: Promise<FetchPublishedScheduleOnceResult> | undefined;
+  runnerPromise = (async () => {
+    const startedAt = Date.now();
+    try {
+      const fetchDoc = params.fetchScheduleDoc || defaultFetchScheduleDoc;
+      const rawDoc = await fetchDoc(params.classId, params.mode);
+      const finishedAt = Date.now();
+
+      recordOneShotRead({
+        collection: 'schedules',
+        label: 'published_schedule_doc',
+        source: 'scheduleService.fetchPublishedScheduleOnce',
+        operation: 'getDoc',
+        docCount: rawDoc.exists ? 1 : 0,
+        fromCache: rawDoc.fromCache,
+        durationMs: finishedAt - startedAt,
+        fetchMode: params.mode,
+      });
+
+      if (capturedEpoch !== activeScheduleSessionEpoch || params.isCancelled?.()) {
+        return {
+          ok: false,
+          outcome: 'cancelled',
+          changed: false,
+          schedule: currentSchedule,
+          fromCache: rawDoc.fromCache,
+          checkedAtMs: finishedAt,
+          deduplicated: false,
+          preservedExisting: true,
+          message: 'Schedule check cancelled after navigation or account switch.',
+        };
+      }
+
+      const validation = validateAndNormalizePublishedSchedule(rawDoc, params.classId);
+      const evaluation = evaluatePublishedScheduleUpdate(currentSchedule, validation);
+
+      // Optionally also refresh bounded overrides on manual check
+      let refreshedOverrides: ScheduleOverrideItem[] | undefined;
+      if (params.includeOverridesOnManual && params.mode === 'manual') {
+        try {
+          const ovFetcher = params.fetchOverridesDocs || defaultFetchOverridesDocs;
+          const ovStartedAt = Date.now();
+          const ovRes = await ovFetcher(params.classId);
+          recordOneShotRead({
+            collection: 'scheduleOverrides',
+            label: 'schedule_overrides_by_class',
+            source: 'scheduleService.fetchPublishedScheduleOnce',
+            operation: 'getDocs',
+            docCount: ovRes.overrides.length,
+            fromCache: ovRes.fromCache,
+            durationMs: Date.now() - ovStartedAt,
+            fetchMode: 'manual',
+          });
+          refreshedOverrides = ovRes.overrides;
+        } catch {
+          // Non-fatal: keep existing overrides if override refresh fails
+        }
+      }
+
+      return {
+        ok: true,
+        outcome: evaluation.status,
+        changed: evaluation.changed,
+        schedule: evaluation.schedule,
+        overrides: refreshedOverrides,
+        fromCache: rawDoc.fromCache,
+        checkedAtMs: finishedAt,
+        deduplicated: false,
+        preservedExisting: !evaluation.changed,
+        message: evaluation.message,
+      };
+    } catch (err: any) {
+      const failedAt = Date.now();
+      if (capturedEpoch !== activeScheduleSessionEpoch || params.isCancelled?.()) {
+        return {
+          ok: false,
+          outcome: 'cancelled',
+          changed: false,
+          schedule: currentSchedule,
+          fromCache: false,
+          checkedAtMs: failedAt,
+          deduplicated: false,
+          preservedExisting: true,
+          message: 'Schedule check cancelled.',
+        };
+      }
+      const friendly =
+        'Unable to reach server for schedule updates. Showing your existing timetable.';
+      return {
+        ok: false,
+        outcome: 'error',
+        changed: false,
+        schedule: currentSchedule,
+        fromCache: false,
+        checkedAtMs: failedAt,
+        deduplicated: false,
+        preservedExisting: true,
+        message: friendly,
+        error: err?.message || friendly,
+      };
+    } finally {
+      if (runnerPromise && inFlightScheduleFetches.get(requestKey) === runnerPromise) {
+        inFlightScheduleFetches.delete(requestKey);
+      }
+    }
+  })();
+
+  inFlightScheduleFetches.set(requestKey, runnerPromise);
+  return runnerPromise;
 }
 
 /**
@@ -350,28 +1062,15 @@ export async function getPublishedSchedule(classId: string): Promise<RecurringSc
   try {
     const docRef = doc(db, 'schedules', `schedule_${cleanId}`);
     const snap = await getDoc(docRef);
-    if (snap.exists()) {
-      const data = snap.data();
-      if (data.status === 'published') {
-        const normalizedItems = normalizeScheduleEntries(data.items);
-        return {
-          id: snap.id,
-          classId: data.classId || classId,
-          semester: data.semester || 'Fall 2026',
-          startDate: data.startDate || '2026-09-01',
-          endDate: data.endDate || '2027-01-31',
-          status: 'published',
-          publishedVersion: data.publishedVersion || 1,
-          publishedAt: data.publishedAt || new Date().toISOString(),
-          publishedBy: data.publishedBy || undefined,
-          items: normalizedItems,
-          activeDays: extractActiveWeekdays(normalizedItems),
-          notes: data.notes || '',
-          createdAt: data.createdAt || new Date().toISOString(),
-          updatedAt: data.updatedAt || new Date().toISOString(),
-        };
-      }
-    }
+    const validation = validateAndNormalizePublishedSchedule(
+      {
+        exists: snap.exists(),
+        id: snap.id,
+        data: snap.exists() ? (snap.data() as Record<string, any>) : null,
+      },
+      classId
+    );
+    return validation.valid ? validation.schedule : null;
   } catch (err) {
     console.info('[Schedule Service] Fetch published notice:', err);
   }
@@ -392,6 +1091,8 @@ export async function getScheduleDraft(classId: string): Promise<RecurringSchedu
       return {
         id: snap.id,
         classId: data.classId || classId,
+        assignedClass: data.assignedClass || data.classId || classId,
+        sectionId: data.sectionId || undefined,
         semester: data.semester || 'Fall 2026',
         startDate: data.startDate || '2026-09-01',
         endDate: data.endDate || '2027-01-31',
@@ -426,6 +1127,8 @@ export async function saveScheduleDraft(
     const payload = sanitizePayload({
       ...draft,
       id: docId,
+      assignedClass: draft.assignedClass || draft.classId,
+      sectionId: draft.sectionId || undefined,
       status: 'draft',
       items: normalizedItems,
       activeDays,
@@ -447,19 +1150,24 @@ export async function saveScheduleDraft(
  */
 export async function publishSchedule(
   schedule: RecurringSchedule,
-  crUser: { uid: string; email: string; name: string }
+  crUser: { uid: string; email: string; name: string; role?: 'cr' | 'gr' }
 ): Promise<{ success: boolean; version?: number; error?: string }> {
   const cleanId = cleanClassId(schedule.classId);
   const scheduleDocId = `schedule_${cleanId}`;
+  const repRoleLabel = crUser.role === 'gr' ? 'GR' : 'CR';
 
   try {
     // 1. Get current version if schedule doc exists
     let newVersion = 1;
+    let existingSectionId = schedule.sectionId;
     const currentSnap = await getDoc(doc(db, 'schedules', scheduleDocId));
     if (currentSnap.exists()) {
       const currData = currentSnap.data();
       if (currData.publishedVersion && typeof currData.publishedVersion === 'number') {
         newVersion = currData.publishedVersion + 1;
+      }
+      if (!existingSectionId && currData.sectionId) {
+        existingSectionId = currData.sectionId;
       }
     }
 
@@ -470,6 +1178,8 @@ export async function publishSchedule(
     const publishedPayload = sanitizePayload({
       id: scheduleDocId,
       classId: schedule.classId,
+      assignedClass: schedule.assignedClass || schedule.classId,
+      sectionId: existingSectionId || undefined,
       semester: schedule.semester || 'Fall 2026',
       startDate: schedule.startDate,
       endDate: schedule.endDate,
@@ -480,6 +1190,7 @@ export async function publishSchedule(
         uid: crUser.uid,
         email: crUser.email,
         name: crUser.name,
+        role: crUser.role || 'cr',
       },
       items: normalizedItems,
       activeDays,
@@ -498,6 +1209,9 @@ export async function publishSchedule(
       id: historyDocId,
       scheduleId: scheduleDocId,
       classId: schedule.classId,
+      assignedClass: schedule.assignedClass || schedule.classId,
+      sectionId: existingSectionId || undefined,
+      semester: schedule.semester || 'Fall 2026',
       version: newVersion,
       startDate: schedule.startDate,
       endDate: schedule.endDate,
@@ -506,6 +1220,7 @@ export async function publishSchedule(
         uid: crUser.uid,
         email: crUser.email,
         name: crUser.name,
+        role: crUser.role || 'cr',
       },
       items: normalizedItems,
       activeDays,
@@ -521,6 +1236,8 @@ export async function publishSchedule(
       sanitizePayload({
         id: draftDocId,
         classId: schedule.classId,
+        assignedClass: schedule.assignedClass || schedule.classId,
+        sectionId: existingSectionId || undefined,
         semester: schedule.semester || 'Fall 2026',
         status: 'published',
         publishedVersion: newVersion,
@@ -539,7 +1256,7 @@ export async function publishSchedule(
     await recordAuditLog({
       action: 'Weekly Schedule Published',
       performedBy: crUser.email,
-      details: `CR ${crUser.name} published Weekly Timetable v${newVersion} for ${schedule.classId} (${normalizedItems.length} classes across ${activeDays.length} days; Valid: ${schedule.startDate} to ${schedule.endDate})`,
+      details: `${repRoleLabel} ${crUser.name} published Weekly Timetable v${newVersion} for ${schedule.classId} (${normalizedItems.length} classes across ${activeDays.length} days; Valid: ${schedule.startDate} to ${schedule.endDate})`,
       category: 'academic',
       status: 'success',
     });
@@ -593,7 +1310,7 @@ export function buildScheduleEntriesDeletionExecutor(deps: ScheduleEntriesDeleti
   return async function executeDeleteScheduleEntries(params: {
     workingDraft: RecurringSchedule;
     entryIdsToDelete: string[];
-    crUser: { uid: string; email: string; name: string };
+    crUser: { uid: string; email: string; name: string; role?: 'cr' | 'gr' };
     reasonLabel?: string;
   }): Promise<DeleteScheduleEntriesResult> {
     const uniqueIds = Array.from(new Set(params.entryIdsToDelete.filter(Boolean)));
@@ -609,6 +1326,9 @@ export function buildScheduleEntriesDeletionExecutor(deps: ScheduleEntriesDeleti
     }
 
     const classId = params.workingDraft.classId;
+    const sectionId = params.workingDraft.sectionId;
+    const assignedClass = params.workingDraft.assignedClass || classId;
+    const repRoleLabel = params.crUser.role === 'gr' ? 'GR' : 'CR';
     const cleanId = cleanClassId(classId);
     const draftDocId = `draft_${cleanId}`;
     const scheduleDocId = `schedule_${cleanId}`;
@@ -632,10 +1352,14 @@ export function buildScheduleEntriesDeletionExecutor(deps: ScheduleEntriesDeleti
         nowIso,
       });
 
+      const resolvedSectionId = sectionId || authoritativePublished?.sectionId;
+
       const draftToPersist: RecurringSchedule = {
         ...nextDraft,
         id: draftDocId,
         classId,
+        assignedClass,
+        ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
         status: 'draft',
       };
 
@@ -648,6 +1372,8 @@ export function buildScheduleEntriesDeletionExecutor(deps: ScheduleEntriesDeleti
           ...nextPublished,
           id: scheduleDocId,
           classId,
+          assignedClass,
+          ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
           status: 'published',
           publishedBy: {
             uid: params.crUser.uid,
@@ -663,6 +1389,9 @@ export function buildScheduleEntriesDeletionExecutor(deps: ScheduleEntriesDeleti
           id: historyDocId,
           scheduleId: scheduleDocId,
           classId,
+          assignedClass,
+          ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
+          semester: publishedToPersist.semester || 'Fall 2026',
           version: newVersion,
           startDate: publishedToPersist.startDate || '2026-09-01',
           endDate: publishedToPersist.endDate || '2027-01-31',
@@ -671,6 +1400,7 @@ export function buildScheduleEntriesDeletionExecutor(deps: ScheduleEntriesDeleti
             uid: params.crUser.uid,
             email: params.crUser.email,
             name: params.crUser.name,
+            role: params.crUser.role || 'cr',
           },
           items: publishedToPersist.items,
           activeDays: publishedToPersist.activeDays || [],
@@ -697,7 +1427,7 @@ export function buildScheduleEntriesDeletionExecutor(deps: ScheduleEntriesDeleti
               ? 'Weekly Schedule Day Cleared'
               : 'Weekly Schedule Class Deleted',
           performedBy: params.crUser.email,
-          details: `CR ${params.crUser.name} permanently deleted ${removedFromDraftCount || uniqueIds.length} class entry(ies) for ${classId}${params.reasonLabel ? ` (${params.reasonLabel})` : ''}. Live student schedule synced: ${publishedChanged ? `Yes (v${newVersion})` : 'No live entries affected'}. Linked exceptions removed: ${linkedOverrides.length}.`,
+          details: `${repRoleLabel} ${params.crUser.name} permanently deleted ${removedFromDraftCount || uniqueIds.length} class entry(ies) for ${classId}${params.reasonLabel ? ` (${params.reasonLabel})` : ''}. Live student schedule synced: ${publishedChanged ? `Yes (v${newVersion})` : 'No live entries affected'}. Linked exceptions removed: ${linkedOverrides.length}.`,
           category: 'academic',
           status: 'success',
         });
@@ -707,9 +1437,12 @@ export function buildScheduleEntriesDeletionExecutor(deps: ScheduleEntriesDeleti
 
       if (publishedChanged && nextPublished) {
         triggerSectionScheduleSync({
-          ...nextPublished,
           id: scheduleDocId,
           classId,
+          semester: nextPublished.semester,
+          startDate: nextPublished.startDate,
+          endDate: nextPublished.endDate,
+          items: nextPublished.items || [],
           status: 'published',
         }).catch(() => {});
       }
@@ -817,9 +1550,11 @@ export async function saveScheduleOverride(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const docId = override.id || `${cleanClassId(override.classId)}_${override.date}_${override.entryId}`;
+    const actorRoleLabel = override.createdBy?.role === 'gr' ? 'GR' : 'CR';
     const payload = sanitizePayload({
       ...override,
       id: docId,
+      assignedClass: override.classId,
       updatedAt: new Date().toISOString(),
       serverUpdatedAt: serverTimestamp(),
     });
@@ -828,11 +1563,26 @@ export async function saveScheduleOverride(
 
     await recordAuditLog({
       action: override.type === 'cancelled' ? 'Schedule Exception: Class Cancelled' : 'Schedule Exception: Class Rescheduled',
-      performedBy: override.createdBy.email,
-      details: `CR ${override.createdBy.name} marked class ${override.entryId} on ${override.date} as ${override.type}. Reason: ${override.reason || 'None specified'}.`,
+      performedBy: override.createdBy?.email || '',
+      details: `${actorRoleLabel} ${override.createdBy?.name || 'Representative'} marked class ${override.entryId} on ${override.date} as ${override.type}. Reason: ${override.reason || 'None specified'}.`,
       category: 'academic',
       status: 'success',
     });
+
+    const isCancelled = override.type === 'cancelled' || override.type === 'cancel';
+    triggerUnifiedNotificationBroadcast({
+      category: isCancelled ? 'cancellations' : 'scheduleReminders',
+      eventType: isCancelled ? 'class_cancelled' : 'class_rescheduled',
+      title: isCancelled ? 'Class Cancelled' : 'Class Rescheduled',
+      body: isCancelled
+        ? `${override.classId} class on ${override.date} has been cancelled.${override.reason ? ` (${override.reason})` : ''}`
+        : `${override.classId} class on ${override.date} rescheduled to ${override.rescheduledStartTime || ''}–${override.rescheduledEndTime || ''}${override.rescheduledRoom ? ` (${override.rescheduledRoom})` : ''}.`,
+      url: '/#schedule',
+      eventId: `ov_${docId}_${Date.now()}`,
+      audienceRoles: ['student', 'cr', 'gr'],
+      targetClass: override.classId,
+      actionTab: 'schedule',
+    }).catch(() => {});
 
     return { success: true };
   } catch (err: any) {
@@ -846,7 +1596,8 @@ export async function saveScheduleOverride(
  */
 export async function deleteScheduleOverride(
   overrideId: string,
-  userEmail: string
+  userEmail: string,
+  classId?: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
     await deleteDoc(doc(db, 'scheduleOverrides', overrideId));
@@ -858,6 +1609,20 @@ export async function deleteScheduleOverride(
       category: 'academic',
       status: 'success',
     });
+
+    if (classId) {
+      triggerUnifiedNotificationBroadcast({
+        category: 'scheduleReminders',
+        eventType: 'class_restored',
+        title: 'Class Restored',
+        body: `Regular recurring schedule restored for ${classId}.`,
+        url: '/#schedule',
+        eventId: `ov_del_${overrideId}_${Date.now()}`,
+        audienceRoles: ['student', 'cr', 'gr'],
+        targetClass: classId,
+        actionTab: 'schedule',
+      }).catch(() => {});
+    }
 
     return { success: true };
   } catch (err: any) {
@@ -882,12 +1647,15 @@ export async function getScheduleHistory(classId: string): Promise<ScheduleHisto
         id: docSnap.id,
         scheduleId: data.scheduleId,
         classId: data.classId,
+        assignedClass: data.assignedClass || data.classId,
+        sectionId: data.sectionId || undefined,
+        semester: data.semester || 'Fall 2026',
         version: data.version || 1,
         startDate: data.startDate || '',
         endDate: data.endDate || '',
         publishedAt: data.publishedAt || '',
         publishedBy: data.publishedBy || { uid: '', email: '', name: 'System' },
-        items: data.items || [],
+        items: normalizeScheduleEntries(data.items || []),
         activeDays: data.activeDays || [],
         totalClasses: data.totalClasses || (data.items?.length || 0),
       });
@@ -908,16 +1676,19 @@ export async function getScheduleHistory(classId: string): Promise<ScheduleHisto
 export async function restoreScheduleVersion(
   classId: string,
   versionRecord: ScheduleHistoryRecord,
-  crUser: { uid: string; email: string; name: string }
-): Promise<{ success: boolean; error?: string }> {
+  crUser: { uid: string; email: string; name: string; role?: 'cr' | 'gr' }
+): Promise<{ success: boolean; version?: number; error?: string }> {
   const scheduleToRestore: RecurringSchedule = {
     id: `schedule_${cleanClassId(classId)}`,
     classId,
+    assignedClass: versionRecord.assignedClass || classId,
+    sectionId: versionRecord.sectionId,
+    semester: versionRecord.semester || 'Fall 2026',
     startDate: versionRecord.startDate,
     endDate: versionRecord.endDate,
     status: 'published',
     publishedVersion: versionRecord.version,
-    items: versionRecord.items,
+    items: normalizeScheduleEntries(versionRecord.items),
     activeDays: versionRecord.activeDays,
     notes: `Restored from version ${versionRecord.version}`,
     createdAt: new Date().toISOString(),

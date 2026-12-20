@@ -1,10 +1,9 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { lazy, startTransition, Suspense, useState, useEffect, useRef } from 'react';
 import {
   LayoutDashboard,
   Users,
   FileText,
   ClipboardList,
-  MessageSquare,
   User,
   LogOut,
   BookOpen,
@@ -17,27 +16,22 @@ import {
   Check,
   Layers,
   CalendarDays,
+  Activity,
+  Code2,
 } from 'lucide-react';
 import {
   AdminUser,
-  AnnouncementItem,
   ProfileImageMetadata,
   SubjectTeacherAssignment,
 } from '../../data/adminData';
-import { AssignmentItem, DocumentItem, NoticeItem } from '../../data/portalData';
+import { AssignmentItem, DocumentItem } from '../../data/portalData';
 import { AwkumEmblem } from '../common/AwkumLogo';
+import { OfflineBanner } from '../common/OfflineBanner';
 import { PushPermissionBanner } from '../common/PushPermissionBanner';
 import { UserAvatar } from '../common/UserAvatar';
+import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 import { TeacherDashboardView } from './TeacherDashboardView';
-import { TeacherTodaysClassesView } from './TeacherTodaysClassesView';
-import { TeacherStudentsView } from './TeacherStudentsView';
-import { TeacherDocumentsView } from './TeacherDocumentsView';
-import { TeacherAssignmentsView } from './TeacherAssignmentsView';
-import { TeacherSubmissionsView } from './TeacherSubmissionsView';
-import { TeacherProfileView } from './TeacherProfileView';
-import { TeacherQuizzesView } from './TeacherQuizzesView';
-import { JoinAnotherSubjectView } from './JoinAnotherSubjectView';
-import { CoordinationHubView } from '../common/CoordinationHubView';
+import { TeacherDesktopSidebar } from './TeacherDesktopSidebar';
 import {
   TeacherSubjectProvider,
   useTeacherSubjectContext,
@@ -47,27 +41,82 @@ import {
   formatTeacherClassSectionBadge,
 } from '../../lib/multiSubjectTeachingPolicy';
 import {
+  refreshTeacherAssignmentsCache,
+  refreshTeacherDocumentsCache,
   subscribeToTeacherAssignments,
   subscribeToTeacherDocuments,
-  subscribeToTeacherNotices,
 } from '../../lib/teacherService';
 import {
   subscribeToTeacherIncomingAlerts,
   TeacherAlertRecord,
 } from '../../lib/teacherAlertService';
 import { ClassStudentItem } from '../../data/classRosterData';
-import { subscribeToRealClassStudents } from '../../lib/attendanceService';
-import { formatSectionDisplayLabel } from '../../lib/academicStructurePolicy';
-import { AnnouncementReadGateModal } from '../common/AnnouncementReadGateModal';
 import {
-  acknowledgeAnnouncement,
-  subscribeAnnouncementAcknowledgements,
-  subscribeScopedAnnouncements,
-} from '../../lib/announcementService';
-import { getPendingPopupAnnouncements } from '../../lib/announcementPolicy';
+  AttendanceSession,
+  refreshTeacherClassRosterCache,
+  subscribeToClassAttendance,
+  subscribeToRealClassStudents,
+} from '../../lib/attendanceService';
+import { formatSectionDisplayLabel } from '../../lib/academicStructurePolicy';
 import {
   syncExistingPushSubscription,
 } from '../../lib/pwaNotificationService';
+import {
+  readInstantTeacherPortalSnapshot,
+  saveInstantTeacherPortalSnapshot,
+  readPortalNavState,
+  savePortalNavState,
+} from '../../lib/instantHydrationCache';
+
+const loadTeacherTodaysClassesView = () =>
+  import('./TeacherTodaysClassesView').then((m) => ({ default: m.TeacherTodaysClassesView }));
+const loadTeacherStudentsView = () =>
+  import('./TeacherStudentsView').then((m) => ({ default: m.TeacherStudentsView }));
+const loadTeacherDocumentsView = () =>
+  import('./TeacherDocumentsView').then((m) => ({ default: m.TeacherDocumentsView }));
+const loadTeacherAssignmentsView = () =>
+  import('./TeacherAssignmentsView').then((m) => ({ default: m.TeacherAssignmentsView }));
+const loadTeacherSubmissionsView = () =>
+  import('./TeacherSubmissionsView').then((m) => ({ default: m.TeacherSubmissionsView }));
+const loadTeacherProfileView = () =>
+  import('./TeacherProfileView').then((m) => ({ default: m.TeacherProfileView }));
+const loadJoinAnotherSubjectView = () =>
+  import('./JoinAnotherSubjectView').then((m) => ({ default: m.JoinAnotherSubjectView }));
+const loadDeveloperProfileView = () =>
+  import('../common/DeveloperProfileView').then((m) => ({
+    default: m.DeveloperProfileView,
+  }));
+
+const TeacherTodaysClassesView = lazy(loadTeacherTodaysClassesView);
+const TeacherStudentsView = lazy(loadTeacherStudentsView);
+const TeacherDocumentsView = lazy(loadTeacherDocumentsView);
+const TeacherAssignmentsView = lazy(loadTeacherAssignmentsView);
+const TeacherSubmissionsView = lazy(loadTeacherSubmissionsView);
+const TeacherProfileView = lazy(loadTeacherProfileView);
+const JoinAnotherSubjectView = lazy(loadJoinAnotherSubjectView);
+const FirestoreClientDiagnosticsModal = lazy(() =>
+  import('../common/FirestoreClientDiagnosticsModal').then((m) => ({
+    default: m.FirestoreClientDiagnosticsModal,
+  }))
+);
+const DeveloperProfileView = lazy(loadDeveloperProfileView);
+
+function preloadTeacherPortalModules(): void {
+  void loadTeacherTodaysClassesView().catch(() => {});
+  void loadTeacherStudentsView().catch(() => {});
+  void loadTeacherDocumentsView().catch(() => {});
+  void loadTeacherAssignmentsView().catch(() => {});
+  void loadTeacherSubmissionsView().catch(() => {});
+  void loadTeacherProfileView().catch(() => {});
+  void loadJoinAnotherSubjectView().catch(() => {});
+  void loadDeveloperProfileView().catch(() => {});
+}
+
+const TeacherTabLoadingFallback: React.FC = () => (
+  <div className="bg-[#FFFDF9] border border-[#E6D8C7] rounded-3xl p-8 text-center shadow-xs">
+    <p className="text-xs font-semibold text-[#806A56]">Loading workspace view...</p>
+  </div>
+);
 
 interface TeacherLayoutProps {
   currentUser: AdminUser;
@@ -80,11 +129,10 @@ export type TeacherTabType =
   | 'students'
   | 'documents'
   | 'assignments'
-  | 'quizzes'
   | 'submissions'
-  | 'notices'
   | 'profile'
-  | 'join-subject';
+  | 'join-subject'
+  | 'about-developer';
 
 const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
   currentUser,
@@ -105,7 +153,25 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
     reactivationFocusTick,
   } = useTeacherSubjectContext();
 
-  const [activeTab, setActiveTab] = useState<TeacherTabType>('dashboard');
+  const isOnline = useOnlineStatus();
+  const teacherActorUid = currentUser.uid || currentUser.id;
+  const VALID_TEACHER_TABS = new Set<TeacherTabType>([
+    'dashboard',
+    'today-classes',
+    'students',
+    'documents',
+    'assignments',
+    'profile',
+    'join-subject',
+    'about-developer',
+  ]);
+  const [activeTab, setActiveTab] = useState<TeacherTabType>(() => {
+    if (currentUser.teacherStatus === 'revoked') return 'dashboard';
+    const cachedTab = readPortalNavState(currentUser.uid || currentUser.id)?.teacherTab;
+    return cachedTab && VALID_TEACHER_TABS.has(cachedTab as TeacherTabType)
+      ? (cachedTab as TeacherTabType)
+      : 'dashboard';
+  });
   const [selectedAssignmentForSubmissions, setSelectedAssignmentForSubmissions] =
     useState<AssignmentItem | null>(null);
   const [profileImageOverride, setProfileImageOverride] = useState<
@@ -131,63 +197,28 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
   // Modals state
   const [isOpenUploadDocModal, setIsOpenUploadDocModal] = useState(false);
   const [isOpenCreateAsgModal, setIsOpenCreateAsgModal] = useState(false);
-  const [isOpenCreateNoticeModal, setIsOpenCreateNoticeModal] = useState(false);
+  const [isFirestoreDiagnosticsOpen, setIsFirestoreDiagnosticsOpen] = useState(false);
 
-  // Live Announcements Read-Gate Popup (Admin broadcasts targeted to Teachers)
-  const [liveTeacherAnnouncements, setLiveTeacherAnnouncements] = useState<AnnouncementItem[]>([]);
-  const [acknowledgedAnnouncementIds, setAcknowledgedAnnouncementIds] = useState<Set<string>>(
-    () => new Set()
+  // Dynamic Real-Time Firestore State scoped to selectedAssignment (hydrated instantaneously from UID-scoped cache when available)
+  const initialTeacherCache =
+    currentUser.teacherStatus !== 'revoked'
+      ? readInstantTeacherPortalSnapshot(teacherActorUid, selectedAssignment?.id)
+      : null;
+  const [assignments, setAssignments] = useState<AssignmentItem[]>(
+    () => initialTeacherCache?.assignments ?? []
   );
-
-  const teacherActorUid = currentUser.uid || currentUser.id;
-  useEffect(() => {
-    const unsubAck = subscribeAnnouncementAcknowledgements(teacherActorUid, (ids) => {
-      setAcknowledgedAnnouncementIds(ids);
-    });
-    return () => unsubAck();
-  }, [teacherActorUid]);
-
-  useEffect(() => {
-    const unsubAnn = subscribeScopedAnnouncements(
-      {
-        uid: teacherActorUid,
-        email: currentUser.email,
-        role: currentUser.role,
-        roles: currentUser.roles,
-        teacherStatus: currentUser.teacherStatus,
-        portalContext: 'teacher',
-        assignedSubjects: activeSubjects,
-      },
-      activeSubjects,
-      (items) => {
-        setLiveTeacherAnnouncements(items);
-      }
-    );
-    return () => unsubAnn();
-  }, [teacherActorUid, currentUser.email, currentUser.role, currentUser.teacherStatus, activeSubjects]);
-
-  const pendingTeacherPopupAnnouncements = getPendingPopupAnnouncements(
-    liveTeacherAnnouncements,
-    acknowledgedAnnouncementIds,
-    teacherActorUid,
-    currentUser.email
+  const [documents, setDocuments] = useState<DocumentItem[]>(
+    () => initialTeacherCache?.documents ?? []
   );
-
-  const handleAcknowledgeTeacherAnnouncement = async (announcementId: string) => {
-    setAcknowledgedAnnouncementIds((prev) => {
-      const next = new Set(prev);
-      next.add(announcementId);
-      return next;
-    });
-    await acknowledgeAnnouncement(teacherActorUid, announcementId);
-  };
-
-  // Dynamic Real-Time Firestore State scoped to selectedAssignment
-  const [assignments, setAssignments] = useState<AssignmentItem[]>([]);
-  const [documents, setDocuments] = useState<DocumentItem[]>([]);
-  const [notices, setNotices] = useState<NoticeItem[]>([]);
-  const [roster, setRoster] = useState<ClassStudentItem[]>([]);
-  const [incomingAlerts, setIncomingAlerts] = useState<TeacherAlertRecord[]>([]);
+  const [roster, setRoster] = useState<ClassStudentItem[]>(
+    () => initialTeacherCache?.roster ?? []
+  );
+  const [sectionAttendanceSessions, setSectionAttendanceSessions] = useState<AttendanceSession[]>(
+    () => initialTeacherCache?.sectionAttendanceSessions ?? []
+  );
+  const [incomingAlerts, setIncomingAlerts] = useState<TeacherAlertRecord[]>(
+    () => initialTeacherCache?.incomingAlerts ?? []
+  );
 
   // Close Switcher & Hamburger cleanly on Escape / outside click
   useEffect(() => {
@@ -210,24 +241,84 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
     };
   }, []);
 
-  // Reset transient sub-view modals, drawers, stale section lists & submission drill-down cleanly on assignment switch
+  // Persist Teacher navigation tab in localStorage for instant resume
+  useEffect(() => {
+    if (!teacherActorUid || currentUser.teacherStatus === 'revoked') return;
+    savePortalNavState(teacherActorUid, {
+      teacherTab: activeTab === 'submissions' ? 'assignments' : activeTab,
+    });
+  }, [teacherActorUid, currentUser.teacherStatus, activeTab]);
+
+  // Reset transient sub-view modals, drawers, & submission drill-down on assignment switch, hydrating from UID-scoped cache when present
   useEffect(() => {
     setSelectedAssignmentForSubmissions(null);
     setIsOpenUploadDocModal(false);
     setIsOpenCreateAsgModal(false);
-    setIsOpenCreateNoticeModal(false);
     setIsSwitcherOpen(false);
-    setAssignments([]);
-    setDocuments([]);
-    setNotices([]);
-    setRoster([]);
+    const cached =
+      teacherActorUid && selectedAssignment?.id && currentUser.teacherStatus !== 'revoked'
+        ? readInstantTeacherPortalSnapshot(teacherActorUid, selectedAssignment.id)
+        : null;
+    setAssignments(cached?.assignments ?? []);
+    setDocuments(cached?.documents ?? []);
+    setRoster(cached?.roster ?? []);
+    setSectionAttendanceSessions(cached?.sectionAttendanceSessions ?? []);
+    if (cached?.incomingAlerts) {
+      setIncomingAlerts(cached.incomingAlerts);
+    }
     if (activeTab === 'submissions') {
       setActiveTab('assignments');
     }
-    if (activeAssignments.length === 0 && !['dashboard', 'profile', 'join-subject'].includes(activeTab)) {
+    if (
+      activeAssignments.length === 0 &&
+      !['dashboard', 'profile', 'join-subject', 'about-developer'].includes(activeTab)
+    ) {
       setActiveTab('dashboard');
     }
-  }, [selectedAssignment?.id, activeAssignments.length]);
+  }, [teacherActorUid, currentUser.teacherStatus, selectedAssignment?.id, activeAssignments.length]);
+
+  // Pre-warm Teacher sub-views immediately after mount (and right away for restored tab)
+  useEffect(() => {
+    if (currentUser.teacherStatus === 'revoked') return;
+    if (activeTab !== 'dashboard') {
+      preloadTeacherPortalModules();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      preloadTeacherPortalModules();
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [currentUser.teacherStatus, activeTab]);
+
+  // Debounce-save Teacher operational snapshot per UID + active assignment for fast navigation & reload
+  useEffect(() => {
+    if (!teacherActorUid || !selectedAssignment?.id || currentUser.teacherStatus === 'revoked') return;
+    const timer = window.setTimeout(() => {
+      saveInstantTeacherPortalSnapshot({
+        uid: teacherActorUid,
+        assignmentId: selectedAssignment.id,
+        activeAssignments,
+        activeSubjects,
+        assignments,
+        documents,
+        roster,
+        sectionAttendanceSessions,
+        incomingAlerts,
+      });
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [
+    teacherActorUid,
+    currentUser.teacherStatus,
+    selectedAssignment?.id,
+    activeAssignments,
+    activeSubjects,
+    assignments,
+    documents,
+    roster,
+    sectionAttendanceSessions,
+    incomingAlerts,
+  ]);
 
   useEffect(() => {
     if (reactivationFocusTick > 0) {
@@ -313,46 +404,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
     hasMultipleSectionsForSameSubject,
   ]);
 
-  // 3. Subscribe to Notices scoped strictly to selectedSubject + class/section
-  useEffect(() => {
-    if (!selectedSubject || !selectedAssignment) {
-      setNotices([]);
-      return;
-    }
-    const unsubscribe = subscribeToTeacherNotices(
-      {
-        id: selectedSubject.id,
-        name: selectedSubject.name,
-        code: selectedSubject.code,
-        assignmentId: selectedAssignment.id,
-        classId: selectedAssignment.classId || selectedSubject.classId,
-        className: selectedAssignment.className || selectedSubject.className,
-        sectionId: selectedAssignment.sectionId || selectedSubject.sectionId,
-        sectionName: selectedAssignment.sectionName || selectedSubject.sectionName,
-        targetClass: selectedAssignment.assignedClass || selectedSubject.assignedClass,
-        hasMultipleSectionsForSameSubject,
-      },
-      (nots) => {
-        setNotices(nots);
-      }
-    );
-    return () => unsubscribe();
-  }, [
-    selectedSubject?.id,
-    selectedSubject?.name,
-    selectedSubject?.code,
-    selectedSubject?.classId,
-    selectedSubject?.sectionId,
-    selectedAssignment?.id,
-    selectedAssignment?.classId,
-    selectedAssignment?.className,
-    selectedAssignment?.sectionId,
-    selectedAssignment?.sectionName,
-    selectedAssignment?.assignedClass,
-    hasMultipleSectionsForSameSubject,
-  ]);
-
-  // 4. Fetch roster strictly scoped to active assignment's exact section in real-time
+  // 3. Fetch roster strictly scoped to active assignment's exact section in real-time
   useEffect(() => {
     const targetSectionId = selectedAssignment?.sectionId || selectedSubject?.sectionId || '';
     const targetClassName = selectedAssignment?.className || selectedSubject?.className || '';
@@ -383,9 +435,32 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
         classId: selectedAssignment?.classId || selectedSubject?.classId || undefined,
         className: targetClassName || undefined,
         sectionName: targetSectionName || undefined,
+        mode: 'cached_ttl',
+        ttlMs: 12 * 60 * 1000,
+        gracePeriodMs: 90_000,
+        teacherScoped: true,
       }
     );
-    return () => unsubscribe();
+    const unsubAttendance = targetClass
+      ? subscribeToClassAttendance(
+          targetClass,
+          (sessions) => {
+            setSectionAttendanceSessions(sessions);
+          },
+          {
+            sectionId: targetSectionId || undefined,
+            liveWindowDays: 2,
+            pauseOnHidden: true,
+            gracePeriodMs: 90_000,
+          }
+        )
+      : () => {
+          setSectionAttendanceSessions([]);
+        };
+    return () => {
+      unsubscribe();
+      unsubAttendance();
+    };
   }, [
     selectedAssignment?.id,
     selectedAssignment?.sectionId,
@@ -414,22 +489,32 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
     return () => unsubscribe();
   }, [currentUser.email, teacherActorUid]);
 
-  // 6. Verify & heal Web Push subscription silently on authenticated portal / PWA boot
+  // 6. Verify & heal Web Push subscription silently on authenticated portal / PWA boot & reconnect
   useEffect(() => {
     if (!teacherActorUid || currentUser.teacherStatus === 'revoked') return;
-    void syncExistingPushSubscription({
-      uid: teacherActorUid,
-      email: currentUser.email,
-      role: 'teacher',
-      roles: currentUser.roles || ['teacher'],
-      classId: selectedAssignment?.classId || null,
-      sectionId: selectedAssignment?.sectionId || null,
-      assignedClass: selectedAssignment?.assignedClass || null,
-    });
+    const runTeacherPushSync = (forceReplayMissed = false) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void syncExistingPushSubscription({
+        uid: teacherActorUid,
+        email: currentUser.email,
+        role: 'teacher',
+        roles: currentUser.roles || ['teacher'],
+        classId: selectedAssignment?.classId || null,
+        sectionId: selectedAssignment?.sectionId || null,
+        assignedClass: selectedAssignment?.assignedClass || null,
+        forceReplayMissed,
+      });
+    };
+    runTeacherPushSync(false);
+    const handleOnlineReconnect = () => runTeacherPushSync(true);
+    window.addEventListener('online', handleOnlineReconnect);
+    return () => {
+      window.removeEventListener('online', handleOnlineReconnect);
+    };
   }, [
     teacherActorUid,
-    currentUser.email,
     currentUser.teacherStatus,
+    currentUser.email,
     selectedAssignment?.classId,
     selectedAssignment?.sectionId,
     selectedAssignment?.assignedClass,
@@ -440,18 +525,21 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
   // Browser-side polling is intentionally disabled so scheduled alerts work when all tabs are closed.
 
   const handleOpenSubmissions = (asg: AssignmentItem) => {
-    setSelectedAssignmentForSubmissions(asg);
-    setActiveTab('submissions');
+    startTransition(() => {
+      setSelectedAssignmentForSubmissions(asg);
+      setActiveTab('submissions');
+    });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const navigateTo = (tab: TeacherTabType) => {
-    setActiveTab(tab);
     setIsOpenCreateAsgModal(false);
     setIsOpenUploadDocModal(false);
-    setIsOpenCreateNoticeModal(false);
     setIsHamburgerOpen(false);
     setIsSwitcherOpen(false);
+    startTransition(() => {
+      setActiveTab(tab);
+    });
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
@@ -460,9 +548,10 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
     setIsHamburgerOpen(false);
     setIsSwitcherOpen(false);
     setIsOpenUploadDocModal(false);
-    setIsOpenCreateNoticeModal(false);
-    setActiveTab('assignments');
-    setIsOpenCreateAsgModal(true);
+    startTransition(() => {
+      setActiveTab('assignments');
+      setIsOpenCreateAsgModal(true);
+    });
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
@@ -470,19 +559,10 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
     setIsHamburgerOpen(false);
     setIsSwitcherOpen(false);
     setIsOpenCreateAsgModal(false);
-    setIsOpenCreateNoticeModal(false);
-    setActiveTab('documents');
-    setIsOpenUploadDocModal(true);
-    window.scrollTo({ top: 0, behavior: 'auto' });
-  };
-
-  const handleQuickCreateNotice = () => {
-    setIsHamburgerOpen(false);
-    setIsSwitcherOpen(false);
-    setIsOpenCreateAsgModal(false);
-    setIsOpenUploadDocModal(false);
-    setActiveTab('notices');
-    setIsOpenCreateNoticeModal(true);
+    startTransition(() => {
+      setActiveTab('documents');
+      setIsOpenUploadDocModal(true);
+    });
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
@@ -522,10 +602,12 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
           </div>
           <div className="space-y-1">
             <h2 className="font-serif font-bold text-lg text-[#38271C]">
-              Unable to Verify Teaching Assignments
+              {!isOnline ? 'Offline — Cached Subjects Unavailable' : 'Unable to Verify Teaching Assignments'}
             </h2>
             <p className="text-xs text-[#806A56] leading-relaxed">
-              {syncError} Please check your connection and retry loading your faculty workspace.
+              {!isOnline
+                ? 'You are currently offline and no cached teaching assignments were saved on this device yet. Reconnect once to sync your subjects for offline access.'
+                : `${syncError} Please check your connection and retry loading your faculty workspace.`}
             </p>
           </div>
           <div className="flex flex-col sm:flex-row items-center justify-center gap-2 pt-1">
@@ -555,10 +637,10 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
     const isAllSubjectsRevoked = revocationNoticeMode === 'all_subjects_revoked';
 
     return (
-      <div className="min-h-screen bg-[#F8F0E5] text-[#38271C] flex flex-col justify-between selection:bg-[#493222] selection:text-[#FFF9F1]">
-        <div className="w-full max-w-2xl mx-auto flex-1 flex flex-col pb-12">
-          <header className="sticky top-0 z-30 bg-[#FFFDF9]/95 backdrop-blur-md border-b border-[#E6D8C7] px-4 py-2.5 shadow-2xs">
-            <div className="flex items-center justify-between gap-2">
+      <div className="min-h-screen w-full bg-[#F8F0E5] text-[#38271C] flex flex-col justify-between selection:bg-[#493222] selection:text-[#FFF9F1]">
+        <div className="w-full flex-1 flex flex-col pb-12">
+          <header className="sticky top-0 z-30 bg-[#FFFDF9]/95 backdrop-blur-md border-b border-[#E6D8C7] px-4 md:px-6 py-2.5 shadow-2xs">
+            <div className="max-w-6xl mx-auto flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <AwkumEmblem size={32} />
                 <div className="flex flex-col leading-tight">
@@ -572,7 +654,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
-                {activeTab === 'profile' ? (
+                {activeTab === 'profile' || activeTab === 'about-developer' ? (
                   <button
                     type="button"
                     onClick={() => setActiveTab('dashboard')}
@@ -581,15 +663,38 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
                     Back
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('profile')}
-                    className="min-h-[40px] px-3 py-1.5 bg-[#FFF9F1] border border-[#E6D8C7] text-[#38271C] hover:bg-[#EFE3D3] rounded-xl text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
-                  >
-                    <User className="w-3.5 h-3.5" />
-                    <span>Profile</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('about-developer')}
+                      className="min-h-[40px] px-2.5 py-1.5 bg-[#FFF9F1] border border-[#E6D8C7] text-[#38271C] hover:bg-[#EFE3D3] rounded-xl text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
+                      title="About Developer"
+                      aria-label="About Developer"
+                    >
+                      <Code2 className="w-3.5 h-3.5 text-[#493222]" />
+                      <span className="hidden sm:inline">About Developer</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('profile')}
+                      className="min-h-[40px] px-3 py-1.5 bg-[#FFF9F1] border border-[#E6D8C7] text-[#38271C] hover:bg-[#EFE3D3] rounded-xl text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
+                    >
+                      <User className="w-3.5 h-3.5" />
+                      <span>Profile</span>
+                    </button>
+                  </>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => setIsFirestoreDiagnosticsOpen(true)}
+                  aria-label="Open Firestore Client Diagnostics"
+                  title="Firestore Diagnostics"
+                  className="min-w-[40px] min-h-[40px] px-2.5 py-1.5 bg-[#FFF9F1] border border-[#E6D8C7] text-[#38271C] hover:bg-[#EFE3D3] rounded-xl text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+                >
+                  <Activity className="w-3.5 h-3.5 text-[#493222]" />
+                  <span className="hidden sm:inline">Diagnostics</span>
+                </button>
 
                 <button
                   type="button"
@@ -604,22 +709,45 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
             </div>
           </header>
 
-          <main className="p-4 flex-1 flex flex-col justify-center">
-            {activeTab === 'profile' ? (
-              <TeacherProfileView
-                teacher={effectiveTeacherUser}
-                assignedSubjectsList={[]}
-                activeAssignments={[]}
-                onProfileImageUpdated={(meta) => setProfileImageOverride(meta)}
-                onLogout={onLogout}
-              />
+          <OfflineBanner
+            isOnline={isOnline}
+            lastSyncedAt={initialTeacherCache?.savedAt ?? null}
+            message="Showing cached faculty profile & assignment status. Reconnect to sync changes."
+          />
+
+          <main className="p-4 md:p-8 flex-1 flex flex-col justify-center max-w-3xl w-full mx-auto">
+            {activeTab === 'about-developer' ? (
+              <Suspense
+                fallback={
+                  <div className="p-6 text-center text-xs text-[#806A56]">
+                    Loading developer profile...
+                  </div>
+                }
+              >
+                <DeveloperProfileView
+                  onBack={() => setActiveTab('dashboard')}
+                  backLabel="Back to Teacher Portal"
+                />
+              </Suspense>
+            ) : activeTab === 'profile' ? (
+              <Suspense fallback={<TeacherTabLoadingFallback />}>
+                <TeacherProfileView
+                  teacher={effectiveTeacherUser}
+                  assignedSubjectsList={[]}
+                  activeAssignments={[]}
+                  onProfileImageUpdated={(meta) => setProfileImageOverride(meta)}
+                  onLogout={onLogout}
+                />
+              </Suspense>
             ) : activeTab === 'join-subject' && !isAllSubjectsRevoked ? (
-              <JoinAnotherSubjectView
-                currentUser={currentUser}
-                onSuccessGoToDashboard={handleJoinSuccessGoToDashboard}
-                onCancel={() => setActiveTab('dashboard')}
-                refreshAssignments={refreshAssignments}
-              />
+              <Suspense fallback={<TeacherTabLoadingFallback />}>
+                <JoinAnotherSubjectView
+                  currentUser={currentUser}
+                  onSuccessGoToDashboard={handleJoinSuccessGoToDashboard}
+                  onCancel={() => setActiveTab('dashboard')}
+                  refreshAssignments={refreshAssignments}
+                />
+              </Suspense>
             ) : isAllSubjectsRevoked ? (
               <div
                 role="alert"
@@ -742,14 +870,73 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
             )}
           </main>
         </div>
+        {isFirestoreDiagnosticsOpen && (
+          <Suspense fallback={null}>
+            <FirestoreClientDiagnosticsModal
+              isOpen={isFirestoreDiagnosticsOpen}
+              onClose={() => setIsFirestoreDiagnosticsOpen(false)}
+              portalLabel="Teacher Portal"
+            />
+          </Suspense>
+        )}
       </div>
     );
   }
 
   const activeClassSectionBadge = formatTeacherClassSectionBadge(selectedAssignment);
+  const activeSectionTitle =
+    activeTab === 'dashboard'
+      ? 'Dashboard'
+      : activeTab === 'today-classes'
+        ? "Today's Classes"
+        : activeTab === 'students'
+          ? 'Students Roster'
+          : activeTab === 'documents'
+            ? 'Documents Library'
+            : activeTab === 'assignments'
+              ? 'Tasks & Grading'
+              : activeTab === 'submissions'
+                ? 'Assignment Submissions'
+                : activeTab === 'profile'
+                  ? 'Faculty Profile'
+                  : activeTab === 'join-subject'
+                    ? 'Add Another Subject'
+                    : 'About Developer';
+
+  const cleanTeacherFirstName = (
+    currentUser.name && !currentUser.name.includes('@')
+      ? currentUser.name
+      : currentUser.email
+        ? currentUser.email
+            .split('@')[0]
+            .replace(/[._-]/g, ' ')
+            .replace(/\d+/g, '')
+            .trim()
+            .replace(/\b\w/g, (c) => c.toUpperCase())
+        : 'Teacher'
+  ).split(' ')[0];
 
   return (
-    <div className="min-h-screen bg-[#F8F0E5] text-[#38271C] flex flex-col justify-between selection:bg-[#493222] selection:text-[#FFF9F1]">
+    <div className="min-h-screen w-full bg-[#F8F0E5] text-[#38271C] flex flex-col md:flex-row selection:bg-[#493222] selection:text-[#FFF9F1]">
+      {/* Desktop Sidebar: visible on md: (768px) and wider */}
+      <div className="hidden md:block shrink-0">
+        <TeacherDesktopSidebar
+          activeTab={activeTab}
+          onNavigateTab={navigateTo}
+          currentUser={currentUser}
+          effectiveTeacherUser={effectiveTeacherUser}
+          effectiveProfileImage={effectiveProfileImage}
+          activeSubjects={activeSubjects}
+          activeAssignments={activeAssignments}
+          selectedAssignment={selectedAssignment}
+          onSwitchSubject={switchSubject}
+          rosterCount={roster.length}
+          documentsCount={documents.length}
+          assignmentsCount={assignments.length}
+          onOpenFirestoreDiagnostics={() => setIsFirestoreDiagnosticsOpen(true)}
+          onLogout={onLogout}
+        />
+      </div>
       {/* Accessible Hamburger Navigation Drawer */}
       {isHamburgerOpen && (
         <div
@@ -799,9 +986,8 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
                     { id: 'students', label: 'Students Roster', icon: Users },
                     { id: 'documents', label: 'Documents Library', icon: FileText },
                     { id: 'assignments', label: 'Tasks & Grading', icon: ClipboardList },
-                    { id: 'quizzes', label: 'Quizzes', icon: ClipboardList },
-                    { id: 'notices', label: 'Coordination Hub', icon: MessageSquare },
                     { id: 'profile', label: 'Faculty Profile', icon: User },
+                    { id: 'about-developer', label: 'About Developer', icon: Code2 },
                   ] as Array<{ id: TeacherTabType; label: string; icon: any }>
                 ).map((item) => {
                   const Icon = item.icon;
@@ -879,7 +1065,19 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
               </div>
             </div>
 
-            <div className="p-4 border-t border-[#E6D8C7]">
+            <div className="p-4 border-t border-[#E6D8C7] space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsHamburgerOpen(false);
+                  setIsFirestoreDiagnosticsOpen(true);
+                }}
+                aria-label="Open Firestore Client Diagnostics"
+                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-xs font-bold text-[#38271C] bg-[#FFF9F1] hover:bg-[#EFE3D3] border border-[#E6D8C7] flex items-center justify-center gap-2 transition-colors cursor-pointer touch-manipulation"
+              >
+                <Activity className="w-4 h-4 text-[#493222]" />
+                <span>Firestore Diagnostics</span>
+              </button>
               <button
                 type="button"
                 onClick={onLogout}
@@ -893,10 +1091,11 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
         </div>
       )}
 
-      <div className="w-full max-w-2xl mx-auto flex-1 flex flex-col pb-24">
+      <div className="flex-1 flex flex-col min-w-0 w-full">
         {/* Top Header Bar + Persistent Global Subject Switcher */}
         <header className="sticky top-0 z-30 bg-[#FFFDF9]/95 backdrop-blur-md border-b border-[#E6D8C7] shadow-2xs">
-          <div className="px-4 py-2.5 flex items-center justify-between gap-2">
+          {/* Mobile Header Row (< 768px) */}
+          <div className="px-4 py-2.5 flex items-center justify-between gap-2 md:hidden">
             {/* Left: Hamburger + AWKUM Teacher Brand */}
             <div className="flex items-center gap-2 min-w-0">
               <button
@@ -980,12 +1179,39 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
             </div>
           </div>
 
-          {/* Persistent "Currently Managing" Class & Section Bar (always visible for active subject) */}
+          {/* Persistent "Currently Managing" Class & Section Bar (mobile + desktop switcher) */}
           <div
             ref={switcherRef}
-            className="relative px-4 py-2 bg-[#EFE3D3]/65 border-t border-[#E6D8C7] flex items-center justify-between gap-3"
+            className="relative px-4 md:px-6 py-2 bg-[#EFE3D3]/65 md:bg-[#FFFDF9] border-t md:border-t-0 border-[#E6D8C7] flex items-center justify-between gap-3"
           >
-            <div className="flex items-center gap-2 min-w-0">
+            {/* Desktop Left Breadcrumb + Active Subject Context */}
+            <div className="hidden md:flex items-center gap-3 min-w-0">
+              <div className="flex items-center gap-2 text-xs text-[#806A56] whitespace-nowrap">
+                <span className="font-semibold text-[#806A56]">Teacher Portal</span>
+                <span aria-hidden="true">/</span>
+                <span className="font-bold text-[#38271C] text-sm tracking-tight">
+                  {activeSectionTitle}
+                </span>
+              </div>
+              <span className="h-4 w-px bg-[#D8C7B4]" aria-hidden="true" />
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-xs font-extrabold text-[#38271C] truncate max-w-[260px] lg:max-w-[360px]">
+                  {selectedAssignment.subjectCode ? `${selectedAssignment.subjectCode} — ` : ''}
+                  {selectedAssignment.subjectName}
+                </span>
+                <span className="px-2 py-0.5 bg-[#493222] text-[#FFF9F1] text-[10px] font-bold rounded-md tracking-tight shrink-0">
+                  {activeClassSectionBadge}
+                </span>
+                {selectedAssignment.academicSession && (
+                  <span className="hidden lg:inline text-[11px] font-semibold text-[#806A56] whitespace-nowrap">
+                    · {selectedAssignment.academicSession}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Mobile Left Subject Context */}
+            <div className="flex md:hidden items-center gap-2 min-w-0">
               <Layers className="w-3.5 h-3.5 text-[#493222] shrink-0" />
               <div className="min-w-0 leading-tight">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-[#806A56] block">
@@ -1008,80 +1234,125 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
               </div>
             </div>
 
-            {activeAssignments.length > 1 && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setIsSwitcherOpen((prev) => !prev)}
-                  aria-expanded={isSwitcherOpen}
-                  aria-haspopup="listbox"
-                  className="min-h-[38px] px-3 py-1.5 bg-[#FFFDF9] border border-[#D8C7B4] hover:border-[#493222] text-[#38271C] text-xs font-bold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 shadow-2xs"
-                >
-                  <span>Switch Subject</span>
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 transition-transform ${
-                      isSwitcherOpen ? 'rotate-180' : ''
-                    }`}
-                  />
-                </button>
-
-                {isSwitcherOpen && (
-                  <div
-                    role="listbox"
-                    aria-label="Active Teaching Subject Assignments"
-                    className="absolute right-4 top-full mt-1.5 w-80 max-w-[calc(100vw-2rem)] bg-[#FFFDF9] border border-[#D8C7B4] rounded-2xl shadow-xl z-50 overflow-hidden"
+            <div className="flex items-center gap-2.5 shrink-0">
+              {activeAssignments.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setIsSwitcherOpen((prev) => !prev)}
+                    aria-expanded={isSwitcherOpen}
+                    aria-haspopup="listbox"
+                    className="min-h-[38px] px-3 py-1.5 bg-[#FFFDF9] border border-[#D8C7B4] hover:border-[#493222] text-[#38271C] text-xs font-bold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 shadow-2xs"
                   >
-                    <div className="px-3.5 py-2.5 bg-[#F8F0E5] border-b border-[#E6D8C7] flex items-center justify-between">
-                      <span className="text-[11px] font-bold text-[#38271C]">
-                        Assigned Teaching Subjects ({activeAssignments.length})
-                      </span>
-                      <span className="text-[10px] font-semibold text-[#806A56]">Select Active</span>
-                    </div>
+                    <span>Switch Subject</span>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform ${
+                        isSwitcherOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
 
-                    <div className="max-h-64 overflow-y-auto divide-y divide-[#E6D8C7]/60">
-                      {activeAssignments.map((assignment) => {
-                        const isSelected = assignment.id === selectedAssignment.id;
-                        return (
-                          <button
-                            key={assignment.id}
-                            type="button"
-                            role="option"
-                            aria-selected={isSelected}
-                            onClick={() => {
-                              switchSubject(assignment.id);
-                              setIsSwitcherOpen(false);
-                            }}
-                            className={`w-full min-h-[44px] px-3.5 py-2.5 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
-                              isSelected
-                                ? 'bg-[#EFE3D3]/80 text-[#38271C]'
-                                : 'hover:bg-[#F8F0E5] text-[#38271C]'
-                            }`}
-                          >
-                            <div className="min-w-0">
-                              <div className="text-xs font-bold truncate">
-                                {assignment.subjectCode ? `${assignment.subjectCode} — ` : ''}
-                                {assignment.subjectName}
+                  {isSwitcherOpen && (
+                    <div
+                      role="listbox"
+                      aria-label="Active Teaching Subject Assignments"
+                      className="absolute right-4 md:right-6 top-full mt-1.5 w-80 max-w-[calc(100vw-2rem)] bg-[#FFFDF9] border border-[#D8C7B4] rounded-2xl shadow-xl z-50 overflow-hidden"
+                    >
+                      <div className="px-3.5 py-2.5 bg-[#F8F0E5] border-b border-[#E6D8C7] flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-[#38271C]">
+                          Assigned Teaching Subjects ({activeAssignments.length})
+                        </span>
+                        <span className="text-[10px] font-semibold text-[#806A56]">Select Active</span>
+                      </div>
+
+                      <div className="max-h-64 overflow-y-auto divide-y divide-[#E6D8C7]/60">
+                        {activeAssignments.map((assignment) => {
+                          const isSelected = assignment.id === selectedAssignment.id;
+                          return (
+                            <button
+                              key={assignment.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              onClick={() => {
+                                switchSubject(assignment.id);
+                                setIsSwitcherOpen(false);
+                              }}
+                              className={`w-full min-h-[44px] px-3.5 py-2.5 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                isSelected
+                                  ? 'bg-[#EFE3D3]/80 text-[#38271C]'
+                                  : 'hover:bg-[#F8F0E5] text-[#38271C]'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold truncate">
+                                  {assignment.subjectCode ? `${assignment.subjectCode} — ` : ''}
+                                  {assignment.subjectName}
+                                </div>
+                                <div className="text-[11px] font-semibold text-[#493222] truncate mt-0.5">
+                                  {formatAssignmentSectionLabel(assignment)}
+                                  {assignment.academicSession ? ` · ${assignment.academicSession}` : ''}
+                                </div>
                               </div>
-                              <div className="text-[11px] font-semibold text-[#493222] truncate mt-0.5">
-                                {formatAssignmentSectionLabel(assignment)}
-                                {assignment.academicSession ? ` · ${assignment.academicSession}` : ''}
-                              </div>
-                            </div>
-                            {isSelected && (
-                              <Check className="w-4 h-4 text-[#668064] shrink-0" />
-                            )}
-                          </button>
-                        );
-                      })}
+                              {isSelected && (
+                                <Check className="w-4 h-4 text-[#668064] shrink-0" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                )}
-              </>
-            )}
+                  )}
+                </>
+              )}
+
+              {/* Desktop Profile Quick Button */}
+              <button
+                type="button"
+                onClick={() => navigateTo('profile')}
+                className="hidden md:flex items-center gap-2.5 p-1.5 pr-3 rounded-xl border border-[#E6D8C7] bg-[#FFFDF9] hover:bg-[#F3E9DD] transition-colors cursor-pointer"
+                title="View Teacher Profile"
+              >
+                <UserAvatar
+                  name={currentUser.name || 'Teacher'}
+                  target={{
+                    uid: currentUser.uid,
+                    id: currentUser.id,
+                    email: currentUser.email,
+                    role: 'teacher',
+                    roles: currentUser.roles,
+                    teacherStatus: currentUser.teacherStatus,
+                    assignedClass: currentUser.assignedClass,
+                    profileImage: effectiveProfileImage,
+                  }}
+                  viewer={effectiveTeacherUser}
+                  portalContext="teacher_portal"
+                  teacherSubjects={activeSubjects}
+                  fallbackAvatarUrl={currentUser.avatarUrl}
+                  size="xs"
+                  shape="rounded"
+                  tone="dark"
+                  className="w-7 h-7 rounded-lg border border-[#D8C7B4]"
+                />
+                <div className="flex flex-col text-left leading-none">
+                  <span className="text-xs font-bold text-[#38271C]">
+                    {cleanTeacherFirstName}
+                  </span>
+                  <span className="text-[10px] font-semibold text-[#668064] mt-0.5">
+                    Faculty
+                  </span>
+                </div>
+              </button>
+            </div>
           </div>
         </header>
 
         {/* Active subjects > 0: NEVER display any revocation notice, warning banner, or modal */}
+        <OfflineBanner
+          isOnline={isOnline}
+          lastSyncedAt={initialTeacherCache?.savedAt ?? null}
+          message="Showing cached subjects, student roster, documents, assignments & attendance."
+        />
 
         <PushPermissionBanner
           uid={teacherActorUid}
@@ -1091,20 +1362,12 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
           classId={selectedAssignment?.classId || null}
           sectionId={selectedAssignment?.sectionId || null}
           assignedClass={selectedAssignment?.assignedClass || null}
-          className="mx-4 mt-3"
+          className="mx-4 mt-3 md:mx-6 md:mt-4 lg:mx-8"
         />
 
         {/* Main Content View Container */}
-        <main className="p-4 flex-1">
-          {activeTab === 'join-subject' && (
-            <JoinAnotherSubjectView
-              currentUser={currentUser}
-              onSuccessGoToDashboard={handleJoinSuccessGoToDashboard}
-              onCancel={() => navigateTo('dashboard')}
-              refreshAssignments={refreshAssignments}
-            />
-          )}
-
+        <main className="p-4 pb-24 md:p-6 md:pb-10 lg:p-8 lg:pb-12 flex-1 w-full">
+          <div className="w-full max-w-7xl mx-auto">
           {activeTab === 'dashboard' && (
             <TeacherDashboardView
               teacher={currentUser}
@@ -1124,125 +1387,120 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
               }}
               assignments={assignments}
               documents={documents}
-              notices={notices}
+              roster={roster}
+              sectionAttendanceSessions={sectionAttendanceSessions}
               totalEnrolledStudents={roster.length}
               incomingAlerts={incomingAlerts}
               onNavigateTab={(tab) => navigateTo(tab)}
               onOpenCreateAssignment={handleQuickCreateAssignment}
               onOpenUploadDocument={handleQuickUploadDocument}
-              onOpenCreateNotice={handleQuickCreateNotice}
               onSelectAssignmentForSubmissions={handleOpenSubmissions}
             />
           )}
 
-          {activeTab === 'today-classes' && (
-            <TeacherTodaysClassesView
-              currentUser={effectiveTeacherUser}
-              onBackToDashboard={() => navigateTo('dashboard')}
-            />
-          )}
+          {activeTab !== 'dashboard' && (
+            <Suspense fallback={<TeacherTabLoadingFallback />}>
+              {activeTab === 'join-subject' && (
+                <JoinAnotherSubjectView
+                  currentUser={currentUser}
+                  onSuccessGoToDashboard={handleJoinSuccessGoToDashboard}
+                  onCancel={() => navigateTo('dashboard')}
+                  refreshAssignments={refreshAssignments}
+                />
+              )}
 
-          {activeTab === 'students' && (
-            <TeacherStudentsView
-              key={selectedAssignment.id}
-              selectedSubject={selectedSubject}
-              roster={roster}
-              viewer={currentUser}
-              assignedSubjectsList={activeSubjects}
-              onBackToDashboard={() => navigateTo('dashboard')}
-            />
-          )}
+              {activeTab === 'today-classes' && (
+                <TeacherTodaysClassesView
+                  currentUser={effectiveTeacherUser}
+                  onBackToDashboard={() => navigateTo('dashboard')}
+                />
+              )}
 
-          {activeTab === 'documents' && (
-            <TeacherDocumentsView
-              key={selectedAssignment.id}
-              selectedSubject={selectedSubject}
-              teacher={currentUser}
-              documents={documents}
-              isOpenUploadModal={isOpenUploadDocModal}
-              onCloseUploadModal={() => setIsOpenUploadDocModal(false)}
-              onOpenUploadModal={() => setIsOpenUploadDocModal(true)}
-            />
-          )}
+              {activeTab === 'students' && (
+                <TeacherStudentsView
+                  key={selectedAssignment.id}
+                  selectedSubject={selectedSubject}
+                  roster={roster}
+                  viewer={currentUser}
+                  assignedSubjectsList={activeSubjects}
+                  onBackToDashboard={() => navigateTo('dashboard')}
+                  onRefreshRoster={() =>
+                    refreshTeacherClassRosterCache(
+                      selectedAssignment.sectionId || selectedSubject.sectionId
+                    )
+                  }
+                />
+              )}
 
-          {activeTab === 'assignments' && (
-            <TeacherAssignmentsView
-              key={selectedAssignment.id}
-              selectedSubject={selectedSubject}
-              teacher={currentUser}
-              assignments={assignments}
-              isOpenCreateModal={isOpenCreateAsgModal}
-              onCloseCreateModal={() => setIsOpenCreateAsgModal(false)}
-              onOpenCreateModal={() => setIsOpenCreateAsgModal(true)}
-              onSelectAssignmentForSubmissions={handleOpenSubmissions}
-            />
-          )}
+              {activeTab === 'documents' && (
+                <TeacherDocumentsView
+                  key={selectedAssignment.id}
+                  selectedSubject={selectedSubject}
+                  teacher={currentUser}
+                  documents={documents}
+                  isOpenUploadModal={isOpenUploadDocModal}
+                  onCloseUploadModal={() => setIsOpenUploadDocModal(false)}
+                  onOpenUploadModal={() => setIsOpenUploadDocModal(true)}
+                  onRefreshDocuments={() => refreshTeacherDocumentsCache(selectedSubject.id)}
+                />
+              )}
 
-          {activeTab === 'quizzes' && (
-            <TeacherQuizzesView
-              key={selectedAssignment.id}
-              currentUser={currentUser}
-              selectedAssignment={selectedAssignment}
-              selectedSubject={selectedSubject}
-              roster={roster}
-              onBackToDashboard={() => navigateTo('dashboard')}
-            />
-          )}
+              {activeTab === 'assignments' && (
+                <TeacherAssignmentsView
+                  key={selectedAssignment.id}
+                  selectedSubject={selectedSubject}
+                  teacher={currentUser}
+                  assignments={assignments}
+                  isOpenCreateModal={isOpenCreateAsgModal}
+                  onCloseCreateModal={() => setIsOpenCreateAsgModal(false)}
+                  onOpenCreateModal={() => setIsOpenCreateAsgModal(true)}
+                  onSelectAssignmentForSubmissions={handleOpenSubmissions}
+                  onRefreshAssignments={() => refreshTeacherAssignmentsCache(selectedSubject.id)}
+                />
+              )}
 
-          {activeTab === 'submissions' && selectedAssignmentForSubmissions && (() => {
-            const liveSelectedAssignment =
-              assignments.find((a) => a.id === selectedAssignmentForSubmissions.id) ||
-              selectedAssignmentForSubmissions;
-            return (
-              <TeacherSubmissionsView
-                key={`${selectedAssignment.id}_${liveSelectedAssignment.id}`}
-                selectedSubject={selectedSubject}
-                assignment={liveSelectedAssignment}
-                teacher={currentUser}
-                assignedSubjectsList={activeSubjects}
-                roster={roster}
-                onBackToAssignments={() => navigateTo('assignments')}
-              />
-            );
-          })()}
+              {activeTab === 'submissions' && selectedAssignmentForSubmissions && (() => {
+                const liveSelectedAssignment =
+                  assignments.find((a) => a.id === selectedAssignmentForSubmissions.id) ||
+                  selectedAssignmentForSubmissions;
+                return (
+                  <TeacherSubmissionsView
+                    key={`${selectedAssignment.id}_${liveSelectedAssignment.id}`}
+                    selectedSubject={selectedSubject}
+                    assignment={liveSelectedAssignment}
+                    teacher={currentUser}
+                    assignedSubjectsList={activeSubjects}
+                    roster={roster}
+                    onBackToAssignments={() => navigateTo('assignments')}
+                  />
+                );
+              })()}
 
-          {activeTab === 'notices' && (
-            <CoordinationHubView
-              key={selectedAssignment.id}
-              userRole="teacher"
-              currentUser={currentUser}
-              assignedSubjects={[selectedSubject]}
-              activeSubject={selectedSubject}
-              initialTab={isOpenCreateNoticeModal ? 'announcements' : 'overview'}
-              isOpenCreateAnnouncementModal={isOpenCreateNoticeModal}
-              onOpenCreateAnnouncementModal={() => setIsOpenCreateNoticeModal(true)}
-              onCloseCreateAnnouncementModal={() => setIsOpenCreateNoticeModal(false)}
-              onBack={() => navigateTo('dashboard')}
-              onNavigateToTab={(tab) => {
-                if (tab === 'assignments') {
-                  navigateTo('assignments');
-                } else if (tab === 'documents') {
-                  navigateTo('documents');
-                }
-              }}
-            />
-          )}
+              {activeTab === 'profile' && (
+                <TeacherProfileView
+                  teacher={effectiveTeacherUser}
+                  assignedSubjectsList={activeSubjects}
+                  activeAssignments={activeAssignments}
+                  onJoinAnotherSubject={() => navigateTo('join-subject')}
+                  onProfileImageUpdated={(meta) => setProfileImageOverride(meta)}
+                  onLogout={onLogout}
+                />
+              )}
 
-          {activeTab === 'profile' && (
-            <TeacherProfileView
-              teacher={effectiveTeacherUser}
-              assignedSubjectsList={activeSubjects}
-              activeAssignments={activeAssignments}
-              onJoinAnotherSubject={() => navigateTo('join-subject')}
-              onProfileImageUpdated={(meta) => setProfileImageOverride(meta)}
-              onLogout={onLogout}
-            />
+              {activeTab === 'about-developer' && (
+                <DeveloperProfileView
+                  onBack={() => navigateTo('dashboard')}
+                  backLabel="Back to Teacher Portal"
+                />
+              )}
+            </Suspense>
           )}
+          </div>
         </main>
       </div>
 
-      {/* Docked Mobile Bottom Navigation Bar */}
-      <nav className="fixed bottom-0 left-0 right-0 z-40 bg-[#FFFDF9]/95 backdrop-blur-md border-t border-[#E6D8C7] py-2 px-3 shadow-lg max-w-2xl mx-auto">
+      {/* Docked Mobile Bottom Navigation Bar (mobile only) */}
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#FFFDF9]/95 backdrop-blur-md border-t border-[#E6D8C7] py-2 px-3 shadow-lg">
         <div className="flex items-center justify-around">
           <button
             type="button"
@@ -1308,19 +1566,6 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
 
           <button
             type="button"
-            onClick={() => navigateTo('notices')}
-            className={`flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-all cursor-pointer ${
-              activeTab === 'notices' ? 'text-[#493222] font-bold' : 'text-[#806A56]'
-            }`}
-          >
-            <MessageSquare
-              className={`w-5 h-5 ${activeTab === 'notices' ? 'stroke-[2.2]' : 'stroke-[1.8]'}`}
-            />
-            <span className="text-[10px]">Coordination</span>
-          </button>
-
-          <button
-            type="button"
             onClick={() => navigateTo('profile')}
             className={`flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-all cursor-pointer ${
               activeTab === 'profile' ? 'text-[#493222] font-bold' : 'text-[#806A56]'
@@ -1334,11 +1579,16 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
         </div>
       </nav>
 
-      {/* Mandatory 7-Second Read-Gate Popup for Admin/Targeted Live Announcements */}
-      <AnnouncementReadGateModal
-        announcements={pendingTeacherPopupAnnouncements}
-        onAcknowledge={handleAcknowledgeTeacherAnnouncement}
-      />
+      {/* Read-only Current Session Firestore Client Diagnostics Panel */}
+      {isFirestoreDiagnosticsOpen && (
+        <Suspense fallback={null}>
+          <FirestoreClientDiagnosticsModal
+            isOpen={isFirestoreDiagnosticsOpen}
+            onClose={() => setIsFirestoreDiagnosticsOpen(false)}
+            portalLabel="Teacher Portal"
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

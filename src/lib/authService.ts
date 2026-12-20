@@ -15,6 +15,11 @@ import {
   sendEmailVerification,
   signInWithPopup,
   GoogleAuthProvider,
+  EmailAuthProvider,
+  onAuthStateChanged,
+  reauthenticateWithCredential,
+  updatePassword,
+  type User,
 } from 'firebase/auth';
 import {
   doc,
@@ -27,13 +32,22 @@ import {
   query,
   where,
   orderBy,
+  limit,
   addDoc,
   increment,
   serverTimestamp,
   onSnapshot,
+  writeBatch,
   DocumentSnapshot,
   FirestoreError,
 } from 'firebase/firestore';
+import {
+  createSharedSubscription,
+  getCachedOrFetch,
+  waitForFirebaseAuthReady,
+  invalidateSharedCache,
+} from './firestoreSharedCache';
+import { isSnapshotFromCache, recordListenerStart, recordOneShotRead } from './clientFirestoreMetrics';
 import { vacateSubjectsForTeacher } from './subjectService';
 import { registerStudentSectionEnrollment } from './academicStructureService';
 import { completeReservedTeacherRegistration } from './teacherInvitationService';
@@ -66,6 +80,7 @@ export function isAuthorizedMasterAdminActor(adminEmail?: string): boolean {
 
 export interface AuthResolutionResult {
   success: boolean;
+  isOffline?: boolean;
   user?: AdminUser;
   role?: UserRole;
   error?: string;
@@ -79,6 +94,27 @@ export interface AuthResolutionResult {
     reason?: string;
     subjectName?: string;
   };
+}
+
+function isBrowserNavigatorOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
+function isNetworkOrOfflineException(err: unknown): boolean {
+  if (isBrowserNavigatorOffline()) return true;
+  const code = String((err as { code?: unknown })?.code || '').toLowerCase();
+  const message = String((err as { message?: unknown })?.message || err || '').toLowerCase();
+  return (
+    code.includes('unavailable') ||
+    code.includes('deadline-exceeded') ||
+    code.includes('network') ||
+    message.includes('offline') ||
+    message.includes('network') ||
+    message.includes('failed to fetch') ||
+    message.includes('timeout') ||
+    message.includes('unavailable') ||
+    message.includes('aborted')
+  );
 }
 
 export interface StudentRegistrationInput {
@@ -306,6 +342,7 @@ export function normalizeUserRecord(docId: string, data: any): AdminUser {
     profileImage: data?.profileImage !== undefined ? data.profileImage : null,
     assignedSubjects: Array.isArray(data?.assignedSubjects) ? data.assignedSubjects : undefined,
     assignedClasses: Array.isArray(data?.assignedClasses) ? data.assignedClasses : undefined,
+    assignedSectionIds: Array.isArray(data?.assignedSectionIds) ? data.assignedSectionIds : undefined,
     assignedClass: data?.assignedClass || undefined,
     classId: data?.classId || undefined,
     className: data?.className || undefined,
@@ -664,13 +701,17 @@ export function notifyUserSubscribers(users: AdminUser[]) {
  * Subscribes to real-time updates for all registered users in Firebase Firestore.
  * Automatically keeps Master Admin in sync with verified accounts.
  */
+let hasHydratedAllUsersPool = false;
+
 export function subscribeToAllUsers(
   onUpdate: (users: AdminUser[]) => void
 ): () => void {
   userSubscribers.add(onUpdate);
 
-  // Immediately notify with current in-memory pool
-  onUpdate([...registeredUsersPool]);
+  // Immediately notify with in-memory pool once real/cached users are populated (or when offline without db)
+  if (hasHydratedAllUsersPool || registeredUsersPool.length > INITIAL_USERS.length || !db) {
+    onUpdate([...registeredUsersPool]);
+  }
 
   if (!db) {
     return () => {
@@ -678,13 +719,119 @@ export function subscribeToAllUsers(
     };
   }
 
-  try {
-    const usersCol = collection(db, 'users');
-    const unsubscribe = onSnapshot(
-      usersCol,
-      (snapshot) => {
+  const unsubShared = createSharedSubscription<AdminUser[]>(
+    'admin:users:all',
+    (emit) => {
+      let disposed = false;
+      let unsub: (() => void) | null = null;
+      let unsubAuthRetry: (() => void) | null = null;
+      let hasRetriedAfterAuth = false;
+      let attachedWithUid: string | null = null;
+      try {
+        const tracker = recordListenerStart({
+          collection: 'users',
+          label: 'admin_all_users',
+          source: 'authService.subscribeToAllUsers',
+        });
+        const usersCol = collection(db, 'users');
+        const attachListener = () => {
+          if (disposed) return;
+          attachedWithUid = auth?.currentUser?.uid || null;
+          if (unsub) {
+            try {
+              unsub();
+            } catch {
+              // ignore
+            }
+            unsub = null;
+          }
+          unsub = onSnapshot(
+            usersCol,
+            (snapshot) => {
+              tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+              const firestoreUsers: AdminUser[] = [];
+              snapshot.forEach((docSnap) => {
+                if (docSnap.exists()) {
+                  const data = docSnap.data();
+                  if (data?.status === 'deleted' || data?.deleted === true || data?.accountStatus === 'deleted') {
+                    return;
+                  }
+                  const norm = normalizeUserRecord(docSnap.id, data);
+                  if (norm.email && norm.email.includes('@') && norm.status !== ('deleted' as any)) {
+                    firestoreUsers.push(norm);
+                  }
+                }
+              });
+
+              const merged = mergeUsers(INITIAL_USERS, firestoreUsers);
+              registeredUsersPool = merged;
+              hasHydratedAllUsersPool = true;
+              emit(merged);
+            },
+            (error: FirestoreError) => {
+              console.info('[Auth Service] All users listener notice:', error.message);
+              if (hasHydratedAllUsersPool || registeredUsersPool.length > INITIAL_USERS.length) {
+                emit(registeredUsersPool);
+              }
+              if (!hasRetriedAfterAuth && auth) {
+                if (!attachedWithUid && auth.currentUser) {
+                  hasRetriedAfterAuth = true;
+                  attachListener();
+                } else if (!auth.currentUser && !unsubAuthRetry) {
+                  unsubAuthRetry = onAuthStateChanged(auth, (user) => {
+                    if (user && !disposed && !hasRetriedAfterAuth) {
+                      hasRetriedAfterAuth = true;
+                      unsubAuthRetry?.();
+                      unsubAuthRetry = null;
+                      attachListener();
+                    }
+                  });
+                }
+              }
+            }
+          );
+        };
+
+        if (auth && !auth.currentUser) {
+          void waitForFirebaseAuthReady(auth).then(() => {
+            if (!disposed) attachListener();
+          });
+        } else {
+          attachListener();
+        }
+
+        return () => {
+          disposed = true;
+          unsubAuthRetry?.();
+          unsub?.();
+          tracker.recordEnd();
+        };
+      } catch (err) {
+        console.info('[Auth Service] Subscribe to all users notice:', err);
+        return () => {};
+      }
+    },
+    (merged) => {
+      if (Array.isArray(merged) && merged.length > 0) {
+        registeredUsersPool = merged;
+        hasHydratedAllUsersPool = true;
+      }
+      onUpdate([...merged]);
+    },
+    {
+      fetchOnce: async () => {
+        await waitForFirebaseAuthReady(auth);
+        const snap = await getDocs(query(collection(db, 'users'), limit(500)));
+        recordOneShotRead({
+          collection: 'users',
+          label: 'admin_all_users_offhours_500',
+          source: 'authService.subscribeToAllUsers',
+          operation: 'getDocs',
+          docCount: snap.size,
+          fromCache: isSnapshotFromCache(snap),
+        });
         const firestoreUsers: AdminUser[] = [];
-        snapshot.forEach((docSnap) => {
+        snap.forEach((docSnap) => {
           if (docSnap.exists()) {
             const data = docSnap.data();
             if (data?.status === 'deleted' || data?.deleted === true || data?.accountStatus === 'deleted') {
@@ -696,27 +843,48 @@ export function subscribeToAllUsers(
             }
           }
         });
-
         const merged = mergeUsers(INITIAL_USERS, firestoreUsers);
         registeredUsersPool = merged;
-        notifyUserSubscribers(merged);
+        hasHydratedAllUsersPool = true;
+        return merged;
       },
-      (error: FirestoreError) => {
-        console.info('[Auth Service] All users listener notice:', error.message);
-        onUpdate(registeredUsersPool);
-      }
-    );
+      metrics: {
+        collection: 'users',
+        label: 'admin_all_users',
+        source: 'authService.subscribeToAllUsers',
+      },
+    }
+  );
 
-    return () => {
-      userSubscribers.delete(onUpdate);
-      unsubscribe();
-    };
-  } catch (err) {
-    console.info('[Auth Service] Subscribe to all users notice:', err);
-    return () => {
-      userSubscribers.delete(onUpdate);
-    };
-  }
+  return () => {
+    userSubscribers.delete(onUpdate);
+    unsubShared();
+  };
+}
+
+const AUTH_ROLE_CACHE_TTL_MS = 60 * 1000;
+const ROLE_RESOLUTION_DEDUPE_TTL_MS = 8 * 1000;
+const INFLIGHT_ROLE_RESOLUTION = new Map<string, Promise<AuthResolutionResult>>();
+const RECENT_ROLE_RESOLUTION = new Map<string, { result: AuthResolutionResult; expiresAt: number }>();
+
+export function invalidateAuthValidationCaches(): void {
+  INFLIGHT_ROLE_RESOLUTION.clear();
+  RECENT_ROLE_RESOLUTION.clear();
+  invalidateSharedCache('auth:');
+}
+
+async function getCachedUserDocData(docId: string): Promise<Record<string, any> | null> {
+  const cleanDocId = (docId || '').trim();
+  if (!db || !cleanDocId) return null;
+  return getCachedOrFetch<Record<string, any> | null>(
+    `auth:userDoc:${cleanDocId}`,
+    async () => {
+      if (!db) return null;
+      const snap = await getDoc(doc(db, 'users', cleanDocId));
+      return snap.exists() ? (snap.data() as Record<string, any>) : null;
+    },
+    AUTH_ROLE_CACHE_TTL_MS
+  );
 }
 
 /**
@@ -730,73 +898,87 @@ export async function validateCRAssignmentOnServer(
   const cleanEmail = (email || '').trim().toLowerCase();
   const cleanUid = (uid || '').trim();
 
-  // 1. Authoritative check from Cloud Firestore crAssignments collection
-  if (db) {
+  // 1. Authoritative check from Cloud Firestore crAssignments collection (cached & deduplicated)
+  if (db && (cleanEmail || cleanUid)) {
     try {
-      if (cleanEmail) {
-        const crSnap = await getDoc(doc(db, 'crAssignments', `cr_${cleanEmail.replace(/[@.]/g, '_')}`));
-        if (crSnap.exists()) {
-          const crData = crSnap.data();
-          if (crData.status === 'active') {
-            return {
-              isCR: true,
-              assignedClass: crData.assignedClass || 'BSCS 3A',
-              status: 'active',
-              assignment: crData,
-            };
-          }
-          if (crData.status === 'revoked') {
-            return {
-              isCR: false,
-              assignedClass: crData.assignedClass || null,
-              status: 'revoked',
-            };
-          }
-        }
-      }
-      if (cleanUid) {
-        // Query crAssignments collection by uid
-        const crCol = collection(db, 'crAssignments');
-        const crQuery = query(crCol, where('uid', '==', cleanUid));
-        const crDocs = await getDocs(crQuery);
-        if (!crDocs.empty) {
-          const crData = crDocs.docs[0].data();
-          if (crData.status === 'active') {
-            return {
-              isCR: true,
-              assignedClass: crData.assignedClass || null,
-              status: 'active',
-              assignment: crData,
-            };
-          }
-          if (crData.status === 'revoked') {
-            return {
-              isCR: false,
-              assignedClass: crData.assignedClass || null,
-              status: 'revoked',
-            };
-          }
-        }
+      const firestoreVerdict = await getCachedOrFetch<{
+        isCR: boolean;
+        assignedClass: string | null;
+        status: 'active' | 'revoked' | 'none';
+        assignment?: any;
+      } | null>(
+        `auth:roleVal:cr:${cleanUid}:${cleanEmail}`,
+        async () => {
+          if (!db) return null;
+          const [crSnap, crDocs, uData] = await Promise.all([
+            cleanEmail
+              ? getDoc(doc(db, 'crAssignments', `cr_${cleanEmail.replace(/[@.]/g, '_')}`)).catch(() => null)
+              : Promise.resolve(null),
+            cleanUid
+              ? getDocs(query(collection(db, 'crAssignments'), where('uid', '==', cleanUid))).catch(() => null)
+              : Promise.resolve(null),
+            cleanUid ? getCachedUserDocData(cleanUid).catch(() => null) : Promise.resolve(null),
+          ]);
 
-        const uSnap = await getDoc(doc(db, 'users', cleanUid));
-        if (uSnap.exists()) {
-          const uData = uSnap.data();
-          if (uData.crStatus === 'active') {
-            return {
-              isCR: true,
-              assignedClass: uData.assignedClass || null,
-              status: 'active',
-            };
+          if (crSnap && crSnap.exists()) {
+            const crData = crSnap.data();
+            if (crData.status === 'active') {
+              return {
+                isCR: true,
+                assignedClass: crData.assignedClass || 'BSCS 3A',
+                status: 'active',
+                assignment: crData,
+              };
+            }
+            if (crData.status === 'revoked') {
+              return {
+                isCR: false,
+                assignedClass: crData.assignedClass || null,
+                status: 'revoked',
+              };
+            }
           }
-          if (uData.crStatus === 'revoked') {
-            return {
-              isCR: false,
-              assignedClass: uData.assignedClass || null,
-              status: 'revoked',
-            };
+
+          if (crDocs && !crDocs.empty) {
+            const crData = crDocs.docs[0].data();
+            if (crData.status === 'active') {
+              return {
+                isCR: true,
+                assignedClass: crData.assignedClass || null,
+                status: 'active',
+                assignment: crData,
+              };
+            }
+            if (crData.status === 'revoked') {
+              return {
+                isCR: false,
+                assignedClass: crData.assignedClass || null,
+                status: 'revoked',
+              };
+            }
           }
-        }
-      }
+
+          if (uData) {
+            if (uData.crStatus === 'active') {
+              return {
+                isCR: true,
+                assignedClass: uData.assignedClass || null,
+                status: 'active',
+              };
+            }
+            if (uData.crStatus === 'revoked') {
+              return {
+                isCR: false,
+                assignedClass: uData.assignedClass || null,
+                status: 'revoked',
+              };
+            }
+          }
+          return null;
+        },
+        AUTH_ROLE_CACHE_TTL_MS
+      );
+      if (firestoreVerdict) return firestoreVerdict;
     } catch (e) {}
   }
 
@@ -839,72 +1021,87 @@ export async function validateGRAssignmentOnServer(
   const cleanEmail = (email || '').trim().toLowerCase();
   const cleanUid = (uid || '').trim();
 
-  if (db) {
+  if (db && (cleanEmail || cleanUid)) {
     try {
-      if (cleanEmail) {
-        const grSnap = await getDoc(doc(db, 'grAssignments', `gr_${cleanEmail.replace(/[@.]/g, '_')}`));
-        if (grSnap.exists()) {
-          const grData = grSnap.data();
-          if (grData.status === 'active') {
-            return {
-              isGR: true,
-              assignedClass: grData.assignedClass || null,
-              status: 'active',
-              assignment: grData,
-            };
-          }
-          if (grData.status === 'revoked') {
-            return {
-              isGR: false,
-              assignedClass: grData.assignedClass || null,
-              status: 'revoked',
-            };
-          }
-        }
-      }
-      if (cleanUid) {
-        const grCol = collection(db, 'grAssignments');
-        const grQuery = query(grCol, where('uid', '==', cleanUid));
-        const grDocs = await getDocs(grQuery);
-        if (!grDocs.empty) {
-          const activeDoc = grDocs.docs.find((d) => d.data().status === 'active');
-          const grData = (activeDoc || grDocs.docs[0]).data();
-          if (grData.status === 'active') {
-            return {
-              isGR: true,
-              assignedClass: grData.assignedClass || null,
-              status: 'active',
-              assignment: grData,
-            };
-          }
-          if (grData.status === 'revoked') {
-            return {
-              isGR: false,
-              assignedClass: grData.assignedClass || null,
-              status: 'revoked',
-            };
-          }
-        }
+      const firestoreVerdict = await getCachedOrFetch<{
+        isGR: boolean;
+        assignedClass: string | null;
+        status: 'active' | 'revoked' | 'none';
+        assignment?: any;
+      } | null>(
+        `auth:roleVal:gr:${cleanUid}:${cleanEmail}`,
+        async () => {
+          if (!db) return null;
+          const [grSnap, grDocs, uData] = await Promise.all([
+            cleanEmail
+              ? getDoc(doc(db, 'grAssignments', `gr_${cleanEmail.replace(/[@.]/g, '_')}`)).catch(() => null)
+              : Promise.resolve(null),
+            cleanUid
+              ? getDocs(query(collection(db, 'grAssignments'), where('uid', '==', cleanUid))).catch(() => null)
+              : Promise.resolve(null),
+            cleanUid ? getCachedUserDocData(cleanUid).catch(() => null) : Promise.resolve(null),
+          ]);
 
-        const uSnap = await getDoc(doc(db, 'users', cleanUid));
-        if (uSnap.exists()) {
-          const uData = uSnap.data();
-          if (uData.grStatus === 'active') {
-            return {
-              isGR: true,
-              assignedClass: uData.assignedClass || null,
-              status: 'active',
-            };
+          if (grSnap && grSnap.exists()) {
+            const grData = grSnap.data();
+            if (grData.status === 'active') {
+              return {
+                isGR: true,
+                assignedClass: grData.assignedClass || null,
+                status: 'active',
+                assignment: grData,
+              };
+            }
+            if (grData.status === 'revoked') {
+              return {
+                isGR: false,
+                assignedClass: grData.assignedClass || null,
+                status: 'revoked',
+              };
+            }
           }
-          if (uData.grStatus === 'revoked') {
-            return {
-              isGR: false,
-              assignedClass: uData.assignedClass || null,
-              status: 'revoked',
-            };
+
+          if (grDocs && !grDocs.empty) {
+            const activeDoc = grDocs.docs.find((d) => d.data().status === 'active');
+            const grData = (activeDoc || grDocs.docs[0]).data();
+            if (grData.status === 'active') {
+              return {
+                isGR: true,
+                assignedClass: grData.assignedClass || null,
+                status: 'active',
+                assignment: grData,
+              };
+            }
+            if (grData.status === 'revoked') {
+              return {
+                isGR: false,
+                assignedClass: grData.assignedClass || null,
+                status: 'revoked',
+              };
+            }
           }
-        }
-      }
+
+          if (uData) {
+            if (uData.grStatus === 'active') {
+              return {
+                isGR: true,
+                assignedClass: uData.assignedClass || null,
+                status: 'active',
+              };
+            }
+            if (uData.grStatus === 'revoked') {
+              return {
+                isGR: false,
+                assignedClass: uData.assignedClass || null,
+                status: 'revoked',
+              };
+            }
+          }
+          return null;
+        },
+        AUTH_ROLE_CACHE_TTL_MS
+      );
+      if (firestoreVerdict) return firestoreVerdict;
     } catch (e) {}
   }
 
@@ -953,86 +1150,97 @@ export async function validateTeacherAssignmentOnServer(
   const cleanEmail = (email || '').trim().toLowerCase();
   const cleanUid = (uid || '').trim();
 
-  // 1. Authoritative Firestore check first
-  if (db) {
+  // 1. Authoritative Firestore check first (cached & deduplicated)
+  if (db && (cleanUid || cleanEmail)) {
     try {
-      // Check user record by UID
-      if (cleanUid) {
-        const uSnap = await getDoc(doc(db, 'users', cleanUid));
-        if (uSnap.exists()) {
-          const uData = uSnap.data();
-          if (uData.teacherStatus === 'revoked') {
-            return { isTeacher: false, assignedSubjects: [], status: 'revoked', teacherName: uData.name };
+      const firestoreVerdict = await getCachedOrFetch<{
+        isTeacher: boolean;
+        assignedSubjects: string[];
+        status: 'active' | 'revoked' | 'none';
+        subjectAccessStatus?: 'active' | 'revoked' | 'none';
+        teacherName?: string;
+        assignment?: any;
+      } | null>(
+        `auth:roleVal:teacher:${cleanUid}:${cleanEmail}`,
+        async () => {
+          if (!db) return null;
+          const staCol = collection(db, 'subjectTeacherAssignments');
+          const staQuery = cleanUid
+            ? query(staCol, where('teacherUid', '==', cleanUid), where('status', '==', 'active'))
+            : query(staCol, where('teacherEmail', '==', cleanEmail), where('status', '==', 'active'));
+
+          const [uData, eData, teacherDoc, staSnap] = await Promise.all([
+            cleanUid ? getCachedUserDocData(cleanUid).catch(() => null) : Promise.resolve(null),
+            cleanEmail
+              ? getCachedUserDocData(cleanEmail.replace(/[@.]/g, '_')).catch(() => null)
+              : Promise.resolve(null),
+            cleanEmail
+              ? getDoc(doc(db, 'teacherAssignments', `teacher_${cleanEmail.replace(/[@.]/g, '_')}`)).catch(() => null)
+              : Promise.resolve(null),
+            getDocs(staQuery).catch(() => null),
+          ]);
+
+          if (uData) {
+            if (uData.teacherStatus === 'revoked') {
+              return { isTeacher: false, assignedSubjects: [], status: 'revoked', teacherName: uData.name };
+            }
+            if (uData.teacherStatus === 'active' || uData.role === 'teacher') {
+              return {
+                isTeacher: true,
+                assignedSubjects: Array.isArray(uData.assignedSubjects) ? uData.assignedSubjects : [],
+                status: 'active',
+                subjectAccessStatus: uData.subjectAccessStatus,
+                teacherName: uData.name,
+              };
+            }
           }
-          if (uData.teacherStatus === 'active' || uData.role === 'teacher') {
+
+          if (eData) {
+            if (eData.teacherStatus === 'revoked') {
+              return { isTeacher: false, assignedSubjects: [], status: 'revoked', teacherName: eData.name };
+            }
+            if (eData.teacherStatus === 'active' || eData.role === 'teacher') {
+              return {
+                isTeacher: true,
+                assignedSubjects: Array.isArray(eData.assignedSubjects) ? eData.assignedSubjects : [],
+                status: 'active',
+                subjectAccessStatus: eData.subjectAccessStatus,
+                teacherName: eData.name,
+              };
+            }
+          }
+
+          if (teacherDoc && teacherDoc.exists()) {
+            const tData = teacherDoc.data();
+            if (tData.status === 'revoked') {
+              return { isTeacher: false, assignedSubjects: [], status: 'revoked', teacherName: tData.name };
+            }
+            if (tData.status === 'active') {
+              return {
+                isTeacher: true,
+                assignedSubjects: Array.isArray(tData.assignedSubjects) ? tData.assignedSubjects : [],
+                status: 'active',
+                subjectAccessStatus: tData.subjectAccessStatus,
+                teacherName: tData.name,
+              };
+            }
+          }
+
+          if (staSnap && !staSnap.empty) {
+            const activeDocs = staSnap.docs.map((d) => d.data());
+            const subjectNames = activeDocs.map((d) => d.subjectName || d.subjectId).filter(Boolean);
             return {
               isTeacher: true,
-              assignedSubjects: Array.isArray(uData.assignedSubjects) ? uData.assignedSubjects : [],
+              assignedSubjects: subjectNames,
               status: 'active',
-              subjectAccessStatus: uData.subjectAccessStatus,
-              teacherName: uData.name,
+              teacherName: activeDocs[0]?.teacherName,
             };
           }
-        }
-      }
-
-      // Check user record by Email
-      if (cleanEmail) {
-        const eSnap = await getDoc(doc(db, 'users', cleanEmail.replace(/[@.]/g, '_')));
-        if (eSnap.exists()) {
-          const eData = eSnap.data();
-          if (eData.teacherStatus === 'revoked') {
-            return { isTeacher: false, assignedSubjects: [], status: 'revoked', teacherName: eData.name };
-          }
-          if (eData.teacherStatus === 'active' || eData.role === 'teacher') {
-            return {
-              isTeacher: true,
-              assignedSubjects: Array.isArray(eData.assignedSubjects) ? eData.assignedSubjects : [],
-              status: 'active',
-              subjectAccessStatus: eData.subjectAccessStatus,
-              teacherName: eData.name,
-            };
-          }
-        }
-
-        // Check teacherAssignments collection by clean email doc
-        const teacherDoc = await getDoc(doc(db, 'teacherAssignments', `teacher_${cleanEmail.replace(/[@.]/g, '_')}`));
-        if (teacherDoc.exists()) {
-          const tData = teacherDoc.data();
-          if (tData.status === 'revoked') {
-            return { isTeacher: false, assignedSubjects: [], status: 'revoked', teacherName: tData.name };
-          }
-          if (tData.status === 'active') {
-            return {
-              isTeacher: true,
-              assignedSubjects: Array.isArray(tData.assignedSubjects) ? tData.assignedSubjects : [],
-              status: 'active',
-              subjectAccessStatus: tData.subjectAccessStatus,
-              teacherName: tData.name,
-            };
-          }
-        }
-      }
-
-      // Check active assignment in subjectTeacherAssignments via targeted query
-      if (cleanUid || cleanEmail) {
-        const staCol = collection(db, 'subjectTeacherAssignments');
-        let staQuery = cleanUid
-          ? query(staCol, where('teacherUid', '==', cleanUid), where('status', '==', 'active'))
-          : query(staCol, where('teacherEmail', '==', cleanEmail), where('status', '==', 'active'));
-
-        const staSnap = await getDocs(staQuery);
-        if (!staSnap.empty) {
-          const activeDocs = staSnap.docs.map((d) => d.data());
-          const subjectNames = activeDocs.map((d) => d.subjectName || d.subjectId).filter(Boolean);
-          return {
-            isTeacher: true,
-            assignedSubjects: subjectNames,
-            status: 'active',
-            teacherName: activeDocs[0]?.teacherName,
-          };
-        }
-      }
+          return null;
+        },
+        AUTH_ROLE_CACHE_TTL_MS
+      );
+      if (firestoreVerdict) return firestoreVerdict;
     } catch (e) {
       console.info('[Auth Service] Teacher assignment lookup notice:', e);
     }
@@ -1095,25 +1303,7 @@ export async function verifyCROperationOnServer(
     return { authorized: true };
   }
 
-  // 1. Check classes collection in Firestore (direct assignment authority)
-  if (db && cleanEmail) {
-    try {
-      const clsSnap = await getDocs(collection(db, 'classes'));
-      for (const d of clsSnap.docs) {
-        const cData = d.data();
-        if (cData.isArchived === true || cData.status === 'Archived' || cData.deactivated === true) {
-          continue;
-        }
-        const cEmail = (cData.assignedCREmail || '').trim().toLowerCase();
-        const gEmail = (cData.assignedGREmail || '').trim().toLowerCase();
-        if (cEmail === cleanEmail || gEmail === cleanEmail) {
-          return { authorized: true };
-        }
-      }
-    } catch (e) {}
-  }
-
-  // 2. Authoritative check on Cloud Firestore crAssignments & grAssignments
+  // 1. Authoritative O(1) & indexed checks on crAssignments, grAssignments, and users
   if (db && (cleanEmail || cleanUid)) {
     try {
       if (cleanEmail) {
@@ -1125,44 +1315,14 @@ export async function verifyCROperationOnServer(
         if (grDoc.exists() && grDoc.data().status === 'active') {
           return { authorized: true };
         }
-
-        const crCol = collection(db, 'crAssignments');
-        const crSnap = await getDocs(query(crCol, where('email', '==', cleanEmail)));
-        if (crSnap.docs.some((d) => d.data().status === 'active')) {
-          return { authorized: true };
-        }
-        const grCol = collection(db, 'grAssignments');
-        const grSnap = await getDocs(query(grCol, where('email', '==', cleanEmail)));
-        if (grSnap.docs.some((d) => d.data().status === 'active')) {
-          return { authorized: true };
-        }
       }
-      if (cleanUid) {
-        const crCol = collection(db, 'crAssignments');
-        const crSnapUid = await getDocs(query(crCol, where('uid', '==', cleanUid)));
-        if (crSnapUid.docs.some((d) => d.data().status === 'active')) {
-          return { authorized: true };
-        }
-        const grCol = collection(db, 'grAssignments');
-        const grSnapUid = await getDocs(query(grCol, where('uid', '==', cleanUid)));
-        if (grSnapUid.docs.some((d) => d.data().status === 'active')) {
-          return { authorized: true };
-        }
-      }
-    } catch (e) {}
-  }
 
-  // 3. Check users collection in Firestore
-  if (db) {
-    try {
       let uData: any = null;
       if (cleanUid) {
-        const uSnapUid = await getDoc(doc(db, 'users', cleanUid));
-        if (uSnapUid.exists()) uData = uSnapUid.data();
+        uData = await getCachedUserDocData(cleanUid);
       }
       if (!uData && cleanEmail) {
-        const uSnap = await getDoc(doc(db, 'users', cleanEmail.replace(/[@.]/g, '_')));
-        if (uSnap.exists()) uData = uSnap.data();
+        uData = await getCachedUserDocData(cleanEmail.replace(/[@.]/g, '_'));
       }
 
       if (uData) {
@@ -1190,10 +1350,40 @@ export async function verifyCROperationOnServer(
           return { authorized: false, error: 'Operation forbidden: Representative access revoked or expired.' };
         }
       }
+
+      // Targeted indexed queries against own crAssignments / grAssignments (never scanning restricted classes collection)
+      if (cleanEmail || cleanUid) {
+        const matchedClassRep = await getCachedOrFetch<boolean>(
+          `auth:classRep:${cleanUid}:${cleanEmail}`,
+          async () => {
+            if (!db) return false;
+            const repQueries: Promise<any>[] = [];
+            if (cleanUid) {
+              repQueries.push(getDocs(query(collection(db, 'crAssignments'), where('uid', '==', cleanUid), limit(5))));
+              repQueries.push(getDocs(query(collection(db, 'grAssignments'), where('uid', '==', cleanUid), limit(5))));
+            }
+            if (cleanEmail) {
+              repQueries.push(getDocs(query(collection(db, 'crAssignments'), where('email', '==', cleanEmail), limit(5))));
+              repQueries.push(getDocs(query(collection(db, 'grAssignments'), where('email', '==', cleanEmail), limit(5))));
+            }
+            const snaps = await Promise.all(repQueries.map((p) => p.catch(() => null)));
+            return snaps.some((snap) =>
+              Boolean(
+                snap &&
+                  snap.docs.some((d: any) => d.data()?.status === 'active')
+              )
+            );
+          },
+          AUTH_ROLE_CACHE_TTL_MS
+        );
+        if (matchedClassRep) {
+          return { authorized: true };
+        }
+      }
     } catch (e) {}
   }
 
-  // 4. Check registeredUsersPool
+  // 2. Check registeredUsersPool
   const foundUser = registeredUsersPool.find(
     (u) =>
       (cleanUid && u.uid === cleanUid) ||
@@ -1223,7 +1413,7 @@ export async function verifyCROperationOnServer(
     }
   }
 
-  // 5. Fallback server validators
+  // 3. Fallback server validators (cached)
   const [fallbackCR, fallbackGR] = await Promise.all([
     validateCRAssignmentOnServer(cleanUid, cleanEmail),
     validateGRAssignmentOnServer(cleanUid, cleanEmail),
@@ -1241,139 +1431,299 @@ export async function verifyCROperationOnServer(
 
 export const verifyRepresentativeOperationOnServer = verifyCROperationOnServer;
 
+export interface RoleQueryCandidate {
+  role?: string | null;
+  roles?: string[] | null;
+  isCR?: boolean | null;
+  crStatus?: string | null;
+  isGR?: boolean | null;
+  grStatus?: string | null;
+  teacherStatus?: string | null;
+  subjectAccessStatus?: string | null;
+  assignedSubjects?: unknown[] | null;
+  pendingInvitationId?: string | null;
+  pendingSubjectId?: string | null;
+  status?: string | null;
+  deleted?: boolean | null;
+}
+
+function isUsableRoleCandidate(docData: RoleQueryCandidate | null | undefined): docData is RoleQueryCandidate {
+  return Boolean(docData && docData.status !== 'deleted' && docData.deleted !== true);
+}
+
+/**
+ * Pure policy helper deciding whether boot/login should execute Firestore teacher-role & invitation queries.
+ * Normal student accounts with an existing user profile and no teacher/invite flags return `false` (0 extra queries).
+ * Unknown profiles (`null`), explicit invite claims, or any teacher/pending-invite/revoked indicator return `true`.
+ */
+export function shouldRunTeacherRoleQueriesForUserDoc(
+  userDoc: RoleQueryCandidate | null | undefined,
+  preMatchedUser?: RoleQueryCandidate | null,
+  options?: { checkTeacherInvite?: boolean }
+): boolean {
+  if (options?.checkTeacherInvite) return true;
+
+  const usablePrimary = isUsableRoleCandidate(userDoc) ? userDoc : null;
+  const usablePool = isUsableRoleCandidate(preMatchedUser) ? preMatchedUser : null;
+  if (!usablePrimary && !usablePool) {
+    return true;
+  }
+
+  const checkCandidate = (c: RoleQueryCandidate | null): boolean => {
+    if (!c) return false;
+    const role = String(c.role || '').trim().toLowerCase();
+    const roles = Array.isArray(c.roles) ? c.roles.map((r) => String(r).trim().toLowerCase()) : [];
+    const tStatus = String(c.teacherStatus || '').trim().toLowerCase();
+    const subjAccess = String(c.subjectAccessStatus || '').trim().toLowerCase();
+
+    return Boolean(
+      role === 'teacher' ||
+        roles.includes('teacher') ||
+        tStatus === 'active' ||
+        tStatus === 'revoked' ||
+        tStatus === 'registration_pending_verification' ||
+        subjAccess === 'active' ||
+        c.pendingInvitationId ||
+        c.pendingSubjectId ||
+        (Array.isArray(c.assignedSubjects) && c.assignedSubjects.length > 0)
+    );
+  };
+
+  return checkCandidate(usablePrimary) || checkCandidate(usablePool);
+}
+
+/**
+ * Pure policy helper deciding whether boot/login should run server CR/GR collection verification queries.
+ * Regular students without CR/GR claims rely on `createSectionRepListenerController` instead of extra boot queries.
+ */
+export function shouldVerifyRepAssignmentOnBoot(
+  userDoc: RoleQueryCandidate | null | undefined,
+  preMatchedUser: RoleQueryCandidate | null | undefined,
+  kind: 'cr' | 'gr'
+): boolean {
+  const usablePrimary = isUsableRoleCandidate(userDoc) ? userDoc : null;
+  const usablePool = isUsableRoleCandidate(preMatchedUser) ? preMatchedUser : null;
+  if (!usablePrimary && !usablePool) {
+    return true;
+  }
+
+  const checkCandidate = (c: RoleQueryCandidate | null): boolean => {
+    if (!c) return false;
+    const role = String(c.role || '').trim().toLowerCase();
+    const roles = Array.isArray(c.roles) ? c.roles.map((r) => String(r).trim().toLowerCase()) : [];
+    if (kind === 'cr') {
+      const crStatus = String(c.crStatus || '').trim().toLowerCase();
+      return Boolean(c.isCR === true || role === 'cr' || roles.includes('cr') || crStatus === 'active' || crStatus === 'revoked');
+    }
+    const grStatus = String(c.grStatus || '').trim().toLowerCase();
+    return Boolean(c.isGR === true || role === 'gr' || roles.includes('gr') || grStatus === 'active' || grStatus === 'revoked');
+  };
+
+  return checkCandidate(usablePrimary) || checkCandidate(usablePool);
+}
+
 /**
  * Validates and resolves an authenticating user's role and account status.
- * Reconciles with server-authoritative CR and Teacher records on every login.
+ * Reconciles with server-authoritative CR and Teacher records when role or invite state warrants verification.
  */
 export async function resolveUserRole(
   identifier: string,
   _password?: string,
-  verifiedUid?: string
+  verifiedUid?: string,
+  options?: { checkTeacherInvite?: boolean }
 ): Promise<AuthResolutionResult> {
   const cleanId = identifier.trim().toLowerCase();
-  console.info('[Auth Service] resolveUserRole invoked for identifier:', cleanId, { verifiedUid });
+  const cleanUid = (verifiedUid || '').trim();
+  const checkTeacherInvite = Boolean(options?.checkTeacherInvite);
+  const dedupeKey = `${cleanId}::${cleanUid}`;
 
-  // 1. Initial Master Admin verification
-  if (cleanId === MASTER_ADMIN_EMAIL.toLowerCase()) {
-    let adminRecord: AdminUser = {
-      id: 'u-admin-master',
-      uid: verifiedUid || 'uid_master_admin',
-      name: 'Hasnain Qadir',
-      email: MASTER_ADMIN_EMAIL,
-      role: 'master_admin',
-      status: 'active',
-      registeredDate: 'Oct 01, 2026',
-      department: 'Central Administration / IT Directorate',
-      avatarUrl: '',
-      profileImage: null,
-    };
+  const recent = RECENT_ROLE_RESOLUTION.get(dedupeKey);
+  if (!checkTeacherInvite && recent && recent.expiresAt > Date.now()) {
+    return recent.result;
+  }
 
-    if (db) {
-      try {
-        const userDocRef = doc(db, 'users', 'master_admin');
-        const emailDocRef = doc(db, 'users', MASTER_ADMIN_EMAIL.replace(/[@.]/g, '_'));
-        const snap = await Promise.race([
-          getDoc(userDocRef),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
-        ]);
-        if (snap && snap.exists()) {
-          const data = snap.data();
-          if (data.status === 'suspended') {
-            return {
-              success: false,
-              isSuspended: true,
-              error: 'This administrative account has been suspended. Please contact IT Security.',
-            };
+  const inflight = !checkTeacherInvite ? INFLIGHT_ROLE_RESOLUTION.get(dedupeKey) : undefined;
+  if (inflight) {
+    return inflight;
+  }
+
+  const runPromise = (async (): Promise<AuthResolutionResult> => {
+    console.info('[Auth Service] resolveUserRole invoked for identifier:', cleanId, { verifiedUid });
+
+    // 1. Initial Master Admin verification
+    if (cleanId === MASTER_ADMIN_EMAIL.toLowerCase()) {
+      let adminRecord: AdminUser = {
+        id: 'u-admin-master',
+        uid: verifiedUid || 'uid_master_admin',
+        name: 'Hasnain Qadir',
+        email: MASTER_ADMIN_EMAIL,
+        role: 'master_admin',
+        status: 'active',
+        registeredDate: 'Oct 01, 2026',
+        department: 'Central Administration / IT Directorate',
+        avatarUrl: '',
+        profileImage: null,
+      };
+
+      if (db) {
+        try {
+          const userDocRef = doc(db, 'users', 'master_admin');
+          const emailDocRef = doc(db, 'users', MASTER_ADMIN_EMAIL.replace(/[@.]/g, '_'));
+          const data = await Promise.race([
+            getCachedUserDocData('master_admin'),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 450)),
+          ]);
+          if (data) {
+            if (data.status === 'suspended') {
+              return {
+                success: false,
+                isSuspended: true,
+                error: 'This administrative account has been suspended. Please contact IT Security.',
+              };
+            }
+            adminRecord = { ...adminRecord, ...data } as AdminUser;
+          } else {
+            console.info('[Auth Service] Fast-tracking Master Admin authentication; background Firestore sync active');
           }
-          adminRecord = { ...adminRecord, ...data } as AdminUser;
-        } else if (!snap) {
-          console.info('[Auth Service] Fast-tracking Master Admin authentication; background Firestore sync active');
-        } else {
-          setDoc(userDocRef, {
+          setDoc(emailDocRef, {
             ...adminRecord,
             createdAt: serverTimestamp(),
             lastLogin: serverTimestamp(),
-          }).catch(() => {});
+          }, { merge: true }).catch(() => {});
+          if (!data) {
+            getDoc(userDocRef).then((snap) => {
+              if (!snap.exists()) {
+                setDoc(userDocRef, {
+                  ...adminRecord,
+                  createdAt: serverTimestamp(),
+                  lastLogin: serverTimestamp(),
+                }).catch(() => {});
+              }
+            }).catch(() => {});
+          }
+        } catch (err) {
+          console.info('[Auth Service] Master Admin Firestore check notice:', err);
         }
-        setDoc(emailDocRef, {
-          ...adminRecord,
-          createdAt: serverTimestamp(),
-          lastLogin: serverTimestamp(),
-        }, { merge: true }).catch(() => {});
-      } catch (err) {
-        console.info('[Auth Service] Master Admin Firestore check notice:', err);
       }
+
+      return {
+        success: true,
+        user: adminRecord,
+        role: 'master_admin',
+      };
     }
 
-    return {
-      success: true,
-      user: adminRecord,
-      role: 'master_admin',
+    const emailSlug = cleanId.includes('@') ? cleanId.replace(/[@.]/g, '_') : '';
+    let networkErrorEncountered = isBrowserNavigatorOffline();
+    const roleQueryTimeoutMs = networkErrorEncountered ? 450 : 3500;
+    const raceWithOfflineTimeout = async <T>(promise: Promise<T>, fallback: T): Promise<T> => {
+      let timerId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          promise.catch((err) => {
+            if (isNetworkOrOfflineException(err)) {
+              networkErrorEncountered = true;
+            }
+            return fallback;
+          }),
+          new Promise<T>((resolve) => {
+            timerId = setTimeout(() => {
+              networkErrorEncountered = true;
+              resolve(fallback);
+            }, roleQueryTimeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timerId !== undefined) clearTimeout(timerId);
+      }
     };
-  }
 
-  // 2. Validate current server-authorized CR, GR & Teacher assignments
-  const [crVerdict, grVerdict, baseTeacherVerdict] = await Promise.all([
-    validateCRAssignmentOnServer(verifiedUid, cleanId),
-    validateGRAssignmentOnServer(verifiedUid, cleanId),
-    validateTeacherAssignmentOnServer(verifiedUid, cleanId),
-  ]);
+    // 2. Load canonical user profile first (or match pool), then conditionally validate CR, GR, and Teacher claims
+    const preMatchedUser = registeredUsersPool.find(
+      (u) =>
+        u.email.toLowerCase() === cleanId ||
+        (u.studentId && u.studentId.toLowerCase() === cleanId) ||
+        (verifiedUid && u.uid === verifiedUid)
+    );
 
-  let teacherVerdict = baseTeacherVerdict;
+    const uidUserDoc =
+      verifiedUid && db
+        ? await raceWithOfflineTimeout(getCachedUserDocData(verifiedUid), null)
+        : null;
 
-  const preMatchedUser = registeredUsersPool.find(
-    (u) =>
-      u.email.toLowerCase() === cleanId ||
-      (u.studentId && u.studentId.toLowerCase() === cleanId) ||
-      (verifiedUid && u.uid === verifiedUid)
-  );
+    const needsEmailSlugDoc = Boolean(emailSlug && db && (!uidUserDoc || uidUserDoc.status === 'deleted' || uidUserDoc.deleted === true) && !preMatchedUser);
+    const emailUserDoc = needsEmailSlugDoc
+      ? await raceWithOfflineTimeout(getCachedUserDocData(emailSlug), null)
+      : null;
 
-  let isExplicitlyRevoked = preMatchedUser?.teacherStatus === 'revoked' || baseTeacherVerdict.status === 'revoked';
-  if (!isExplicitlyRevoked && db) {
-    try {
-      if (verifiedUid) {
-        const uSnap = await getDoc(doc(db, 'users', verifiedUid));
-        if (uSnap.exists() && uSnap.data().teacherStatus === 'revoked') {
-          isExplicitlyRevoked = true;
-        }
-      }
-      if (cleanId) {
-        const eSnap = await getDoc(doc(db, 'users', cleanId.replace(/[@.]/g, '_')));
-        if (eSnap.exists() && eSnap.data().teacherStatus === 'revoked') {
-          isExplicitlyRevoked = true;
-        }
-      }
-    } catch (e) {}
-  }
+    const resolvedProfileDoc =
+      uidUserDoc && uidUserDoc.status !== 'deleted' && uidUserDoc.deleted !== true
+        ? uidUserDoc
+        : emailUserDoc && emailUserDoc.status !== 'deleted' && emailUserDoc.deleted !== true
+          ? emailUserDoc
+          : null;
 
-  if (!isExplicitlyRevoked && !teacherVerdict.isTeacher && db) {
-    try {
-      // 1. Query active subjectTeacherAssignments targeted by UID or Email
-      const staCol = collection(db, 'subjectTeacherAssignments');
-      const staQueries = [];
-      if (verifiedUid) {
-        staQueries.push(query(staCol, where('teacherUid', '==', verifiedUid), where('status', '==', 'active')));
-      }
-      if (cleanId) {
-        staQueries.push(query(staCol, where('teacherEmail', '==', cleanId), where('status', '==', 'active')));
-      }
+    const shouldCheckCR = shouldVerifyRepAssignmentOnBoot(resolvedProfileDoc, preMatchedUser, 'cr');
+    const shouldCheckGR = shouldVerifyRepAssignmentOnBoot(resolvedProfileDoc, preMatchedUser, 'gr');
+    const shouldRunTeacherQueries = shouldRunTeacherRoleQueriesForUserDoc(resolvedProfileDoc, preMatchedUser, {
+      checkTeacherInvite,
+    });
 
-      const staSnaps = await Promise.all(staQueries.map((q) => getDocs(q)));
-      const activeAssignments = staSnaps.flatMap((s) => s.docs.map((d) => d.data()));
+    const [crVerdict, grVerdict, baseTeacherVerdict] = await Promise.all([
+      shouldCheckCR
+        ? raceWithOfflineTimeout(validateCRAssignmentOnServer(verifiedUid, cleanId), {
+            isCR: false,
+            assignedClass: null,
+            status: 'none' as const,
+          })
+        : Promise.resolve({
+            isCR: false,
+            assignedClass: null,
+            status: 'none' as const,
+          }),
+      shouldCheckGR
+        ? raceWithOfflineTimeout(validateGRAssignmentOnServer(verifiedUid, cleanId), {
+            isGR: false,
+            assignedClass: null,
+            status: 'none' as const,
+          })
+        : Promise.resolve({
+            isGR: false,
+            assignedClass: null,
+            status: 'none' as const,
+          }),
+      shouldRunTeacherQueries
+        ? raceWithOfflineTimeout(validateTeacherAssignmentOnServer(verifiedUid, cleanId), {
+            isTeacher: false,
+            assignedSubjects: [],
+            status: 'none' as const,
+          } as Awaited<ReturnType<typeof validateTeacherAssignmentOnServer>>)
+        : Promise.resolve({
+            isTeacher: false,
+            assignedSubjects: [],
+            status: 'none' as const,
+          } as Awaited<ReturnType<typeof validateTeacherAssignmentOnServer>>),
+    ]);
 
-      if (activeAssignments.length > 0) {
-        const assignedNames = Array.from(
-          new Set(activeAssignments.map((a) => a.subjectName || a.subjectId).filter(Boolean))
-        );
-        teacherVerdict = {
-          isTeacher: true,
-          assignedSubjects: assignedNames,
-          status: 'active',
-          teacherName: activeAssignments[0]?.teacherName,
-        };
-      } else {
-        // 2. Query subjectInvitations by claimedByUid / teacherEmail
+    let teacherVerdict = baseTeacherVerdict;
+
+    const isExplicitlyRevoked =
+      preMatchedUser?.teacherStatus === 'revoked' ||
+      baseTeacherVerdict.status === 'revoked' ||
+      uidUserDoc?.teacherStatus === 'revoked' ||
+      emailUserDoc?.teacherStatus === 'revoked';
+
+    if (shouldRunTeacherQueries && !isExplicitlyRevoked && !teacherVerdict.isTeacher && db) {
+      try {
+        const staCol = collection(db, 'subjectTeacherAssignments');
         const invCol = collection(db, 'subjectInvitations');
+        const staQueries = [];
+        // validateTeacherAssignmentOnServer already queried teacherUid if verifiedUid was set; only check missing email fallback
+        if (!verifiedUid && cleanId) {
+          staQueries.push(query(staCol, where('teacherEmail', '==', cleanId), where('status', '==', 'active')));
+        } else if (cleanId) {
+          staQueries.push(query(staCol, where('teacherEmail', '==', cleanId), where('status', '==', 'active')));
+        }
         const invQueries = [];
         if (verifiedUid) {
           invQueries.push(query(invCol, where('claimedByUid', '==', verifiedUid)));
@@ -1382,75 +1732,83 @@ export async function resolveUserRole(
           invQueries.push(query(invCol, where('teacherEmail', '==', cleanId)));
         }
 
-        const invSnaps = await Promise.all(invQueries.map((q) => getDocs(q)));
-        const activeInvs = invSnaps.flatMap((s) => s.docs.map((d) => d.data())).filter(
-          (inv) => inv.status !== 'revoked' && (inv.status === 'claimed' || inv.status === 'active')
-        );
+        const [staSnaps, invSnaps] = await Promise.all([
+          Promise.all(staQueries.map((q) => getDocs(q).catch(() => null))),
+          Promise.all(invQueries.map((q) => getDocs(q).catch(() => null))),
+        ]);
 
-        if (activeInvs.length > 0) {
+        const activeAssignments = staSnaps.flatMap((s) => (s ? s.docs.map((d) => d.data()) : []));
+
+        if (activeAssignments.length > 0) {
+          const assignedNames = Array.from(
+            new Set(activeAssignments.map((a) => a.subjectName || a.subjectId).filter(Boolean))
+          );
           teacherVerdict = {
             isTeacher: true,
-            assignedSubjects: [activeInvs[0].subjectName || activeInvs[0].subjectId],
+            assignedSubjects: assignedNames,
             status: 'active',
-            teacherName: activeInvs[0].teacherName || activeInvs[0].claimedByName,
+            teacherName: activeAssignments[0]?.teacherName,
           };
-        }
-      }
-    } catch (e) {}
-  }
+        } else {
+          const activeInvs = invSnaps
+            .flatMap((s) => (s ? s.docs.map((d) => d.data()) : []))
+            .filter((inv) => inv.status !== 'revoked' && (inv.status === 'claimed' || inv.status === 'active'));
 
-  if (isExplicitlyRevoked) {
-    teacherVerdict = { isTeacher: false, assignedSubjects: [], status: 'revoked' };
-  }
-
-  // 3. Find registered user in memory or Firestore
-  let matchedUser = registeredUsersPool.find(
-    (u) =>
-      u.email.toLowerCase() === cleanId ||
-      (u.studentId && u.studentId.toLowerCase() === cleanId) ||
-      (verifiedUid && u.uid === verifiedUid)
-  );
-
-  if (!matchedUser && db) {
-    try {
-      // 3a. Check by verified UID if available
-      if (verifiedUid) {
-        const uidSnap = await Promise.race([
-          getDoc(doc(db, 'users', verifiedUid)),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
-        ]);
-        if (uidSnap && uidSnap.exists()) {
-          const uData = uidSnap.data();
-          if (uData.status !== 'deleted' && !uData.deleted) {
-            matchedUser = normalizeUserRecord(uidSnap.id, uData);
+          if (activeInvs.length > 0) {
+            teacherVerdict = {
+              isTeacher: true,
+              assignedSubjects: [activeInvs[0].subjectName || activeInvs[0].subjectId],
+              status: 'active',
+              teacherName: activeInvs[0].teacherName || activeInvs[0].claimedByName,
+            };
           }
         }
-      }
+      } catch (e) {}
+    }
 
-      // 3b. Check by email slug (strictly verify UID match to prevent reviving deleted accounts for new UIDs)
-      if (!matchedUser && cleanId.includes('@')) {
-        const userDocRef = doc(db, 'users', cleanId.replace(/[@.]/g, '_'));
-        const snap = await Promise.race([
-          getDoc(userDocRef),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
-        ]);
-        if (snap && snap.exists()) {
-          const data = snap.data();
-          const docUid = data.uid || data.firebaseUid;
-          const isDeleted = data.status === 'deleted' || data.deleted === true;
-          // Only match if not deleted and (no verifiedUid provided, or docUid matches verifiedUid)
-          if (!isDeleted && (!verifiedUid || !docUid || docUid === verifiedUid)) {
-            matchedUser = normalizeUserRecord(snap.id, data);
-          }
-        }
-      }
+    if (isExplicitlyRevoked) {
+      teacherVerdict = { isTeacher: false, assignedSubjects: [], status: 'revoked' };
+    }
 
-      // 3c. Query users collection by email (strictly verify UID match)
-      if (!matchedUser && cleanId.includes('@')) {
-        const emailQuerySnap = await Promise.race([
-          getDocs(query(collection(db, 'users'), where('email', '==', cleanId))),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+    // 3. Find registered user in memory, preloaded user docs, or fallback Firestore queries
+    let matchedUser = registeredUsersPool.find(
+      (u) =>
+        u.email.toLowerCase() === cleanId ||
+        (u.studentId && u.studentId.toLowerCase() === cleanId) ||
+        (verifiedUid && u.uid === verifiedUid)
+    );
+
+    if (!matchedUser && uidUserDoc && verifiedUid) {
+      if (uidUserDoc.status !== 'deleted' && !uidUserDoc.deleted) {
+        matchedUser = normalizeUserRecord(verifiedUid, uidUserDoc);
+      }
+    }
+
+    if (!matchedUser && emailUserDoc && emailSlug) {
+      const docUid = emailUserDoc.uid || emailUserDoc.firebaseUid;
+      const isDeleted = emailUserDoc.status === 'deleted' || emailUserDoc.deleted === true;
+      if (!isDeleted && (!verifiedUid || !docUid || docUid === verifiedUid)) {
+        matchedUser = normalizeUserRecord(emailSlug, emailUserDoc);
+      }
+    }
+
+    if (!matchedUser && db) {
+      try {
+        const [emailQuerySnap, uidQuerySnap] = await Promise.all([
+          cleanId.includes('@')
+            ? Promise.race([
+                getDocs(query(collection(db, 'users'), where('email', '==', cleanId))),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+              ])
+            : Promise.resolve(null),
+          verifiedUid
+            ? Promise.race([
+                getDocs(query(collection(db, 'users'), where('uid', '==', verifiedUid))),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+              ])
+            : Promise.resolve(null),
         ]);
+
         if (emailQuerySnap && !emailQuerySnap.empty) {
           const validDoc = emailQuerySnap.docs.find((d) => {
             const data = d.data();
@@ -1462,30 +1820,26 @@ export async function resolveUserRole(
             matchedUser = normalizeUserRecord(validDoc.id, validDoc.data());
           }
         }
-      }
 
-      // 3d. Query users collection by uid
-      if (!matchedUser && verifiedUid) {
-        const uidQuerySnap = await Promise.race([
-          getDocs(query(collection(db, 'users'), where('uid', '==', verifiedUid))),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
-        ]);
-        if (uidQuerySnap && !uidQuerySnap.empty) {
+        if (!matchedUser && uidQuerySnap && !uidQuerySnap.empty) {
           const validDoc = uidQuerySnap.docs.find((d) => d.data().status !== 'deleted' && !d.data().deleted);
           if (validDoc) {
             matchedUser = normalizeUserRecord(validDoc.id, validDoc.data());
           }
         }
+      } catch (err) {
+        console.info('[Auth Service] Remote user lookup notice:', err);
       }
-    } catch (err) {
-      console.info('[Auth Service] Remote user lookup notice:', err);
     }
-  }
 
-  // 3e. Check backend server search endpoint if still not resolved
-  if (!matchedUser && cleanId.includes('@')) {
+  // 3e. Check backend server search endpoint if still not resolved (skipped cleanly offline)
+  if (!matchedUser && cleanId.includes('@') && !isBrowserNavigatorOffline()) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const fetchTimer = controller ? setTimeout(() => controller.abort(), 2500) : null;
     try {
-      const serverRes = await fetch(`/api/admin/search-users?q=${encodeURIComponent(cleanId)}`);
+      const serverRes = await fetch(`/api/admin/search-users?q=${encodeURIComponent(cleanId)}`, {
+        signal: controller?.signal,
+      });
       if (serverRes.ok) {
         const serverData = await serverRes.json();
         const found = serverData?.users?.find((u: any) => {
@@ -1497,9 +1851,13 @@ export async function resolveUserRole(
         if (found) {
           matchedUser = normalizeUserRecord(found.id || found.uid, found);
         }
+      } else if (serverRes.status >= 500) {
+        networkErrorEncountered = true;
       }
     } catch (e) {
-      // Non-blocking server check
+      networkErrorEncountered = true;
+    } finally {
+      if (fetchTimer !== null) clearTimeout(fetchTimer);
     }
   }
 
@@ -1632,6 +1990,13 @@ export async function resolveUserRole(
     }
 
     if (!matchedUser) {
+      if (networkErrorEncountered || isBrowserNavigatorOffline()) {
+        return {
+          success: false,
+          isOffline: true,
+          error: 'Device is offline; unable to verify account profile from server right now.',
+        };
+      }
       return {
         success: false,
         error:
@@ -1896,11 +2261,33 @@ export async function resolveUserRole(
     };
   }
 
-  // 4. If student is not registered, strictly prevent login
+  // 4. If student is not registered, strictly prevent login (preserve offline continuity if network failed)
+  if (networkErrorEncountered || isBrowserNavigatorOffline()) {
+    return {
+      success: false,
+      isOffline: true,
+      error: 'Device is offline; unable to verify account profile from server right now.',
+    };
+  }
   return {
     success: false,
     error: 'Account not registered. If you are a new student, please click "Register New Account" below to register for the 1st semester.',
   };
+  })();
+
+  INFLIGHT_ROLE_RESOLUTION.set(dedupeKey, runPromise);
+  try {
+    const result = await runPromise;
+    if (result.success) {
+      RECENT_ROLE_RESOLUTION.set(dedupeKey, {
+        result,
+        expiresAt: Date.now() + ROLE_RESOLUTION_DEDUPE_TTL_MS,
+      });
+    }
+    return result;
+  } finally {
+    INFLIGHT_ROLE_RESOLUTION.delete(dedupeKey);
+  }
 }
 
 /**
@@ -2374,22 +2761,70 @@ export function subscribeToUserAggregateStats(
     return () => {};
   }
 
-  const docRef = doc(db, 'aggregates', 'userStats');
-  return onSnapshot(
-    docRef,
-    (snapshot) => {
-      if (snapshot.exists()) {
-        const data = snapshot.data() as UserAggregateStats;
-        onUpdate(data);
+  return createSharedSubscription<UserAggregateStats>(
+    'aggregates:userStats',
+    (emit) => {
+      let disposed = false;
+      let unsub: (() => void) | null = null;
+      const docRef = doc(db, 'aggregates', 'userStats');
+      const attach = () => {
+        if (disposed) return;
+        unsub = onSnapshot(
+          docRef,
+          (snapshot) => {
+            if (snapshot.exists()) {
+              const data = snapshot.data() as UserAggregateStats;
+              emit(data);
+            } else if (hasHydratedAllUsersPool || registeredUsersPool.length > INITIAL_USERS.length) {
+              const computed = computeLocalStats(registeredUsersPool);
+              emit(computed);
+              setDoc(docRef, computed, { merge: true }).catch(() => {});
+            }
+          },
+          (err) => {
+            console.info('[Auth Service] Aggregates listener notice:', err.message);
+            if (hasHydratedAllUsersPool || registeredUsersPool.length > INITIAL_USERS.length) {
+              emit(computeLocalStats(registeredUsersPool));
+            }
+          }
+        );
+      };
+      if (auth && !auth.currentUser) {
+        void waitForFirebaseAuthReady(auth).then(() => {
+          if (!disposed) attach();
+        });
       } else {
-        const computed = computeLocalStats(registeredUsersPool);
-        onUpdate(computed);
-        setDoc(docRef, computed, { merge: true }).catch(() => {});
+        attach();
       }
+      return () => {
+        disposed = true;
+        unsub?.();
+      };
     },
-    (err) => {
-      console.info('[Auth Service] Aggregates listener notice:', err.message);
-      onUpdate(computeLocalStats(registeredUsersPool));
+    onUpdate,
+    {
+      fetchOnce: async () => {
+        await waitForFirebaseAuthReady(auth);
+        const docRef = doc(db, 'aggregates', 'userStats');
+        const snap = await getDoc(docRef);
+        recordOneShotRead({
+          collection: 'aggregates',
+          label: 'user_stats_offhours',
+          source: 'authService.subscribeToUserAggregateStats',
+          operation: 'getDoc',
+          docCount: snap.exists() ? 1 : 0,
+          fromCache: isSnapshotFromCache(snap),
+        });
+        if (snap.exists()) {
+          return snap.data() as UserAggregateStats;
+        }
+        return computeLocalStats(registeredUsersPool);
+      },
+      metrics: {
+        collection: 'aggregates',
+        label: 'user_stats_doc',
+        source: 'authService.subscribeToUserAggregateStats',
+      },
     }
   );
 }
@@ -2469,7 +2904,7 @@ export async function reconcileUserRegistryAndAggregates(): Promise<UserAggregat
  * Syncs aggregates/userStats directly from an already-resolved live user list (Master Admin).
  */
 export async function syncAggregateStatsFromUsers(usersList: AdminUser[]): Promise<void> {
-  if (!db) return;
+  if (!db || !Array.isArray(usersList) || usersList.length <= INITIAL_USERS.length) return;
   try {
     const stats = computeLocalStats(usersList);
     await setDoc(doc(db, 'aggregates', 'userStats'), {
@@ -2634,13 +3069,15 @@ export async function recordUserLoginEvent(
       ? 'Active Session'
       : 'Email & Password';
 
-  await recordAuditLog({
-    action: method === 'session' ? 'User Session Active' : 'User Logged In',
-    performedBy: cleanEmail || effectiveUid,
-    details: `${user.name} (${roleLabel}${user.assignedClass ? ` · ${user.assignedClass}` : ''}) signed in via ${methodLabel}.`,
-    category: 'user',
-    status: 'success',
-  });
+  if (method !== 'session') {
+    await recordAuditLog({
+      action: 'User Logged In',
+      performedBy: cleanEmail || effectiveUid,
+      details: `${user.name} (${roleLabel}${user.assignedClass ? ` · ${user.assignedClass}` : ''}) signed in via ${methodLabel}.`,
+      category: 'user',
+      status: 'success',
+    });
+  }
 }
 
 /**
@@ -2653,59 +3090,190 @@ export async function recordAuditLog(
     try {
       await addDoc(collection(db, 'auditLogs'), {
         ...item,
+        ...(auth?.currentUser?.uid ? { actorUid: auth.currentUser.uid } : {}),
         timestamp: serverTimestamp(),
         date: new Date().toISOString(),
       });
+      invalidateSharedCache('admin:auditLogs');
     } catch (err) {
       console.info('[Audit Service] Firestore audit record notice:', err);
     }
   }
 }
 
+function parseAuditTimestampMs(raw: any, fallbackDate?: any): number {
+  if (raw && typeof raw.toDate === 'function') {
+    const ms = raw.toDate().getTime();
+    if (!Number.isNaN(ms)) return ms;
+  }
+  if (raw && typeof raw.seconds === 'number') {
+    return raw.seconds * 1000;
+  }
+  if (typeof raw === 'string' || typeof raw === 'number') {
+    const ms = Date.parse(String(raw));
+    if (!Number.isNaN(ms)) return ms;
+  }
+  if (fallbackDate) {
+    const ms = Date.parse(String(fallbackDate));
+    if (!Number.isNaN(ms)) return ms;
+  }
+  return 0;
+}
+
+function formatAuditTimestampLabel(raw: any, fallbackDate?: any): string {
+  const ms = parseAuditTimestampMs(raw, fallbackDate);
+  if (ms > 0) {
+    return new Date(ms).toLocaleString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+  return 'Just now';
+}
+
+export interface RoleAuditLogItem {
+  id: string;
+  action: string;
+  performedBy: string;
+  targetEmail: string;
+  targetName: string;
+  targetClass: string;
+  reason: string;
+  timestamp: string;
+  timestampMs: number;
+}
+
 /**
- * Subscribes to real-time administrative audit logs from Cloud Firestore auditLogs.
+ * On-demand bounded fetch of administrative audit logs from Cloud Firestore `auditLogs`.
+ * Replaces continuous `onSnapshot` listeners to optimize Firestore read quotas.
  */
-export function subscribeToAuditLogs(
-  onUpdate: (logs: AuditLogItem[]) => void
-): () => void {
-  if (!db) {
-    onUpdate([]);
-    return () => {};
+export async function fetchAuditLogs(
+  maxLogs = 100,
+  options?: { forceRefresh?: boolean }
+): Promise<AuditLogItem[]> {
+  if (!db) return [];
+
+  const boundedLimit = Math.max(10, Math.min(250, Math.floor(maxLogs || 100)));
+  const cacheKey = `admin:auditLogs:${boundedLimit}`;
+  if (options?.forceRefresh) {
+    invalidateSharedCache('admin:auditLogs');
   }
 
-  try {
-    const q = query(collection(db, 'auditLogs'), orderBy('timestamp', 'desc'));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const logs: AuditLogItem[] = [];
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data();
-          const timestamp = data.timestamp?.toDate
-            ? data.timestamp.toDate().toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-            : data.date ? new Date(data.date).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-            : 'Just now';
+  return getCachedOrFetch<AuditLogItem[]>(
+    cacheKey,
+    async () => {
+      const startedAt = Date.now();
+      const q = query(
+        collection(db, 'auditLogs'),
+        orderBy('timestamp', 'desc'),
+        limit(boundedLimit)
+      );
+      const snapshot = await getDocs(q);
+      recordOneShotRead({
+        collection: 'auditLogs',
+        label: `admin_audit_logs_ondemand_${boundedLimit}`,
+        source: 'authService.fetchAuditLogs',
+        operation: 'getDocs',
+        docCount: snapshot.size,
+        fromCache: isSnapshotFromCache(snapshot),
+        durationMs: Date.now() - startedAt,
+        fetchMode: options?.forceRefresh ? 'manual' : 'initial',
+      });
 
-          logs.push({
-            id: docSnap.id,
-            action: data.action || 'System Action',
-            performedBy: data.performedBy || 'System',
-            details: data.details || '',
-            category: data.category || 'security',
-            status: data.status || 'success',
-            timestamp,
-          });
+      const logs: AuditLogItem[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        logs.push({
+          id: docSnap.id,
+          action: data.action || 'System Action',
+          performedBy: data.performedBy || 'System',
+          details: data.details || '',
+          category: data.category || 'security',
+          status: data.status || 'success',
+          timestamp: formatAuditTimestampLabel(data.timestamp, data.date),
         });
-        onUpdate(logs);
-      },
-      (err) => {
-        console.info('[Audit Service] Listener notice:', err.message);
-      }
-    );
-    return unsubscribe;
-  } catch {
-    return () => {};
+      });
+      return logs;
+    },
+    60 * 1000
+  );
+}
+
+/**
+ * On-demand bounded fetch of immutable role-change records from `roleAuditLogs`.
+ * Never opens a live Firestore listener.
+ */
+export async function fetchRoleAuditLogs(
+  maxLogs = 100,
+  options?: { forceRefresh?: boolean }
+): Promise<RoleAuditLogItem[]> {
+  if (!db) return [];
+
+  const boundedLimit = Math.max(10, Math.min(250, Math.floor(maxLogs || 100)));
+  const cacheKey = `admin:roleAuditLogs:${boundedLimit}`;
+  if (options?.forceRefresh) {
+    invalidateSharedCache('admin:roleAuditLogs');
   }
+
+  return getCachedOrFetch<RoleAuditLogItem[]>(
+    cacheKey,
+    async () => {
+      const startedAt = Date.now();
+      let snapshot;
+      try {
+        const orderedQuery = query(
+          collection(db, 'roleAuditLogs'),
+          orderBy('timestamp', 'desc'),
+          limit(boundedLimit)
+        );
+        snapshot = await getDocs(orderedQuery);
+      } catch {
+        const fallbackQuery = query(collection(db, 'roleAuditLogs'), limit(boundedLimit));
+        snapshot = await getDocs(fallbackQuery);
+      }
+
+      recordOneShotRead({
+        collection: 'roleAuditLogs',
+        label: `admin_role_audit_logs_ondemand_${boundedLimit}`,
+        source: 'authService.fetchRoleAuditLogs',
+        operation: 'getDocs',
+        docCount: snapshot.size,
+        fromCache: isSnapshotFromCache(snapshot),
+        durationMs: Date.now() - startedAt,
+        fetchMode: options?.forceRefresh ? 'manual' : 'initial',
+      });
+
+      const logs: RoleAuditLogItem[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        const timestampMs = parseAuditTimestampMs(data.timestamp, data.createdAt || data.date);
+        const subjectInfo = data.subjectName
+          ? `${data.subjectName}${data.subjectCode ? ` (${data.subjectCode})` : ''}`
+          : '';
+        const targetClass =
+          String(data.targetClass || data.assignedClass || '').trim() ||
+          (subjectInfo || 'General Scope');
+
+        logs.push({
+          id: docSnap.id,
+          action: String(data.action || 'ROLE_UPDATED'),
+          performedBy: String(data.performedBy || 'Master Admin'),
+          targetEmail: String(data.targetEmail || data.userEmail || data.targetUid || data.userUid || '—'),
+          targetName: String(data.targetName || data.userName || ''),
+          targetClass: subjectInfo && targetClass !== subjectInfo ? `${targetClass} · ${subjectInfo}` : targetClass,
+          reason: String(data.reason || ''),
+          timestamp: formatAuditTimestampLabel(data.timestamp, data.createdAt || data.date),
+          timestampMs,
+        });
+      });
+
+      logs.sort((a, b) => b.timestampMs - a.timestampMs);
+      return logs;
+    },
+    60 * 1000
+  );
 }
 
 /**
@@ -3015,14 +3583,11 @@ export async function revokeCRAccess(
         }, { merge: true }).catch(() => {});
       }
 
-      // Clear from classes collection
+      // Clear from classes collection using targeted query
       try {
-        const clsSnap = await getDocs(collection(db, 'classes'));
+        const clsSnap = await getDocs(query(collection(db, 'classes'), where('assignedCREmail', '==', cleanTarget)));
         for (const cDoc of clsSnap.docs) {
-          const cData = cDoc.data();
-          if ((cData.assignedCREmail || '').trim().toLowerCase() === cleanTarget) {
-            await setDoc(cDoc.ref, { assignedCR: null, assignedCREmail: null, updatedAt: serverTimestamp() }, { merge: true });
-          }
+          await setDoc(cDoc.ref, { assignedCR: null, assignedCREmail: null, updatedAt: serverTimestamp() }, { merge: true });
         }
       } catch {}
 
@@ -3198,33 +3763,417 @@ export async function updateUserAccountStatus(
  * Combines in-memory speed, authoritative server validation, and Cloud Firestore listeners
  * for both user documents and crAssignments records.
  */
+export interface SectionRepAssignmentSnapshot {
+  assignedCRUid?: string | null;
+  assignedCREmail?: string | null;
+  assignedGRUid?: string | null;
+  assignedGREmail?: string | null;
+}
+
+export interface SectionRepListenerEligibility {
+  crEligible: boolean;
+  grEligible: boolean;
+  gender: 'male' | 'female';
+  sectionHasActiveCR: boolean;
+  sectionHasActiveGR: boolean;
+  isAssignedCR: boolean;
+  isAssignedGR: boolean;
+}
+
+/**
+ * Pure eligibility resolver determining whether a student account should keep
+ * real-time CR (`crAssignments`) and/or GR (`grAssignments`) listeners active.
+ *
+ * - Boys (`gender !== 'female'`) never listen to `grAssignments`; they only
+ *   listen to `crAssignments` when their section has NO active CR or when they
+ *   themselves are the active CR (to receive revocation updates).
+ * - Girls (`gender === 'female'`) never listen to `crAssignments`; they only
+ *   listen to `grAssignments` when their section has NO active GR or when they
+ *   themselves are the active GR (to receive revocation updates).
+ * - Admins and Teachers never listen to CR or GR assignment docs.
+ */
+export function resolveSectionRepListenerEligibility(
+  user: Pick<
+    AdminUser,
+    'uid' | 'email' | 'gender' | 'role' | 'isCR' | 'crStatus' | 'isGR' | 'grStatus' | 'teacherStatus'
+  >,
+  sectionData?: SectionRepAssignmentSnapshot | null,
+  authUidOverride?: string | null
+): SectionRepListenerEligibility {
+  const cleanEmail = String(user.email || '').trim().toLowerCase();
+  const userId = String(user.uid || authUidOverride || '').trim();
+
+  const isAdminOrTeacher =
+    cleanEmail === MASTER_ADMIN_EMAIL.toLowerCase() ||
+    user.role === 'master_admin' ||
+    user.role === 'teacher' ||
+    user.teacherStatus === 'active' ||
+    user.teacherStatus === 'revoked';
+
+  const rawGender = String(user.gender || '').trim().toLowerCase();
+  const isFemale = rawGender === 'female' || rawGender === 'f' || rawGender === 'girl';
+  const gender: 'male' | 'female' = isFemale ? 'female' : 'male';
+
+  const sectionCRUid = String(sectionData?.assignedCRUid || '').trim();
+  const sectionCREmail = String(sectionData?.assignedCREmail || '').trim().toLowerCase();
+  const sectionHasActiveCR = Boolean(sectionCRUid || sectionCREmail);
+
+  const sectionGRUid = String(sectionData?.assignedGRUid || '').trim();
+  const sectionGREmail = String(sectionData?.assignedGREmail || '').trim().toLowerCase();
+  const sectionHasActiveGR = Boolean(sectionGRUid || sectionGREmail);
+
+  const isAssignedCR = Boolean(
+    (userId && sectionCRUid && userId === sectionCRUid) ||
+      (cleanEmail && sectionCREmail && cleanEmail === sectionCREmail) ||
+      (user.isCR && user.crStatus === 'active')
+  );
+  const isAssignedGR = Boolean(
+    (userId && sectionGRUid && userId === sectionGRUid) ||
+      (cleanEmail && sectionGREmail && cleanEmail === sectionGREmail) ||
+      (user.isGR && user.grStatus === 'active')
+  );
+
+  if (isAdminOrTeacher) {
+    return {
+      crEligible: false,
+      grEligible: false,
+      gender,
+      sectionHasActiveCR,
+      sectionHasActiveGR,
+      isAssignedCR: false,
+      isAssignedGR: false,
+    };
+  }
+
+  return {
+    crEligible: isFemale ? isAssignedCR : !sectionHasActiveCR || isAssignedCR,
+    grEligible: isFemale ? !sectionHasActiveGR || isAssignedGR : isAssignedGR,
+    gender,
+    sectionHasActiveCR,
+    sectionHasActiveGR,
+    isAssignedCR,
+    isAssignedGR,
+  };
+}
+
+export interface SectionRepListenerController {
+  syncWithUser: (markProfileReady?: boolean) => void;
+  dispose: () => void;
+  getState: () => {
+    watchedSectionId: string | null;
+    crActive: boolean;
+    grActive: boolean;
+    sectionReady: boolean;
+    profileReady: boolean;
+  };
+}
+
+/**
+ * Manages section-scoped CR and GR assignment listener lifecycles for a single
+ * student account, reacting to both section rep assignments/revocations and
+ * user profile updates (gender, sectionId transfer, teacher promotion).
+ */
+export function createSectionRepListenerController(params: {
+  getUser: () => AdminUser;
+  getAuthUid?: () => string | undefined;
+  subscribeSection: (
+    sectionId: string,
+    onData: (sectionData: SectionRepAssignmentSnapshot | null) => void,
+    onFallback: () => void
+  ) => () => void;
+  attachCR: () => () => void;
+  attachGR: () => () => void;
+  initialProfileReady?: boolean;
+}): SectionRepListenerController {
+  let disposed = false;
+  let profileReady = Boolean(
+    params.initialProfileReady || String(params.getUser().sectionId || '').trim()
+  );
+  let watchedSectionId: string | null = null;
+  let sectionReady = false;
+  let latestSectionData: SectionRepAssignmentSnapshot | null = null;
+  let sectionCleanup: (() => void) | null = null;
+  let crCleanup: (() => void) | null = null;
+  let grCleanup: (() => void) | null = null;
+
+  const detachCR = () => {
+    if (crCleanup) {
+      const fn = crCleanup;
+      crCleanup = null;
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const detachGR = () => {
+    if (grCleanup) {
+      const fn = grCleanup;
+      grCleanup = null;
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const detachSection = () => {
+    if (sectionCleanup) {
+      const fn = sectionCleanup;
+      sectionCleanup = null;
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const evaluate = () => {
+    if (disposed) return;
+    const user = params.getUser();
+    const cleanEmail = String(user.email || '').trim().toLowerCase();
+    const isAdminOrTeacher =
+      cleanEmail === MASTER_ADMIN_EMAIL.toLowerCase() ||
+      user.role === 'master_admin' ||
+      user.role === 'teacher' ||
+      user.teacherStatus === 'active' ||
+      user.teacherStatus === 'revoked';
+
+    if (isAdminOrTeacher) {
+      detachSection();
+      watchedSectionId = null;
+      sectionReady = false;
+      latestSectionData = null;
+      detachCR();
+      detachGR();
+      return;
+    }
+
+    if (!profileReady) {
+      return;
+    }
+
+    if (watchedSectionId && !sectionReady) {
+      return;
+    }
+
+    const eligibility = resolveSectionRepListenerEligibility(
+      user,
+      latestSectionData,
+      params.getAuthUid?.()
+    );
+
+    if (eligibility.crEligible) {
+      if (!crCleanup) {
+        crCleanup = params.attachCR();
+      }
+    } else {
+      detachCR();
+    }
+
+    if (eligibility.grEligible) {
+      if (!grCleanup) {
+        grCleanup = params.attachGR();
+      }
+    } else {
+      detachGR();
+    }
+  };
+
+  const syncWithUser = (markProfileReady = false) => {
+    if (disposed) return;
+    if (markProfileReady) {
+      profileReady = true;
+    }
+
+    const user = params.getUser();
+    const cleanEmail = String(user.email || '').trim().toLowerCase();
+    const isAdminOrTeacher =
+      cleanEmail === MASTER_ADMIN_EMAIL.toLowerCase() ||
+      user.role === 'master_admin' ||
+      user.role === 'teacher' ||
+      user.teacherStatus === 'active' ||
+      user.teacherStatus === 'revoked';
+
+    if (isAdminOrTeacher) {
+      detachSection();
+      watchedSectionId = null;
+      sectionReady = false;
+      latestSectionData = null;
+      detachCR();
+      detachGR();
+      return;
+    }
+
+    const desiredSectionId = String(user.sectionId || '').trim();
+    if (desiredSectionId) {
+      profileReady = true;
+    }
+
+    if (desiredSectionId !== (watchedSectionId || '')) {
+      detachSection();
+      watchedSectionId = desiredSectionId || null;
+      latestSectionData = null;
+      sectionReady = !watchedSectionId;
+
+      if (watchedSectionId) {
+        const targetSectionId = watchedSectionId;
+        let pendingCleanup: (() => void) | null = null;
+        let closedDuringSubscribe = false;
+        const unsub = params.subscribeSection(
+          targetSectionId,
+          (data) => {
+            if (disposed || watchedSectionId !== targetSectionId) return;
+            sectionReady = true;
+            latestSectionData = data;
+            evaluate();
+          },
+          () => {
+            if (disposed || watchedSectionId !== targetSectionId) return;
+            sectionReady = true;
+            latestSectionData = null;
+            evaluate();
+          }
+        );
+        if (disposed || watchedSectionId !== targetSectionId) {
+          closedDuringSubscribe = true;
+          try {
+            unsub();
+          } catch {
+            // ignore
+          }
+        } else {
+          pendingCleanup = unsub;
+        }
+        if (!closedDuringSubscribe) {
+          sectionCleanup = pendingCleanup;
+        }
+        return;
+      }
+    }
+
+    evaluate();
+  };
+
+  const dispose = () => {
+    disposed = true;
+    detachCR();
+    detachGR();
+    detachSection();
+    watchedSectionId = null;
+    latestSectionData = null;
+    sectionReady = false;
+  };
+
+  return {
+    syncWithUser,
+    dispose,
+    getState: () => ({
+      watchedSectionId,
+      crActive: Boolean(crCleanup),
+      grActive: Boolean(grCleanup),
+      sectionReady,
+      profileReady,
+    }),
+  };
+}
+
 export function subscribeToUserAccount(
   email: string,
-  onUpdate: (user: AdminUser) => void
+  onUpdate: (user: AdminUser) => void,
+  initialSeedUser?: AdminUser | null
 ): () => void {
   const cleanEmail = email.trim().toLowerCase();
   if (!cleanEmail.includes('@')) {
     return () => {};
   }
 
-  let activeUser: AdminUser = registeredUsersPool.find(
+  const pooledUser = registeredUsersPool.find(
     (u) => u.email.toLowerCase() === cleanEmail
-  ) || {
-    id: `u-${cleanEmail.replace(/[@.]/g, '_')}`,
-    name: cleanEmail.split('@')[0],
-    email: cleanEmail,
-    role: 'student' as UserRole,
-    roles: ['student'] as UserRole[],
-    status: 'active' as UserStatus,
-    registeredDate: 'Today',
-    department: 'Software Engineering',
-  };
+  );
+  const matchingSeed =
+    initialSeedUser && initialSeedUser.email?.trim().toLowerCase() === cleanEmail
+      ? initialSeedUser
+      : null;
+  const authUid = auth?.currentUser?.uid || undefined;
 
-  // 1. Immediately invoke with current state
-  onUpdate({ ...activeUser });
+  const hasAuthoritativeSeed = Boolean(pooledUser || matchingSeed);
+  let activeUser: AdminUser = pooledUser
+    ? {
+        ...pooledUser,
+        uid: pooledUser.uid || matchingSeed?.uid || authUid,
+      }
+    : matchingSeed
+      ? {
+          ...matchingSeed,
+          uid: matchingSeed.uid || authUid,
+        }
+      : {
+          id: authUid || `u-${cleanEmail.replace(/[@.]/g, '_')}`,
+          uid: authUid,
+          name: cleanEmail.split('@')[0],
+          email: cleanEmail,
+          role: 'student' as UserRole,
+          roles: ['student'] as UserRole[],
+          status: 'active' as UserStatus,
+          registeredDate: 'Today',
+          department: 'Software Engineering',
+        };
 
-  // Helper to safely merge updates and notify subscribers
+  if (matchingSeed && !pooledUser) {
+    registeredUsersPool = mergeUsers(registeredUsersPool, [activeUser]);
+  }
+
+  let lastEmittedFingerprint = '';
+  const computeUserFingerprint = (u: AdminUser): string =>
+    JSON.stringify({
+      uid: u.uid,
+      id: u.id,
+      email: u.email,
+      name: u.name,
+      role: u.role,
+      roles: u.roles,
+      status: u.status,
+      isCR: u.isCR,
+      crStatus: u.crStatus,
+      crAcknowledged: u.crAcknowledged,
+      isGR: u.isGR,
+      grStatus: u.grStatus,
+      grAcknowledged: u.grAcknowledged,
+      teacherStatus: u.teacherStatus,
+      subjectAccessStatus: u.subjectAccessStatus,
+      assignedClass: u.assignedClass,
+      classId: u.classId,
+      className: u.className,
+      sectionId: u.sectionId,
+      sectionName: u.sectionName,
+      studentId: u.studentId,
+      gender: u.gender,
+      department: u.department,
+      assignedSubjects: u.assignedSubjects,
+      profileVersion: u.profileImage?.version ?? null,
+      profilePublicId: u.profileImage?.publicId ?? null,
+    });
+
+  // 1. Seed fingerprint from current state; only emit immediately when we have a real pooled record
+  // that differs from the caller's already-hydrated seedUser. Never emit a uid-less placeholder that
+  // would clobber instant-hydrated user state and trigger setSharedCacheUserScope(null) listener churn.
+  lastEmittedFingerprint = computeUserFingerprint(activeUser);
+  if (hasAuthoritativeSeed && pooledUser && !matchingSeed) {
+    onUpdate({ ...activeUser });
+  }
+
+  let disposed = false;
+
+  let onActiveUserMutated: ((markProfileReady?: boolean) => void) | null = null;
+
+  // Helper to safely merge updates and notify subscribers ONLY when effective fields changed
   const applyUserUpdate = (partial: Partial<AdminUser>, fromCanonicalUidDoc = false) => {
+    if (disposed) return;
     let nextProfileImage = activeUser.profileImage ?? null;
     if (fromCanonicalUidDoc && 'profileImage' in partial) {
       nextProfileImage = partial.profileImage ?? null;
@@ -3241,6 +4190,7 @@ export function subscribeToUserAccount(
     const mergedNext: AdminUser = {
       ...activeUser,
       ...partial,
+      uid: partial.uid || activeUser.uid,
       profileImage: nextProfileImage,
       roles: Array.isArray(partial.roles) && partial.roles.length > 0
         ? partial.roles
@@ -3255,33 +4205,62 @@ export function subscribeToUserAccount(
       mergedNext.teacherStatus === 'revoked' ||
       (activeUser.teacherStatus === 'revoked' && partial.teacherStatus !== 'active');
 
-    activeUser = isRevokedState
+    const candidateUser = isRevokedState
       ? {
           ...mergedNext,
-          role: 'teacher',
-          roles: ['teacher'],
+          role: 'teacher' as UserRole,
+          roles: ['teacher'] as UserRole[],
           isCR: false,
-          crStatus: 'none',
+          crStatus: 'none' as const,
           isGR: false,
-          grStatus: 'none',
-          teacherStatus: 'revoked',
+          grStatus: 'none' as const,
+          teacherStatus: 'revoked' as const,
           assignedSubjects: [],
           assignedClasses: [],
         }
       : mergedNext;
 
-    // Synchronize memory pool (canonically deduplicated)
+    const nextFingerprint = computeUserFingerprint(candidateUser);
+    activeUser = candidateUser;
     registeredUsersPool = mergeUsers(registeredUsersPool, [activeUser]);
+    onActiveUserMutated?.(Boolean(partial.sectionId || partial.gender || fromCanonicalUidDoc));
 
+    // Avoid redundant setCurrentUser objectChurn when multiple listeners confirm identical data
+    if (nextFingerprint === lastEmittedFingerprint) {
+      return;
+    }
+    lastEmittedFingerprint = nextFingerprint;
     onUpdate({ ...activeUser });
   };
 
-  // 2. Authoritative Server-Side Validation on subscription initialization
-  Promise.all([
-    validateCRAssignmentOnServer(activeUser.uid, cleanEmail),
-    validateGRAssignmentOnServer(activeUser.uid, cleanEmail),
-    validateTeacherAssignmentOnServer(activeUser.uid, cleanEmail),
-  ]).then(([crRes, grRes, teacherRes]) => {
+  // 2. Authoritative Server-Side Validation on subscription initialization (gated for standard student accounts)
+  const shouldInitCRCheck = hasAuthoritativeSeed
+    ? shouldVerifyRepAssignmentOnBoot(activeUser, null, 'cr')
+    : true;
+  const shouldInitGRCheck = hasAuthoritativeSeed
+    ? shouldVerifyRepAssignmentOnBoot(activeUser, null, 'gr')
+    : true;
+  const shouldInitTeacherCheck = hasAuthoritativeSeed
+    ? shouldRunTeacherRoleQueriesForUserDoc(activeUser, null)
+    : true;
+
+  if (shouldInitCRCheck || shouldInitGRCheck || shouldInitTeacherCheck) {
+    Promise.all([
+      shouldInitCRCheck
+        ? validateCRAssignmentOnServer(activeUser.uid, cleanEmail)
+        : Promise.resolve({ isCR: false, assignedClass: null, status: 'none' as const }),
+      shouldInitGRCheck
+        ? validateGRAssignmentOnServer(activeUser.uid, cleanEmail)
+        : Promise.resolve({ isGR: false, assignedClass: null, status: 'none' as const }),
+      shouldInitTeacherCheck
+        ? validateTeacherAssignmentOnServer(activeUser.uid, cleanEmail)
+        : Promise.resolve({
+            isTeacher: false,
+            assignedSubjects: [],
+            status: 'none' as const,
+          } as Awaited<ReturnType<typeof validateTeacherAssignmentOnServer>>),
+    ]).then(([crRes, grRes, teacherRes]) => {
+    if (disposed) return;
     if (teacherRes.status === 'revoked') {
       applyUserUpdate({
         role: 'teacher',
@@ -3337,15 +4316,17 @@ export function subscribeToUserAccount(
         grStatus: 'revoked',
       });
     }
-  }).catch((e) => {
-    console.info('[Auth Service] Server CR/GR/Teacher validation notice:', e);
-  });
+    }).catch((e) => {
+      console.info('[Auth Service] Server CR/GR/Teacher validation notice:', e);
+    });
+  }
 
   // 3. Listen to in-app role change events for zero-delay cross-component reactivity
   const handleLocalRoleChange = (e: Event) => {
     const customEvent = e as CustomEvent<AdminUser>;
     const updated = customEvent.detail;
     if (updated && updated.email && updated.email.toLowerCase() === cleanEmail) {
+      invalidateAuthValidationCaches();
       applyUserUpdate(updated);
     }
   };
@@ -3354,236 +4335,286 @@ export function subscribeToUserAccount(
     window.addEventListener('classhub_user_role_changed', handleLocalRoleChange);
   }
 
-  // 4. Live Cloud Firestore real-time subscriptions
+  // 4. Live Cloud Firestore real-time subscriptions (minimized to 1-3 targeted doc listeners per user)
   const unsubs: (() => void)[] = [];
 
   if (db) {
     try {
-      // 4a-0. Direct listener on canonical users/{uid} document when Firebase UID is known
+      const emailSlug = cleanEmail.replace(/[@.]/g, '_');
       const liveUid = auth?.currentUser?.uid || activeUser.uid;
-      if (liveUid && !liveUid.startsWith('uid_')) {
+      const hasCanonicalUid = Boolean(liveUid && !liveUid.startsWith('uid_'));
+
+      // 4a. Primary user profile document listener (prefer canonical users/{uid}; fall back to slug only if missing)
+      let fallbackSlugAttached = false;
+      const attachEmailSlugFallback = () => {
+        if (disposed || fallbackSlugAttached || !db) return;
+        fallbackSlugAttached = true;
+        const slugTracker = recordListenerStart({
+          collection: 'users',
+          label: 'user_account_slug_fallback',
+          source: 'authService.subscribeToUserAccount',
+        });
+        const userDocRef = doc(db, 'users', emailSlug);
+        const unsubSlug = onSnapshot(
+          userDocRef,
+          (snapshot: DocumentSnapshot) => {
+            slugTracker.recordSnapshot(snapshot.exists() ? 1 : 0, isSnapshotFromCache(snapshot));
+            if (snapshot.exists()) {
+              const normalized = normalizeUserRecord(snapshot.id, snapshot.data());
+              applyUserUpdate(normalized, false);
+            }
+            onActiveUserMutated?.(true);
+          },
+          (error: FirestoreError) => {
+            console.info('[Auth Service] User document listener notice:', error.message);
+            onActiveUserMutated?.(true);
+          }
+        );
+        unsubs.push(() => {
+          unsubSlug();
+          slugTracker.recordEnd();
+        });
+      };
+
+      if (hasCanonicalUid && liveUid) {
+        const canonicalTracker = recordListenerStart({
+          collection: 'users',
+          label: 'user_account_canonical_doc',
+          source: 'authService.subscribeToUserAccount',
+        });
         const canonicalDocRef = doc(db, 'users', liveUid);
         const unsubCanonical = onSnapshot(
           canonicalDocRef,
           (snapshot: DocumentSnapshot) => {
+            canonicalTracker.recordSnapshot(snapshot.exists() ? 1 : 0, isSnapshotFromCache(snapshot));
             if (snapshot.exists()) {
               const normalized = normalizeUserRecord(snapshot.id, snapshot.data());
               applyUserUpdate(normalized, true);
+              onActiveUserMutated?.(true);
+            } else {
+              // Legacy account without UID-keyed doc: attach slug fallback on demand
+              attachEmailSlugFallback();
             }
           },
           (error: FirestoreError) => {
             console.info('[Auth Service] Canonical user document listener notice:', error.message);
+            onActiveUserMutated?.(true);
           }
         );
-        unsubs.push(unsubCanonical);
+        unsubs.push(() => {
+          unsubCanonical();
+          canonicalTracker.recordEnd();
+        });
+      } else {
+        attachEmailSlugFallback();
       }
 
-      // 4a. Listen to user profile document in users collection (email slug)
-      const userDocRef = doc(db, 'users', cleanEmail.replace(/[@.]/g, '_'));
-      const unsubUser = onSnapshot(
-        userDocRef,
-        (snapshot: DocumentSnapshot) => {
-          if (snapshot.exists()) {
-            const normalized = normalizeUserRecord(snapshot.id, snapshot.data());
-            applyUserUpdate(normalized, false);
-          }
-        },
-        (error: FirestoreError) => {
-          console.info('[Auth Service] User document listener notice:', error.message);
-        }
-      );
-      unsubs.push(unsubUser);
+      const isKnownAdmin = cleanEmail === MASTER_ADMIN_EMAIL.toLowerCase() || activeUser.role === 'master_admin';
+      const isKnownTeacher =
+        activeUser.role === 'teacher' ||
+        activeUser.teacherStatus === 'active' ||
+        activeUser.teacherStatus === 'revoked';
 
-      // 4a-2. Query users collection by email so user receives updates whether doc is named by UID or email slug
-      const userCol = collection(db, 'users');
-      const userEmailQuery = query(userCol, where('email', '==', cleanEmail));
-      const unsubUserQuery = onSnapshot(
-        userEmailQuery,
-        (snapshot) => {
-          if (!snapshot.empty) {
-            const primaryDoc = snapshot.docs.find((d) => d.id === d.data().uid) || snapshot.docs[0];
-            const isUidDoc = primaryDoc.id === primaryDoc.data()?.uid;
-            const normalized = normalizeUserRecord(primaryDoc.id, primaryDoc.data());
-            applyUserUpdate(normalized, isUidDoc);
-          }
-        },
-        (error: FirestoreError) => {
-          console.info('[Auth Service] User query listener notice:', error.message);
-        }
-      );
-      unsubs.push(unsubUserQuery);
+      // 4b. CR/GR assignment doc listeners ONLY for eligible student/representative accounts (never Admin or Teacher)
+      if (!isKnownAdmin && !isKnownTeacher && db) {
+        const firestoreDb = db;
+        const repController = createSectionRepListenerController({
+          getUser: () => activeUser,
+          getAuthUid: () => auth?.currentUser?.uid,
+          initialProfileReady: Boolean(hasAuthoritativeSeed),
+          subscribeSection: (sectionId, onData, onFallback) => {
+            const secTracker = recordListenerStart({
+              collection: 'sections',
+              label: 'student_section_rep_status_1',
+              source: 'authService.subscribeToUserAccount',
+            });
+            const sectionDocRef = doc(firestoreDb, 'sections', sectionId);
+            const unsubSection = onSnapshot(
+              sectionDocRef,
+              (snap) => {
+                secTracker.recordSnapshot(snap.exists() ? 1 : 0, isSnapshotFromCache(snap));
+                onData(snap.exists() ? (snap.data() as SectionRepAssignmentSnapshot) : null);
+              },
+              () => {
+                onFallback();
+              }
+            );
+            return () => {
+              try {
+                unsubSection();
+              } catch {
+                // ignore
+              }
+              secTracker.recordEnd();
+            };
+          },
+          attachCR: () => {
+            const crTracker = recordListenerStart({
+              collection: 'crAssignments',
+              label: 'user_cr_assignment_doc',
+              source: 'authService.subscribeToUserAccount',
+            });
+            const crDocRef = doc(firestoreDb, 'crAssignments', `cr_${emailSlug}`);
+            const unsubCRDoc = onSnapshot(
+              crDocRef,
+              (snapshot: DocumentSnapshot) => {
+                crTracker.recordSnapshot(snapshot.exists() ? 1 : 0, isSnapshotFromCache(snapshot));
+                if (snapshot.exists()) {
+                  const data = snapshot.data();
+                  if (data?.status === 'active') {
+                    applyUserUpdate({
+                      role: 'cr',
+                      roles: ['student', 'cr'],
+                      isCR: true,
+                      crStatus: 'active',
+                      assignedClass: data.assignedClass || activeUser.assignedClass || undefined,
+                    });
+                  } else if (data?.status === 'revoked') {
+                    const isExplicitRevocation =
+                      data.revokedAt && activeUser.crAssignedAt
+                        ? new Date(data.revokedAt).getTime() > new Date(activeUser.crAssignedAt).getTime()
+                        : Boolean(data.revokedAt && !activeUser.isCR);
+                    if (isExplicitRevocation) {
+                      applyUserUpdate({
+                        role: 'student',
+                        roles: ['student'],
+                        isCR: false,
+                        crStatus: 'revoked',
+                      });
+                    }
+                  }
+                }
+              },
+              (error: FirestoreError) => {
+                console.info('[Auth Service] CR document listener notice:', error.message);
+              }
+            );
+            return () => {
+              try {
+                unsubCRDoc();
+              } catch {
+                // ignore
+              }
+              crTracker.recordEnd();
+            };
+          },
+          attachGR: () => {
+            const grTracker = recordListenerStart({
+              collection: 'grAssignments',
+              label: 'user_gr_assignment_doc',
+              source: 'authService.subscribeToUserAccount',
+            });
+            const grDocRef = doc(firestoreDb, 'grAssignments', `gr_${emailSlug}`);
+            const unsubGRDoc = onSnapshot(
+              grDocRef,
+              (snapshot: DocumentSnapshot) => {
+                grTracker.recordSnapshot(snapshot.exists() ? 1 : 0, isSnapshotFromCache(snapshot));
+                if (snapshot.exists()) {
+                  const data = snapshot.data();
+                  if (data?.status === 'active') {
+                    applyUserUpdate({
+                      role: 'gr',
+                      roles: ['student', 'gr'],
+                      isGR: true,
+                      grStatus: 'active',
+                      isCR: false,
+                      assignedClass: data.assignedClass || activeUser.assignedClass || undefined,
+                    });
+                  } else if (data?.status === 'revoked') {
+                    const isExplicitRevocation =
+                      data.revokedAt && activeUser.grAssignedAt
+                        ? new Date(data.revokedAt).getTime() > new Date(activeUser.grAssignedAt).getTime()
+                        : Boolean(data.revokedAt && !activeUser.isGR);
+                    if (isExplicitRevocation) {
+                      applyUserUpdate({
+                        role: 'student',
+                        roles: ['student'],
+                        isGR: false,
+                        grStatus: 'revoked',
+                      });
+                    }
+                  }
+                }
+              },
+              (error: FirestoreError) => {
+                console.info('[Auth Service] GR document listener notice:', error.message);
+              }
+            );
+            return () => {
+              try {
+                unsubGRDoc();
+              } catch {
+                // ignore
+              }
+              grTracker.recordEnd();
+            };
+          },
+        });
 
-      // 4b. Listen directly to crAssignments document for this user
-      const crDocRef = doc(db, 'crAssignments', `cr_${cleanEmail.replace(/[@.]/g, '_')}`);
-      const unsubCRDoc = onSnapshot(
-        crDocRef,
-        (snapshot: DocumentSnapshot) => {
-          if (snapshot.exists()) {
-            const data = snapshot.data();
-            if (data?.status === 'active') {
-              applyUserUpdate({
-                role: 'cr',
-                roles: ['student', 'cr'],
-                isCR: true,
-                crStatus: 'active',
-                assignedClass: data.assignedClass || activeUser.assignedClass || undefined,
-              });
-            } else if (data?.status === 'revoked') {
-              // Only revoke if revocation timestamp is strictly AFTER appointment timestamp
-              const isExplicitRevocation =
-                data.revokedAt && activeUser.crAssignedAt
-                  ? new Date(data.revokedAt).getTime() > new Date(activeUser.crAssignedAt).getTime()
-                  : Boolean(data.revokedAt && !activeUser.isCR);
-              if (isExplicitRevocation) {
+        onActiveUserMutated = (markProfileReady?: boolean) => {
+          repController.syncWithUser(Boolean(markProfileReady));
+        };
+        repController.syncWithUser(Boolean(hasAuthoritativeSeed));
+        unsubs.push(() => {
+          onActiveUserMutated = null;
+          repController.dispose();
+        });
+      }
+
+      // 4c. Teacher assignment doc listener ONLY for teacher accounts (never students or admin)
+      if (isKnownTeacher && !isKnownAdmin) {
+        const teacherTracker = recordListenerStart({
+          collection: 'teacherAssignments',
+          label: 'user_teacher_assignment_doc',
+          source: 'authService.subscribeToUserAccount',
+        });
+        const teacherDocRef = doc(db, 'teacherAssignments', `teacher_${emailSlug}`);
+        const unsubTeacherDoc = onSnapshot(
+          teacherDocRef,
+          (snapshot: DocumentSnapshot) => {
+            teacherTracker.recordSnapshot(snapshot.exists() ? 1 : 0, isSnapshotFromCache(snapshot));
+            if (snapshot.exists()) {
+              const data = snapshot.data();
+              if (data?.status === 'active') {
                 applyUserUpdate({
-                  role: 'student',
-                  roles: ['student'],
+                  role: 'teacher',
+                  roles: ['teacher'],
+                  teacherStatus: 'active',
+                  subjectAccessStatus: data.subjectAccessStatus ?? activeUser.subjectAccessStatus,
+                  assignedSubjects: Array.isArray(data.assignedSubjects) ? data.assignedSubjects : activeUser.assignedSubjects,
+                });
+              } else if (data?.status === 'revoked') {
+                applyUserUpdate({
+                  role: 'teacher',
+                  roles: ['teacher'],
                   isCR: false,
-                  crStatus: 'revoked',
+                  crStatus: 'none',
+                  teacherStatus: 'revoked',
+                  teacherRevokedAt: data.revokedAt,
+                  teacherRevokedBy: data.revokedBy,
+                  teacherRevocationReason: data.revocationReason,
+                  assignedSubjects: [],
+                  assignedClasses: [],
                 });
               }
             }
+          },
+          (error: FirestoreError) => {
+            console.info('[Auth Service] Teacher document listener notice:', error.message);
           }
-        },
-        (error: FirestoreError) => {
-          console.info('[Auth Service] CR document listener notice:', error.message);
-        }
-      );
-      unsubs.push(unsubCRDoc);
-
-      // 4c. Listen to teacherAssignments document for this user
-      const teacherDocRef = doc(db, 'teacherAssignments', `teacher_${cleanEmail.replace(/[@.]/g, '_')}`);
-      const unsubTeacherDoc = onSnapshot(
-        teacherDocRef,
-        (snapshot: DocumentSnapshot) => {
-          if (snapshot.exists()) {
-            const data = snapshot.data();
-            if (data?.status === 'active') {
-              applyUserUpdate({
-                role: 'teacher',
-                roles: ['teacher'],
-                teacherStatus: 'active',
-                subjectAccessStatus: data.subjectAccessStatus ?? activeUser.subjectAccessStatus,
-                assignedSubjects: Array.isArray(data.assignedSubjects) ? data.assignedSubjects : activeUser.assignedSubjects,
-              });
-            } else if (data?.status === 'revoked') {
-              applyUserUpdate({
-                role: 'teacher',
-                roles: ['teacher'],
-                isCR: false,
-                crStatus: 'none',
-                teacherStatus: 'revoked',
-                teacherRevokedAt: data.revokedAt,
-                teacherRevokedBy: data.revokedBy,
-                teacherRevocationReason: data.revocationReason,
-                assignedSubjects: [],
-                assignedClasses: [],
-              });
-            }
-          }
-        },
-        (error: FirestoreError) => {
-          console.info('[Auth Service] Teacher document listener notice:', error.message);
-        }
-      );
-      unsubs.push(unsubTeacherDoc);
-
-      // 4d. Listen to any crAssignments documents where email matches (only promotes to active CR)
-      const crCol = collection(db, 'crAssignments');
-      const crQuery = query(crCol, where('email', '==', cleanEmail));
-      const unsubCRQuery = onSnapshot(
-        crQuery,
-        (snap) => {
-          if (!snap.empty) {
-            const activeDoc = snap.docs.find((d) => d.data().status === 'active');
-            if (activeDoc) {
-              const data = activeDoc.data();
-              applyUserUpdate({
-                role: 'cr',
-                roles: ['student', 'cr'],
-                isCR: true,
-                crStatus: 'active',
-                assignedClass: data.assignedClass || activeUser.assignedClass || 'BSCS 3A',
-              });
-            }
-          }
-        },
-        (error: FirestoreError) => {
-          console.info('[Auth Service] CR query listener notice:', error.message);
-        }
-      );
-      unsubs.push(unsubCRQuery);
-
-      // 4e. Listen directly to grAssignments document for this user
-      const grDocRef = doc(db, 'grAssignments', `gr_${cleanEmail.replace(/[@.]/g, '_')}`);
-      const unsubGRDoc = onSnapshot(
-        grDocRef,
-        (snapshot: DocumentSnapshot) => {
-          if (snapshot.exists()) {
-            const data = snapshot.data();
-            if (data?.status === 'active') {
-              applyUserUpdate({
-                role: 'gr',
-                roles: ['student', 'gr'],
-                isGR: true,
-                grStatus: 'active',
-                isCR: false,
-                assignedClass: data.assignedClass || activeUser.assignedClass || undefined,
-              });
-            } else if (data?.status === 'revoked') {
-              const isExplicitRevocation =
-                data.revokedAt && activeUser.grAssignedAt
-                  ? new Date(data.revokedAt).getTime() > new Date(activeUser.grAssignedAt).getTime()
-                  : Boolean(data.revokedAt && !activeUser.isGR);
-              if (isExplicitRevocation) {
-                applyUserUpdate({
-                  role: 'student',
-                  roles: ['student'],
-                  isGR: false,
-                  grStatus: 'revoked',
-                });
-              }
-            }
-          }
-        },
-        (error: FirestoreError) => {
-          console.info('[Auth Service] GR document listener notice:', error.message);
-        }
-      );
-      unsubs.push(unsubGRDoc);
-
-      // 4f. Listen to any grAssignments documents where email matches
-      const grCol = collection(db, 'grAssignments');
-      const grQuery = query(grCol, where('email', '==', cleanEmail));
-      const unsubGRQuery = onSnapshot(
-        grQuery,
-        (snap) => {
-          if (!snap.empty) {
-            const activeDoc = snap.docs.find((d) => d.data().status === 'active');
-            if (activeDoc) {
-              const data = activeDoc.data();
-              applyUserUpdate({
-                role: 'gr',
-                roles: ['student', 'gr'],
-                isGR: true,
-                grStatus: 'active',
-                isCR: false,
-                assignedClass: data.assignedClass || activeUser.assignedClass || undefined,
-              });
-            }
-          }
-        },
-        (error: FirestoreError) => {
-          console.info('[Auth Service] GR query listener notice:', error.message);
-        }
-      );
-      unsubs.push(unsubGRQuery);
+        );
+        unsubs.push(() => {
+          unsubTeacherDoc();
+          teacherTracker.recordEnd();
+        });
+      }
     } catch (err) {
       console.info('[Auth Service] Real-time listeners setup notice:', err);
     }
   }
 
   return () => {
+    disposed = true;
     if (typeof window !== 'undefined') {
       window.removeEventListener('classhub_user_role_changed', handleLocalRoleChange);
     }
@@ -3866,15 +4897,20 @@ export async function revokeTeacherAccess(
         { merge: true }
       );
 
-      // Query and revoke all teacherAssignments docs for this email/uid
+      // Query and revoke teacherAssignments docs for this email/uid without scanning entire collection
       try {
-        const tSnap = await getDocs(collection(db, 'teacherAssignments'));
-        for (const tDoc of tSnap.docs) {
-          const tData = tDoc.data();
-          if (
-            (tData.email && tData.email.toLowerCase() === cleanTarget) ||
-            (targetUser.uid && tData.uid === targetUser.uid)
-          ) {
+        const tQueries = [
+          getDocs(query(collection(db, 'teacherAssignments'), where('email', '==', cleanTarget))),
+          ...(targetUser.uid
+            ? [getDocs(query(collection(db, 'teacherAssignments'), where('uid', '==', targetUser.uid)))]
+            : []),
+        ];
+        const tSnaps = await Promise.all(tQueries);
+        const seenT = new Set<string>();
+        for (const snap of tSnaps) {
+          for (const tDoc of snap.docs) {
+            if (seenT.has(tDoc.id)) continue;
+            seenT.add(tDoc.id);
             await setDoc(
               tDoc.ref,
               { status: 'revoked', revokedAt, revokedBy: adminEmail, revocationReason: reason, assignedSubjects: [] },
@@ -3884,15 +4920,20 @@ export async function revokeTeacherAccess(
         }
       } catch (e) {}
 
-      // Revoke any active subjectTeacherAssignments for this teacher
+      // Revoke active subjectTeacherAssignments for this teacher via targeted queries
       try {
-        const staSnap = await getDocs(collection(db, 'subjectTeacherAssignments'));
-        for (const staDoc of staSnap.docs) {
-          const staData = staDoc.data();
-          if (
-            (staData.teacherEmail && staData.teacherEmail.toLowerCase() === cleanTarget) ||
-            (targetUser.uid && staData.teacherUid === targetUser.uid)
-          ) {
+        const staQueries = [
+          getDocs(query(collection(db, 'subjectTeacherAssignments'), where('teacherEmail', '==', cleanTarget))),
+          ...(targetUser.uid
+            ? [getDocs(query(collection(db, 'subjectTeacherAssignments'), where('teacherUid', '==', targetUser.uid)))]
+            : []),
+        ];
+        const staSnaps = await Promise.all(staQueries);
+        const seenSta = new Set<string>();
+        for (const snap of staSnaps) {
+          for (const staDoc of snap.docs) {
+            if (seenSta.has(staDoc.id)) continue;
+            seenSta.add(staDoc.id);
             await setDoc(
               staDoc.ref,
               { status: 'revoked', revokedAt, revokedBy: adminEmail, revocationReason: reason },
@@ -3902,16 +4943,21 @@ export async function revokeTeacherAccess(
         }
       } catch (e) {}
 
-      // Revoke any invitations reserved or claimed by this teacher
+      // Revoke invitations reserved or claimed by this teacher via targeted queries
       try {
-        const invSnap = await getDocs(collection(db, 'subjectInvitations'));
-        for (const invDoc of invSnap.docs) {
-          const invData = invDoc.data();
-          if (
-            (invData.teacherEmail && invData.teacherEmail.toLowerCase() === cleanTarget) ||
-            (invData.claimedByEmail && invData.claimedByEmail.toLowerCase() === cleanTarget) ||
-            (targetUser.uid && invData.teacherUid === targetUser.uid)
-          ) {
+        const invQueries = [
+          getDocs(query(collection(db, 'subjectInvitations'), where('teacherEmail', '==', cleanTarget))),
+          getDocs(query(collection(db, 'subjectInvitations'), where('claimedByEmail', '==', cleanTarget))),
+          ...(targetUser.uid
+            ? [getDocs(query(collection(db, 'subjectInvitations'), where('teacherUid', '==', targetUser.uid)))]
+            : []),
+        ];
+        const invSnaps = await Promise.all(invQueries);
+        const seenInv = new Set<string>();
+        for (const snap of invSnaps) {
+          for (const invDoc of snap.docs) {
+            if (seenInv.has(invDoc.id)) continue;
+            seenInv.add(invDoc.id);
             await setDoc(invDoc.ref, { status: 'revoked', revokedAt, revokedBy: adminEmail }, { merge: true });
           }
         }
@@ -4026,18 +5072,21 @@ export async function deleteUserAccountCompletely(
     console.info('[Auth Service] Backend delete notice:', serverErr);
   }
 
-  // 2. Revoke any active roles in crAssignments
+  // 2. Revoke any active roles in crAssignments via targeted queries
   if (db) {
     try {
-      const crCol = collection(db, 'crAssignments');
-      const crSnap = await getDocs(crCol);
-      for (const d of crSnap.docs) {
-        const data = d.data();
-        if (data.status === 'active') {
-          const matches =
-            (cleanTargetUid && data.uid === cleanTargetUid) ||
-            (cleanTargetEmail && data.email?.toLowerCase() === cleanTargetEmail);
-          if (matches) {
+      const crQueries = [
+        ...(cleanTargetEmail ? [getDocs(query(collection(db, 'crAssignments'), where('email', '==', cleanTargetEmail)))] : []),
+        ...(cleanTargetUid ? [getDocs(query(collection(db, 'crAssignments'), where('uid', '==', cleanTargetUid)))] : []),
+      ];
+      const crSnaps = await Promise.all(crQueries);
+      const seenCr = new Set<string>();
+      for (const snap of crSnaps) {
+        for (const d of snap.docs) {
+          if (seenCr.has(d.id)) continue;
+          seenCr.add(d.id);
+          const data = d.data();
+          if (data.status === 'active') {
             await setDoc(
               doc(db, 'crAssignments', d.id),
               {
@@ -4056,18 +5105,21 @@ export async function deleteUserAccountCompletely(
     }
   }
 
-  // 3. Revoke any active teacher assignments in teacherAssignments
+  // 3. Revoke any active teacher assignments in teacherAssignments via targeted queries
   if (db) {
     try {
-      const teacherCol = collection(db, 'teacherAssignments');
-      const teacherSnap = await getDocs(teacherCol);
-      for (const d of teacherSnap.docs) {
-        const data = d.data();
-        if (data.status === 'active') {
-          const matches =
-            (cleanTargetUid && data.uid === cleanTargetUid) ||
-            (cleanTargetEmail && data.email?.toLowerCase() === cleanTargetEmail);
-          if (matches) {
+      const tQueries = [
+        ...(cleanTargetEmail ? [getDocs(query(collection(db, 'teacherAssignments'), where('email', '==', cleanTargetEmail)))] : []),
+        ...(cleanTargetUid ? [getDocs(query(collection(db, 'teacherAssignments'), where('uid', '==', cleanTargetUid)))] : []),
+      ];
+      const tSnaps = await Promise.all(tQueries);
+      const seenTeacher = new Set<string>();
+      for (const snap of tSnaps) {
+        for (const d of snap.docs) {
+          if (seenTeacher.has(d.id)) continue;
+          seenTeacher.add(d.id);
+          const data = d.data();
+          if (data.status === 'active') {
             await setDoc(
               doc(db, 'teacherAssignments', d.id),
               {
@@ -4098,18 +5150,26 @@ export async function deleteUserAccountCompletely(
     console.info('[Auth Service] Vacate subjects notice:', subjErr);
   }
 
-  // 5. Invalidate/revoke any invitations reserved or claimed by this user
+  // 5. Invalidate/revoke any invitations reserved or claimed by this user via targeted queries
   if (db) {
     try {
-      const invCol = collection(db, 'subjectInvitations');
-      const invSnap = await getDocs(invCol);
-      for (const d of invSnap.docs) {
-        const data = d.data();
-        const matches =
-          (cleanTargetUid && (data.teacherUid === cleanTargetUid || data.reservedForUid === cleanTargetUid)) ||
-          (cleanTargetEmail && (data.teacherEmail?.toLowerCase() === cleanTargetEmail || data.reservedForEmail?.toLowerCase() === cleanTargetEmail));
-
-        if (matches) {
+      const invQueries = [
+        ...(cleanTargetEmail ? [
+          getDocs(query(collection(db, 'subjectInvitations'), where('teacherEmail', '==', cleanTargetEmail))),
+          getDocs(query(collection(db, 'subjectInvitations'), where('reservedForEmail', '==', cleanTargetEmail))),
+        ] : []),
+        ...(cleanTargetUid ? [
+          getDocs(query(collection(db, 'subjectInvitations'), where('teacherUid', '==', cleanTargetUid))),
+          getDocs(query(collection(db, 'subjectInvitations'), where('reservedForUid', '==', cleanTargetUid))),
+        ] : []),
+      ];
+      const invSnaps = await Promise.all(invQueries);
+      const seenInv = new Set<string>();
+      for (const snap of invSnaps) {
+        for (const d of snap.docs) {
+          if (seenInv.has(d.id)) continue;
+          seenInv.add(d.id);
+          const data = d.data();
           if (data.status === 'reserved') {
             await setDoc(
               doc(db, 'subjectInvitations', d.id),
@@ -4289,16 +5349,32 @@ export async function reconcileAllAccountsWithAuth(
           const emailExists = tEmail ? activeEmails.has(tEmail) : false;
 
           if (!uidExists && !emailExists) {
-            // Orphaned teacher on subject! Vacate it!
-            await setDoc(doc(db, 'subjects', sDoc.id), {
-              assignedTeacher: null,
-              teacherEmail: null,
-              teacherUid: null,
-              assignmentId: null,
-              status: 'Unassigned',
-              teacherAssignedAt: null,
-              updatedAt: serverTimestamp(),
-            }, { merge: true });
+            // Orphaned teacher on subject! Vacate both private subject and sanitized public projection atomically!
+            const vacateBatch = writeBatch(db);
+            vacateBatch.set(
+              doc(db, 'subjects', sDoc.id),
+              {
+                assignedTeacher: null,
+                teacherEmail: null,
+                teacherUid: null,
+                assignmentId: null,
+                status: 'Unassigned',
+                teacherAssignedAt: null,
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            );
+            vacateBatch.set(
+              doc(db, 'publicSubjectOfferings', sDoc.id),
+              {
+                assignedTeacher: null,
+                teacherUid: null,
+                status: 'Unassigned',
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            );
+            await vacateBatch.commit();
             vacatedSubjectsCount++;
           }
         }
@@ -4335,5 +5411,134 @@ export async function reconcileAllAccountsWithAuth(
     vacatedSubjectsCount,
     message: `Account registry successfully reconciled. ${vacatedSubjectsCount} orphaned subjects vacated, aggregates updated.`,
   };
+}
+
+export interface ChangePasswordResult {
+  success: boolean;
+  error?: string;
+  code?: string;
+}
+
+/**
+ * Changes the signed-in Firebase Auth user's password via real reauthentication
+ * (`EmailAuthProvider.credential` + `reauthenticateWithCredential` + `updatePassword`).
+ */
+export async function changeAuthenticatedUserPassword(
+  params: {
+    currentPassword: string;
+    newPassword: string;
+  },
+  options?: {
+    currentUserOverride?: {
+      email?: string | null;
+      providerData?: Array<{ providerId?: string | null }>;
+    } | null;
+    reauthenticateFn?: (user: any, credential: any) => Promise<any>;
+    updatePasswordFn?: (user: any, newPassword: string) => Promise<void>;
+    credentialBuilderFn?: (email: string, password: string) => any;
+  }
+): Promise<ChangePasswordResult> {
+  const currentPass = String(params.currentPassword || '');
+  const newPass = String(params.newPassword || '');
+
+  if (!currentPass) {
+    return {
+      success: false,
+      error: 'Please enter your current password.',
+      code: 'MISSING_CURRENT_PASSWORD',
+    };
+  }
+  if (newPass.length < 6) {
+    return {
+      success: false,
+      error: 'New password must be at least 6 characters.',
+      code: 'WEAK_PASSWORD',
+    };
+  }
+  if (currentPass === newPass) {
+    return {
+      success: false,
+      error: 'New password must be different from your current password.',
+      code: 'SAME_PASSWORD',
+    };
+  }
+
+  const activeUser =
+    options && 'currentUserOverride' in options ? options.currentUserOverride : auth?.currentUser;
+
+  if (!activeUser || !activeUser.email) {
+    return {
+      success: false,
+      error: 'No signed-in email/password session found. Please sign in again and retry.',
+      code: 'UNAUTHENTICATED',
+    };
+  }
+
+  const providers = Array.isArray(activeUser.providerData)
+    ? activeUser.providerData.map((p) => String(p?.providerId || '').toLowerCase()).filter(Boolean)
+    : [];
+
+  if (providers.length > 0 && !providers.includes('password')) {
+    return {
+      success: false,
+      error:
+        'This account signs in with Google rather than a ClassHub password. Manage your password in your Google Account settings.',
+      code: 'PASSWORD_PROVIDER_NOT_LINKED',
+    };
+  }
+
+  try {
+    const credFn = options?.credentialBuilderFn || EmailAuthProvider.credential;
+    const reauthFn = options?.reauthenticateFn || reauthenticateWithCredential;
+    const updateFn = options?.updatePasswordFn || updatePassword;
+
+    const credential = credFn(activeUser.email, currentPass);
+    await reauthFn(activeUser as User, credential);
+    await updateFn(activeUser as User, newPass);
+
+    return { success: true };
+  } catch (err: any) {
+    const code = String(err?.code || '').toLowerCase();
+    const message = String(err?.message || '').toLowerCase();
+    if (
+      code.includes('wrong-password') ||
+      code.includes('invalid-credential') ||
+      code.includes('invalid-login-credentials') ||
+      message.includes('wrong-password') ||
+      message.includes('invalid-credential')
+    ) {
+      return {
+        success: false,
+        error: 'Current password is incorrect. Please check and try again.',
+        code: 'WRONG_PASSWORD',
+      };
+    }
+    if (code.includes('weak-password')) {
+      return {
+        success: false,
+        error: 'New password is too weak. Please choose a stronger password.',
+        code: 'WEAK_PASSWORD',
+      };
+    }
+    if (code.includes('requires-recent-login')) {
+      return {
+        success: false,
+        error: 'For security, please log out and sign back in before changing your password.',
+        code: 'REQUIRES_RECENT_LOGIN',
+      };
+    }
+    if (code.includes('too-many-requests')) {
+      return {
+        success: false,
+        error: 'Too many attempts. Please wait a few minutes and try again.',
+        code: 'TOO_MANY_REQUESTS',
+      };
+    }
+    return {
+      success: false,
+      error: 'Unable to update password right now. Please try again later.',
+      code: err?.code || 'PASSWORD_UPDATE_FAILED',
+    };
+  }
 }
 

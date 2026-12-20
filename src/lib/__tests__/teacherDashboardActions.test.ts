@@ -22,20 +22,16 @@ test('TeacherLayout dashboard quick actions synchronously switch tabs and open t
     layoutSrc,
     /const handleQuickUploadDocument = \(\) => \{[\s\S]*?setActiveTab\('documents'\);[\s\S]*?setIsOpenUploadDocModal\(true\);/
   );
-  assert.match(
-    layoutSrc,
-    /const handleQuickCreateNotice = \(\) => \{[\s\S]*?setActiveTab\('notices'\);[\s\S]*?setIsOpenCreateNoticeModal\(true\);/
-  );
 
   // Verify TeacherDashboardView receives the immediate handlers (not bare modal flag toggles)
   assert.match(layoutSrc, /onOpenCreateAssignment=\{handleQuickCreateAssignment\}/);
   assert.match(layoutSrc, /onOpenUploadDocument=\{handleQuickUploadDocument\}/);
-  assert.match(layoutSrc, /onOpenCreateNotice=\{handleQuickCreateNotice\}/);
 
-  // Verify CoordinationHubView receives controlled notice modal props from TeacherLayout
-  assert.match(layoutSrc, /isOpenCreateAnnouncementModal=\{isOpenCreateNoticeModal\}/);
-  assert.match(layoutSrc, /onOpenCreateAnnouncementModal=\{\(\) => setIsOpenCreateNoticeModal\(true\)\}/);
-  assert.match(layoutSrc, /onCloseCreateAnnouncementModal=\{\(\) => setIsOpenCreateNoticeModal\(false\)\}/);
+  // Verify announcement quick-create and modal wiring are completely removed
+  assert.equal(layoutSrc.includes('handleQuickCreateNotice'), false);
+  assert.equal(layoutSrc.includes('onOpenCreateNotice'), false);
+  assert.equal(layoutSrc.includes('isOpenCreateAnnouncementModal'), false);
+  assert.equal(layoutSrc.includes('AnnouncementReadGateModal'), false);
 });
 
 test('TeacherDashboardView quick action buttons enforce immediate touch responsiveness', () => {
@@ -48,37 +44,50 @@ test('TeacherDashboardView quick action buttons enforce immediate touch responsi
 
   assert.ok(quickBarSection.includes('onClick={onOpenCreateAssignment}'));
   assert.ok(quickBarSection.includes('onClick={onOpenUploadDocument}'));
-  assert.ok(quickBarSection.includes('onClick={onOpenCreateNotice}'));
+  assert.equal(quickBarSection.includes('onOpenCreateNotice'), false);
 
   const touchMatches = quickBarSection.match(/touch-manipulation/g) || [];
-  assert.equal(touchMatches.length, 3, 'All three quick action buttons must set touch-manipulation');
+  assert.equal(touchMatches.length, 2, 'Both active quick action buttons must set touch-manipulation');
 
   const activeScaleMatches = quickBarSection.match(/active:scale-\[0\.97\]/g) || [];
-  assert.equal(activeScaleMatches.length, 3, 'All three quick action buttons must provide immediate active press feedback');
+  assert.equal(activeScaleMatches.length, 2, 'Both active quick action buttons must provide immediate active press feedback');
 });
 
-test('CoordinationHubView and services synchronize teacher notice scope and modal controls', () => {
-  const hubSrc = readSource('src/components/common/CoordinationHubView.tsx');
-  const coordSrc = readSource('src/lib/coordinationService.ts');
+test('Coordination Hub UI, service, and Q&A/notification listeners are completely removed across all portals', () => {
+  assert.equal(fs.existsSync(path.join(ROOT, 'src/components/common/CoordinationHubView.tsx')), false);
+  assert.equal(fs.existsSync(path.join(ROOT, 'src/lib/coordinationService.ts')), false);
+
   const teacherSrc = readSource('src/lib/teacherService.ts');
+  assert.equal(teacherSrc.includes('subscribeToTeacherNotices'), false);
 
-  // Controlled + uncontrolled modal support in CoordinationHubView
-  assert.match(hubSrc, /isOpenCreateAnnouncementModal\?: boolean;/);
-  assert.match(hubSrc, /onCloseCreateAnnouncementModal\?: \(\) => void;/);
-  assert.match(hubSrc, /targetClass: resolvedTargetClass,/);
-
-  // Announcement persistence maps canonical subjectId/subjectName/urgent fields
-  assert.match(coordSrc, /subjectId: record\.targetSubjectId \|\| undefined,/);
-  assert.match(coordSrc, /subjectName: record\.targetSubjectName \|\| undefined,/);
-  assert.match(coordSrc, /urgent: record\.priority === 'urgent',/);
-
-  // Teacher notice subscription reads targetSubjectId/targetSubjectName and skips withdrawn notices
-  assert.match(teacherSrc, /if \(data\.status === 'withdrawn'\) return;/);
-  assert.match(teacherSrc, /const resolvedSubjectId = data\.subjectId \|\| data\.targetSubjectId \|\| data\.subject;/);
-  assert.match(teacherSrc, /const resolvedSubjectName = data\.subjectName \|\| data\.targetSubjectName \|\| data\.subject;/);
+  for (const relPath of [
+    'src/App.tsx',
+    'src/components/common/StudentDesktopSidebar.tsx',
+    'src/components/common/SideDrawer.tsx',
+    'src/components/cr/CRLayout.tsx',
+    'src/components/cr/CRSideDrawer.tsx',
+    'src/components/cr/CRDashboardView.tsx',
+    'src/components/teacher/TeacherLayout.tsx',
+    'src/components/teacher/TeacherDashboardView.tsx',
+  ]) {
+    const src = readSource(relPath);
+    for (const token of [
+      'CoordinationHubView',
+      'coordinationService',
+      'Coordination Hub',
+      'showCoordinationHub',
+      'onOpenCoordinationHub',
+      'subscribeToStudentQuestions',
+      'subscribeToTeacherSubjectQuestions',
+      'subscribeToUserNotifications',
+      'subscribeToQuestionReplies',
+    ]) {
+      assert.equal(src.includes(token), false, `${relPath} must not reference ${token}`);
+    }
+  }
 });
 
-test('Scoped content matching aligns teacher notices across single and multi-section assignments', () => {
+test('Scoped content matching aligns teacher content across single and multi-section assignments', () => {
   const secA = {
     subjectId: 'subj_dsa',
     subjectName: 'Data Structures',
@@ -90,12 +99,12 @@ test('Scoped content matching aligns teacher notices across single and multi-sec
     assignedClass: 'BSCS 3B',
   };
 
-  const noticeForSecA = {
+  const contentForSecA = {
     subjectId: 'subj_dsa',
     subjectName: 'Data Structures',
     targetClass: 'BSCS 3A',
   };
 
-  assert.equal(isScopedContentMatch(noticeForSecA, secA, true), true);
-  assert.equal(isScopedContentMatch(noticeForSecA, secB, true), false);
+  assert.equal(isScopedContentMatch(contentForSecA, secA, true), true);
+  assert.equal(isScopedContentMatch(contentForSecA, secB, true), false);
 });

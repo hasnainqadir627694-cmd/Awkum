@@ -16,15 +16,12 @@ import {
   CheckCircle2,
   GraduationCap,
   DoorOpen,
-  Megaphone,
-  Pin,
 } from 'lucide-react';
 import {
   StudentProfile,
   ScheduleItem,
   DocumentItem,
   AssignmentItem,
-  NoticeItem,
 } from '../../data/portalData';
 import { TabType } from '../common/BottomNav';
 import {
@@ -35,13 +32,12 @@ import {
 } from '../../lib/scheduleEngine';
 import { UserAvatar } from '../common/UserAvatar';
 import { useOptionalTeacherIdentity } from '../../contexts/TeacherIdentityContext';
-import { formatCachedTimestamp } from '../../lib/offlineCacheService';
 import {
-  compareAnnouncementsForDisplay,
-  getAuthorRoleLabel,
-  isCRAnnouncement,
-  normalizeAnnouncementAuthorRole,
-} from '../../lib/announcementPolicy';
+  LiveClassCountdownBadge,
+  LiveClassProgressBar,
+} from '../common/LiveClassCountdown';
+import { classifyDocumentFormat } from '../../lib/documentFiles';
+import { downloadDocumentFile } from '../../lib/documentParsers';
 
 interface HomeScreenProps {
   student: StudentProfile;
@@ -49,7 +45,6 @@ interface HomeScreenProps {
   todaySchedule: ScheduleItem[];
   recentDocuments: DocumentItem[];
   dueSoonAssignments: AssignmentItem[];
-  notices: NoticeItem[];
   onChangeTab: (tab: TabType) => void;
   onOpenDocument: (doc: DocumentItem) => void;
   onOpenAssignment: (asg: AssignmentItem) => void;
@@ -66,9 +61,8 @@ interface HomeScreenProps {
   onOpenCRPanel?: () => void;
   totalSubjectsCount?: number;
   liveScheduleState?: LiveScheduleState | null;
+  onLiveBoundaryCrossed?: () => void;
   isOffline?: boolean;
-  announcementsCachedAt?: number | null;
-  onOpenAllAnnouncements?: () => void;
 }
 
 export const HomeScreen: React.FC<HomeScreenProps> = ({
@@ -77,7 +71,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   todaySchedule,
   recentDocuments,
   dueSoonAssignments,
-  notices,
   onChangeTab,
   onOpenDocument,
   onOpenAssignment,
@@ -94,9 +87,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onOpenCRPanel,
   totalSubjectsCount = 0,
   liveScheduleState,
+  onLiveBoundaryCrossed,
   isOffline = false,
-  announcementsCachedAt = null,
-  onOpenAllAnnouncements,
 }) => {
   const resolvedClassName = enrolledClassName || student.program || '';
   const resolvedSectionName = enrolledSectionName || student.section || '';
@@ -242,15 +234,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               </span>
 
               {countdown && (
-                <span className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#668064]/80 border border-[#8EA98B]/40 text-xs sm:text-[13px] font-semibold text-[#FFF9F1] tabular-nums shadow-2xs">
-                  <span
-                    aria-hidden="true"
-                    className="w-2 h-2 rounded-full bg-[#C3DBC0] shrink-0"
-                  />
-                  <span>
-                    {isLiveClass ? `Ends in ${countdown.formatted}` : `Starts in ${countdown.formatted}`}
-                  </span>
-                </span>
+                <LiveClassCountdownBadge
+                  startTime={featuredClass.startTime}
+                  endTime={featuredClass.endTime}
+                  mode={isLiveClass ? 'active' : 'starts_in'}
+                  fallbackFormatted={countdown.formatted}
+                  onBoundaryCrossed={onLiveBoundaryCrossed}
+                />
               )}
             </div>
 
@@ -325,20 +315,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
             {/* Slim Live Session Progress Indicator (Only while class is currently in progress) */}
             {isLiveClass && countdown && (
-              <div className="space-y-1.5 pt-0.5">
-                <div className="w-full h-1.5 rounded-full bg-[#FFF9F1]/12 overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-[#668064] transition-all duration-1000 ease-linear"
-                    style={{
-                      width: `${Math.min(100, Math.max(2, countdown.progressPercentage))}%`,
-                    }}
-                  />
-                </div>
-                <div className="flex items-center justify-between text-[11px] font-medium text-[#E6D8C7]/75 tabular-nums">
-                  <span>In Session</span>
-                  <span>{Math.round(countdown.progressPercentage)}% elapsed</span>
-                </div>
-              </div>
+              <LiveClassProgressBar
+                startTime={featuredClass.startTime}
+                endTime={featuredClass.endTime}
+                fallbackProgress={countdown.progressPercentage}
+              />
             )}
 
             {/* Row 4: Full Weekly Timetable Action */}
@@ -852,202 +833,64 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               No study materials uploaded yet for this semester. Files uploaded by your teachers will appear here.
             </div>
           ) : (
-            recentDocuments.slice(0, 4).map((doc) => (
+            recentDocuments.slice(0, 4).map((doc) => {
+              const formatInfo = classifyDocumentFormat(doc);
+              return (
               <div
                 key={doc.id}
                 onClick={() => onOpenDocument(doc)}
-                className="flex items-center justify-between p-2.5 bg-white border border-[#E6D8C7] rounded-xl hover:border-[#493222] transition-colors cursor-pointer group"
+                className="flex items-center justify-between gap-2 p-2.5 bg-white border border-[#E6D8C7] rounded-xl hover:border-[#493222] transition-colors cursor-pointer group"
               >
-                <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 rounded-lg bg-[#FDE8E4] text-[#C84B31] flex items-center justify-center font-bold text-[10px] uppercase shrink-0">
-                    {doc.fileType}
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`w-9 h-9 rounded-lg flex items-center justify-center font-extrabold text-[10px] tracking-tight uppercase shrink-0 border px-1 ${formatInfo.badgeClasses}`}
+                  >
+                    {formatInfo.badgeLabel}
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <h4 className="text-xs font-semibold text-[#38271C] line-clamp-1 group-hover:text-[#493222]">
                       {doc.title}
                     </h4>
-                    <div className="flex items-center gap-2 text-[10px] text-[#806A56] mt-0.5">
+                    <div className="flex items-center gap-1.5 text-[10px] text-[#806A56] mt-0.5 flex-wrap">
                       <span>{doc.subjectName}</span>
                       <span>·</span>
-                      <span>{doc.fileSize}</span>
+                      <span>{doc.fileSize || formatInfo.categoryLabel}</span>
                       <span>·</span>
                       <span>{doc.uploadDate}</span>
                     </div>
                   </div>
                 </div>
-                <div className="p-1.5 text-[#806A56] group-hover:text-[#493222]">
-                  <Download className="w-4 h-4" />
-                </div>
+                {doc.fileUrl ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void downloadDocumentFile({
+                        fileUrl: doc.fileUrl,
+                        fileName: doc.fileName,
+                        fileType: doc.fileExtension || doc.fileType,
+                        title: doc.title,
+                        docId: doc.id,
+                        subjectId: doc.subjectId,
+                        subjectName: doc.subjectName,
+                      });
+                    }}
+                    className="p-1.5 text-[#806A56] hover:text-[#493222] hover:bg-[#F3E9DD] rounded-lg transition-colors shrink-0 cursor-pointer"
+                    title="Download Document"
+                    aria-label="Download Document"
+                  >
+                    <Download className="w-4 h-4" />
+                  </button>
+                ) : (
+                  <div className="p-1.5 text-[#806A56] group-hover:text-[#493222] shrink-0">
+                    <Download className="w-4 h-4" />
+                  </div>
+                )}
               </div>
-            ))
+              );
+            })
           )}
         </div>
-      </div>
-    );
-  };
-
-  const renderNotices = () => {
-    const sortedNotices = [...notices].sort((a, b) =>
-      compareAnnouncementsForDisplay(
-        {
-          id: a.id,
-          authorRole: a.authorRole,
-          authorName: a.authorName || a.postedBy,
-          pinPriority: a.pinPriority,
-          createdAtMs: a.createdAtMs,
-          date: a.date,
-        },
-        {
-          id: b.id,
-          authorRole: b.authorRole,
-          authorName: b.authorName || b.postedBy,
-          pinPriority: b.pinPriority,
-          createdAtMs: b.createdAtMs,
-          date: b.date,
-        }
-      )
-    );
-    const latestNotices = sortedNotices.slice(0, 4);
-    const savedLabel = formatCachedTimestamp(announcementsCachedAt);
-
-    if (latestNotices.length === 0 && !isOffline) return null;
-
-    return (
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4 shadow-xs space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="w-7 h-7 rounded-lg bg-[#493222] text-[#FFF9F1] flex items-center justify-center shrink-0">
-              <Megaphone className="w-3.5 h-3.5" />
-            </div>
-            <div className="min-w-0">
-              <h3 className="text-xs font-bold text-[#38271C] uppercase tracking-wider truncate">
-                Latest Announcements
-              </h3>
-              <p className="text-[10px] text-[#806A56] truncate">
-                CR/GR pinned top · Teachers &amp; Admin
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {isOffline && savedLabel && (
-              <span className="text-[10px] font-semibold text-[#806A56] bg-[#F8F0E5] border border-[#E6D8C7] px-2 py-0.5 rounded-full">
-                Offline · {savedLabel}
-              </span>
-            )}
-            {onOpenAllAnnouncements && (
-              <button
-                type="button"
-                onClick={onOpenAllAnnouncements}
-                className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#F8F0E5] hover:bg-[#EFE3D3] border border-[#E6D8C7] text-[11px] font-bold text-[#493222] inline-flex items-center gap-1 transition-colors cursor-pointer"
-              >
-                <span>All</span>
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-        </div>
-
-        {latestNotices.length === 0 ? (
-          <div className="py-4 px-3 text-center text-xs text-[#806A56] bg-white/60 rounded-xl border border-dashed border-[#E6D8C7]">
-            No announcements saved for offline viewing yet. Connect once to sync campus notices.
-          </div>
-        ) : (
-          <div className="space-y-2.5">
-            {latestNotices.map((notice) => {
-              const pinnedByCR = isCRAnnouncement({
-                authorRole: notice.authorRole,
-                authorName: notice.authorName || notice.postedBy,
-                pinPriority: notice.pinPriority,
-              });
-              const resolvedRole = normalizeAnnouncementAuthorRole(notice.authorRole);
-              const roleBadge = pinnedByCR
-                ? resolvedRole === 'gr'
-                  ? 'From GR · Pinned Top'
-                  : 'From CR · Pinned Top'
-                : resolvedRole === 'teacher'
-                  ? 'From Teacher'
-                  : 'From Admin';
-
-              return (
-                <div
-                  key={notice.id}
-                  onClick={onOpenAllAnnouncements}
-                  role={onOpenAllAnnouncements ? 'button' : undefined}
-                  tabIndex={onOpenAllAnnouncements ? 0 : undefined}
-                  onKeyDown={
-                    onOpenAllAnnouncements
-                      ? (e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            onOpenAllAnnouncements();
-                          }
-                        }
-                      : undefined
-                  }
-                  className={`p-3.5 rounded-xl border transition-colors ${
-                    pinnedByCR
-                      ? 'bg-[#FFFDF9] border-[#493222]/35 shadow-2xs'
-                      : 'bg-white border-[#E6D8C7]'
-                  } ${onOpenAllAnnouncements ? 'cursor-pointer hover:border-[#493222]/55' : ''}`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold tracking-wide ${
-                          pinnedByCR
-                            ? 'bg-[#493222] text-[#FFF9F1]'
-                            : resolvedRole === 'teacher'
-                              ? 'bg-[#EAF2E9] text-[#4A6148]'
-                              : 'bg-[#F8F0E5] text-[#493222] border border-[#E6D8C7]'
-                        }`}
-                      >
-                        {pinnedByCR && <Pin className="w-2.5 h-2.5" />}
-                        <span>{roleBadge}</span>
-                      </span>
-                      {notice.targetGender === 'male' && (
-                        <span className="text-[10px] font-bold text-[#3A7BD5] bg-[#F0F5FA] px-2 py-0.5 rounded-md">
-                          Boys Only
-                        </span>
-                      )}
-                      {notice.targetGender === 'female' && (
-                        <span className="text-[10px] font-bold text-[#2F4F2E] bg-[#EAF2E9] px-2 py-0.5 rounded-md">
-                          Girls Only
-                        </span>
-                      )}
-                      {notice.urgent && (
-                        <span className="text-[10px] font-bold text-[#C84B31] bg-[#FDE8E4] px-2 py-0.5 rounded-md">
-                          Urgent
-                        </span>
-                      )}
-                    </div>
-                    {notice.date && (
-                      <span className="text-[10px] font-medium text-[#806A56] tabular-nums">
-                        {notice.date}
-                      </span>
-                    )}
-                  </div>
-
-                  <h4 className="text-xs font-bold text-[#38271C] leading-snug">
-                    {notice.title}
-                  </h4>
-                  <p className="text-[11px] text-[#806A56] mt-1 line-clamp-2 leading-relaxed">
-                    {notice.content}
-                  </p>
-                  <div className="mt-2 pt-2 border-t border-[#E6D8C7]/70 flex items-center justify-between gap-2 text-[10px] text-[#806A56]">
-                    <span className="truncate font-semibold text-[#493222]">
-                      Announced by {notice.authorName || notice.postedBy || getAuthorRoleLabel(resolvedRole)}
-                      {notice.subjectName ? ` · ${notice.subjectName}` : ''}
-                    </span>
-                    {onOpenAllAnnouncements && (
-                      <span className="text-[#493222] font-bold shrink-0">Read →</span>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
       </div>
     );
   };
@@ -1055,10 +898,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   return (
     <>
       {/* =========================================================================
-          VIEW A: MOBILE VIEW (Screens < 1024px)
+          VIEW A: MOBILE VIEW (Screens < 768px)
           Strictly preserves the exact existing mobile layout, order, spacing & padding
          ========================================================================= */}
-      <div className="space-y-4 pb-20 lg:hidden">
+      <div className="space-y-4 pb-20 md:hidden">
         {/* Friendly Greeting Header */}
         <div className="flex items-center justify-between gap-2 pt-1">
           <div className="min-w-0">
@@ -1097,16 +940,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
         {/* 6. Recent Class Materials */}
         {renderRecentMaterials()}
-
-        {/* 7. University Announcement Notice */}
-        {renderNotices()}
       </div>
 
       {/* =========================================================================
-          VIEW B: DESKTOP VIEW (Screens >= 1024px)
+          VIEW B: DESKTOP VIEW (Screens >= 768px)
           Balanced 2-column university management dashboard with 4-column metric cards
          ========================================================================= */}
-      <div className="hidden lg:block space-y-5 pb-8">
+      <div className="hidden md:block space-y-5 pb-8">
         {/* Desktop Greeting Header */}
         <div className="flex items-center justify-between pb-1">
           <div>
@@ -1131,23 +971,22 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         {/* Hero Class in Progress / Next Class banner */}
         {renderHeroClass()}
 
-        {/* Metrics Grid: 4 columns on desktop for balanced proportions */}
-        {renderMetricsGrid('grid-cols-4 gap-4')}
+        {/* Metrics Grid: 2 cols on compact desktop (md), 4 cols on standard/wide desktop (lg+) */}
+        {renderMetricsGrid('grid-cols-2 lg:grid-cols-4 gap-4')}
 
         {/* 2-Column Responsive Dashboard Split */}
-        <div className="grid grid-cols-12 gap-5 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* Left / Primary Column (7 cols): Today's Schedule & Recent Study Materials */}
-          <div className="col-span-7 space-y-5">
+          <div className="lg:col-span-7 space-y-5">
             {renderTodaysSchedule()}
             {renderRecentMaterials()}
           </div>
 
-          {/* Right / Secondary Column (5 cols): Academic Identity + CR Panel Tile + Due Soon Assignments + Official Notices */}
-          <div className="col-span-5 space-y-5">
+          {/* Right / Secondary Column (5 cols): Academic Identity + CR Panel Tile + Due Soon Assignments */}
+          <div className="lg:col-span-5 space-y-5">
             {renderAcademicIdentityCard()}
             {renderCRCard()}
             {renderDueSoonAssignments()}
-            {renderNotices()}
           </div>
         </div>
       </div>

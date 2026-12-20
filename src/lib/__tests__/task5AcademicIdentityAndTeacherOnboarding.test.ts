@@ -9,11 +9,22 @@ import type {
   AcademicStructureTxContext,
   AcademicVerifiedCaller,
 } from '../../server/academicStructureHandler';
-import type {
-  TeacherInvitationDbAdapter,
-  TeacherInvitationTxContext,
+import express from 'express';
+import {
+  createTeacherInvitationRouter,
+  generateDistinctInvitationCredentials,
+  generateSecureInvitationCode,
+  generateSecureInvitationPassword,
+  hashInvitationPassword,
+  type TeacherInvitationDbAdapter,
+  type TeacherInvitationTxContext,
 } from '../../server/teacherInvitationHandler';
-import { computeRevocationNoticePolicy } from '../multiSubjectTeachingPolicy';
+import {
+  areInvitationCredentialsDistinct,
+  computeRevocationNoticePolicy,
+  isStandardInvitationCode,
+  isStandardInvitationPassword,
+} from '../multiSubjectTeachingPolicy';
 import {
   classifyCatalogSubjectConflict,
   normalizeAcademicText,
@@ -899,5 +910,259 @@ test('Scenarios F & G: Teacher manages PF101 in BSSE Section A and Section B ind
     assert.ok(teacherLayoutSrc.includes('setAssignments([])'));
   } finally {
     await srv.close();
+  }
+});
+
+test('Standardized XXXX-XXXX invitation codes & xxx-xxx-xxx passwords are always formal, distinct, collision-free across same-named sections, and reject unused legacy invites', async () => {
+  // 1. Validate 250 generated credential pairs for strict format and distinctness
+  const generatedCodes = new Set<string>();
+  for (let i = 0; i < 250; i++) {
+    const code = generateSecureInvitationCode('CS-101');
+    const pass = generateSecureInvitationPassword();
+    assert.equal(isStandardInvitationCode(code), true, `Unexpected code format: ${code}`);
+    assert.equal(isStandardInvitationPassword(pass), true, `Unexpected password format: ${pass}`);
+    assert.equal(areInvitationCredentialsDistinct(code, pass), true, `Code and password must be distinct: ${code} vs ${pass}`);
+    assert.notEqual(code, pass);
+    generatedCodes.add(code);
+
+    const pair = generateDistinctInvitationCredentials('Programming Fundamentals');
+    assert.equal(isStandardInvitationCode(pair.invitationCode), true);
+    assert.equal(isStandardInvitationPassword(pair.invitationPassword), true);
+    assert.equal(areInvitationCredentialsDistinct(pair.invitationCode, pair.invitationPassword), true);
+  }
+  assert.equal(generatedCodes.size, 250, 'All 250 generated invitation codes must be unique');
+
+  // 2. Verify distinctness guard rejects identical, case-folded, hyphen-stripped, and shared-segment pairs
+  assert.equal(areInvitationCredentialsDistinct('K7M4-P9Q2', 'K7M4-P9Q2'), false);
+  assert.equal(areInvitationCredentialsDistinct('K7M4-P9Q2', 'k7m4-p9q2'), false);
+  assert.equal(areInvitationCredentialsDistinct('K7M4-P9Q2', 'k7m-4p9-q2x'), false);
+  assert.equal(areInvitationCredentialsDistinct('K7M4-P9Q2', 'k7M-9aB-2xZ'), false);
+  assert.equal(areInvitationCredentialsDistinct('K7M4-P9Q2', 'r8N-5vL-3wT'), true);
+
+  // 3. Direct collision-retry verification via createTeacherInvitationRouter
+  const { store: collisionStore, adapter: collisionAdapter } = createSharedTransactionalDb({
+    admins: { [ADMIN_CALLER.uid]: { email: ADMIN_CALLER.email, role: 'master_admin', status: 'active' } },
+    users: {
+      [ADMIN_CALLER.uid]: { uid: ADMIN_CALLER.uid, email: ADMIN_CALLER.email, role: 'master_admin', status: 'active' },
+      'teacher-uid-1': {
+        uid: 'teacher-uid-1',
+        email: 'faculty.one@awkum.edu.pk',
+        name: 'Prof. One',
+        role: 'teacher',
+        roles: ['teacher'],
+        teacherStatus: 'active',
+        subjectAccessStatus: 'active',
+        status: 'active',
+        emailVerified: true,
+      },
+    },
+    academicClasses: {
+      cls_bsse: { id: 'cls_bsse', name: 'BSSE', academicSession: 'Fall 2026', status: 'Active' },
+    },
+    sections: {
+      sec_a: { id: 'sec_a', classId: 'cls_bsse', name: 'A', status: 'Active' },
+      sec_b: { id: 'sec_b', classId: 'cls_bsse', name: 'B', status: 'Active' },
+    },
+    subjects: {
+      subj_a: {
+        id: 'subj_a',
+        name: 'Data Structures',
+        code: 'CS-201',
+        classId: 'cls_bsse',
+        className: 'BSSE',
+        sectionId: 'sec_a',
+        sectionName: 'A',
+        assignedClass: 'BSSE A',
+        status: 'Unassigned',
+        isArchived: false,
+      },
+      subj_b: {
+        id: 'subj_b',
+        name: 'Data Structures',
+        code: 'CS-201',
+        classId: 'cls_bsse',
+        className: 'BSSE',
+        sectionId: 'sec_b',
+        sectionName: 'B',
+        assignedClass: 'BSSE B',
+        status: 'Unassigned',
+        isArchived: false,
+      },
+      subj_legacy: {
+        id: 'subj_legacy',
+        name: 'Discrete Structures',
+        code: 'CS-105',
+        classId: 'cls_bsse',
+        className: 'BSSE',
+        sectionId: 'sec_a',
+        sectionName: 'A',
+        assignedClass: 'BSSE A',
+        status: 'Unassigned',
+        isArchived: false,
+      },
+    },
+    subjectInvitations: {
+      inv_existing_a: {
+        id: 'inv_existing_a',
+        subjectId: 'subj_a',
+        sectionSubjectOfferingId: 'subj_a',
+        subjectName: 'Data Structures',
+        subjectCode: 'CS-201',
+        classId: 'cls_bsse',
+        sectionId: 'sec_a',
+        invitationCode: 'W4R7-M9K2',
+        invitationPasswordHash: hashInvitationPassword('t4K-8mP-2xR'),
+        status: 'active',
+        maxUses: 1,
+        usedCount: 0,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        createdBy: ADMIN_CALLER.email,
+      },
+      inv_legacy_unused: {
+        id: 'inv_legacy_unused',
+        subjectId: 'subj_legacy',
+        sectionSubjectOfferingId: 'subj_legacy',
+        subjectName: 'Discrete Structures',
+        subjectCode: 'CS-105',
+        classId: 'cls_bsse',
+        sectionId: 'sec_a',
+        invitationCode: 'CS10-LEGACY',
+        invitationPasswordHash: hashInvitationPassword('OldPass@1234'),
+        status: 'active',
+        maxUses: 1,
+        usedCount: 0,
+        createdAt: '2026-11-01T00:00:00.000Z',
+        createdBy: ADMIN_CALLER.email,
+      },
+    },
+  });
+
+  // Deterministic sequence: collides twice with W4R7-M9K2, then emits unique N6V3-Q8P5
+  const candidateCodes = ['W4R7-M9K2', 'W4R7-M9K2', 'N6V3-Q8P5'];
+  let codeIdx = 0;
+  // Deterministic password sequence: first collides segment with N6V3-Q8P5 ('n6V'), second is clean
+  const candidatePasswords = ['n6V-9mP-4xR', 't8M-5kQ-2wZ'];
+  let passIdx = 0;
+
+  const routerApp = express();
+  routerApp.use(express.json());
+  routerApp.use(
+    '/api/teacher-invitations',
+    createTeacherInvitationRouter({
+      authenticate: async (req) => {
+        const auth = String(req.headers.authorization || '');
+        if (auth === 'Bearer admin-token') return { ...ADMIN_CALLER };
+        if (auth === 'Bearer teacher-token') {
+          return {
+            uid: 'teacher-uid-1',
+            email: 'faculty.one@awkum.edu.pk',
+            emailVerified: true,
+            idToken: 'teacher-token',
+          };
+        }
+        return null;
+      },
+      db: collisionAdapter,
+      generateInvitationCode: () => candidateCodes[Math.min(codeIdx++, candidateCodes.length - 1)],
+      generateInvitationPassword: () =>
+        candidatePasswords[Math.min(passIdx++, candidatePasswords.length - 1)],
+    })
+  );
+
+  const routerSrv = http.createServer(routerApp);
+  await new Promise<void>((resolve) => routerSrv.listen(0, '127.0.0.1', resolve));
+  const rAddr = routerSrv.address();
+  const rBaseUrl = `http://127.0.0.1:${typeof rAddr === 'object' && rAddr ? rAddr.port : 0}`;
+
+  try {
+    // Same subject name & code in Section B must skip colliding code and receive distinct credentials
+    const createB = await apiReq(
+      rBaseUrl,
+      'POST',
+      '/api/teacher-invitations/create',
+      { subjectId: 'subj_b' },
+      'admin-token'
+    );
+    assert.equal(createB.status, 201);
+    assert.equal(createB.json.invitationCode, 'N6V3-Q8P5');
+    assert.equal(createB.json.invitationPassword, 't8M-5kQ-2wZ');
+    assert.notEqual(createB.json.invitationCode, 'W4R7-M9K2');
+    assert.equal(areInvitationCredentialsDistinct(createB.json.invitationCode, createB.json.invitationPassword), true);
+
+    // Unused legacy invitation is rejected on /verify, /reserve, and /redeem
+    const legacyVerify = await apiReq(
+      rBaseUrl,
+      'POST',
+      '/api/teacher-invitations/verify',
+      { invitationCode: 'CS10-LEGACY', invitationPassword: 'OldPass@1234' }
+    );
+    assert.equal(legacyVerify.status, 409);
+    assert.equal(legacyVerify.json.code, 'LEGACY_INVITATION_REGENERATE_REQUIRED');
+
+    const legacyReserve = await apiReq(
+      rBaseUrl,
+      'POST',
+      '/api/teacher-invitations/reserve',
+      {
+        invitationId: 'inv_legacy_unused',
+        invitationCode: 'CS10-LEGACY',
+        invitationPassword: 'OldPass@1234',
+      },
+      'teacher-token'
+    );
+    assert.equal(legacyReserve.status, 409);
+    assert.equal(legacyReserve.json.code, 'LEGACY_INVITATION_REGENERATE_REQUIRED');
+
+    const legacyRedeem = await apiReq(
+      rBaseUrl,
+      'POST',
+      '/api/teacher-invitations/redeem',
+      {
+        invitationId: 'inv_legacy_unused',
+        invitationCode: 'CS10-LEGACY',
+        invitationPassword: 'OldPass@1234',
+      },
+      'teacher-token'
+    );
+    assert.equal(legacyRedeem.status, 409);
+    assert.equal(legacyRedeem.json.code, 'LEGACY_INVITATION_REGENERATE_REQUIRED');
+
+    // Regenerating the legacy subject with revokePreviousUnused supersedes the legacy invite and issues XXXX-XXXX
+    candidateCodes.push('H9J2-X5T8');
+    candidatePasswords.push('r4F-7cV-9nB');
+    const regenLegacy = await apiReq(
+      rBaseUrl,
+      'POST',
+      '/api/teacher-invitations/create',
+      { subjectId: 'subj_legacy', revokePreviousUnused: true },
+      'admin-token'
+    );
+    assert.equal(regenLegacy.status, 201);
+    assert.equal(regenLegacy.json.revokedPreviousCount, 1);
+    assert.equal(regenLegacy.json.invitationCode, 'H9J2-X5T8');
+    assert.equal(regenLegacy.json.invitationPassword, 'r4F-7cV-9nB');
+    assert.equal(collisionStore.get('subjectInvitations')?.get('inv_legacy_unused')?.status, 'revoked');
+
+    const freshVerify = await apiReq(
+      rBaseUrl,
+      'POST',
+      '/api/teacher-invitations/verify',
+      { invitationCode: 'H9J2-X5T8', invitationPassword: 'r4F-7cV-9nB' },
+      'teacher-token'
+    );
+    assert.equal(freshVerify.status, 200);
+    assert.equal(freshVerify.json.success, true);
+
+    const freshRedeem = await apiReq(
+      rBaseUrl,
+      'POST',
+      '/api/teacher-invitations/redeem',
+      { invitationCode: 'H9J2-X5T8', invitationPassword: 'r4F-7cV-9nB' },
+      'teacher-token'
+    );
+    assert.equal(freshRedeem.status, 200);
+    assert.equal(freshRedeem.json.success, true);
+  } finally {
+    await new Promise<void>((resolve) => routerSrv.close(() => resolve()));
   }
 });

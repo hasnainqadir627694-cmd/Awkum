@@ -260,7 +260,7 @@ test('Cases 1, 2, 16, 17: Active subscription invokes sendNotificationFn; Firest
           endpoint: 'https://fcm.googleapis.com/fcm/send/secret-token-active-1',
           keys: { p256dh: 'p256dh-active-1', auth: 'auth-active-1' },
         },
-        preferences: { enabled: true, announcements: true },
+        preferences: { enabled: true, assignments: true },
       },
       student_expired_dev1: {
         uid: 'student_expired',
@@ -268,7 +268,7 @@ test('Cases 1, 2, 16, 17: Active subscription invokes sendNotificationFn; Firest
           endpoint: 'https://fcm.googleapis.com/fcm/send/secret-token-expired-410',
           keys: { p256dh: 'p256dh-expired', auth: 'auth-expired' },
         },
-        preferences: { enabled: true, announcements: true },
+        preferences: { enabled: true, assignments: true },
       },
       student_transient_dev1: {
         uid: 'student_transient',
@@ -276,7 +276,7 @@ test('Cases 1, 2, 16, 17: Active subscription invokes sendNotificationFn; Firest
           endpoint: 'https://fcm.googleapis.com/fcm/send/secret-token-503',
           keys: { p256dh: 'p256dh-503', auth: 'auth-503' },
         },
-        preferences: { enabled: true, announcements: true },
+        preferences: { enabled: true, assignments: true },
       },
     },
   });
@@ -288,8 +288,8 @@ test('Cases 1, 2, 16, 17: Active subscription invokes sendNotificationFn; Firest
     idToken: '',
     docIdPrefix: 'evt_no_sub',
     recipients: [{ uid: 'student_no_sub', role: 'student' }],
-    category: 'announcements',
-    eventType: 'announcement_published',
+    category: 'assignments',
+    eventType: 'assignment_posted',
     title: 'In-app Only Check',
     body: 'Verifying Firestore-only does not count as OS push.',
     url: '/home',
@@ -316,8 +316,8 @@ test('Cases 1, 2, 16, 17: Active subscription invokes sendNotificationFn; Firest
       { uid: 'student_expired', role: 'student' },
       { uid: 'student_active', role: 'student' },
     ],
-    category: 'announcements',
-    eventType: 'announcement_published',
+    category: 'assignments',
+    eventType: 'assignment_posted',
     title: 'Department Notice',
     body: 'Room changed to Lab 4.',
     url: '/home',
@@ -371,7 +371,7 @@ test('Cases 3 & 4: public/sw.js handles flat & legacy push payloads and calls re
         title: 'AWKUM ClassHub — Push Test',
         body: 'Your phone is successfully receiving operating-system push notifications.',
         url: '/',
-        category: 'announcements',
+        category: 'assignments',
         eventId: 'push_test_100',
         icon: '/pwa-192x192.png',
         badge: '/pwa-badge-96x96.png',
@@ -675,7 +675,7 @@ test('Cases 7, 8, 11, 12, 13, 14, 15, 16, 21: Subscribe, Status, Self-Test Push 
         expirationTime: null,
         keys: { p256dh: secretP256dh, auth: secretAuth },
       },
-      preferences: { enabled: true, announcements: true },
+      preferences: { enabled: true, assignments: true },
     };
     const sub1 = await fetch(`${srv.baseUrl}/api/push/subscribe`, {
       method: 'POST',
@@ -705,7 +705,7 @@ test('Cases 7, 8, 11, 12, 13, 14, 15, 16, 21: Subscribe, Status, Self-Test Push 
           expirationTime: null,
           keys: { p256dh: secretP256dh, auth: secretAuth },
         },
-        preferences: { enabled: true, announcements: true },
+        preferences: { enabled: true, assignments: true },
       }),
     });
     assert.equal(sub2.status, 200);
@@ -834,10 +834,10 @@ test('Cases 7, 8, 11, 12, 13, 14, 15, 16, 21: Subscribe, Status, Self-Test Push 
 });
 
 // ---------------------------------------------------------------------------
-// Cases 18, 19, 20: Phase 2 targeted announcements, Phase 3 calendar/timetable,
+// Cases 18, 19, 20: Phase 2 scoped alerts, Phase 3 calendar/timetable,
 // and Phase 4 scheduler idempotency preserved intact
 // ---------------------------------------------------------------------------
-test('Cases 18, 19, 20: Phase 2 targeted announcements, Phase 3 Academic Calendar suppression, and Phase 4 scheduler idempotency remain intact', async () => {
+test('Cases 18, 19, 20: Phase 2 scoped alerts, Phase 3 Academic Calendar suppression, and Phase 4 scheduler idempotency remain intact', async () => {
   const cronSecret = 'test_phase4_cron_secret_preserved_0123456789abcdef0123456789abcd';
   const prevCron = process.env.NOTIFICATION_CRON_SECRET;
   const prevMode = process.env.SCHEDULER_AUTH_MODE;
@@ -922,7 +922,7 @@ test('Cases 18, 19, 20: Phase 2 targeted announcements, Phase 3 Academic Calenda
           endpoint: 'https://fcm.googleapis.com/fcm/send/sec-a-boy',
           keys: { p256dh: 'p256dh-a', auth: 'auth-a' },
         },
-        preferences: { enabled: true, announcements: true, scheduleReminders: true },
+        preferences: { enabled: true, cancellations: true, scheduleReminders: true },
       },
       sub_b: {
         uid: 'stu_b_boy',
@@ -930,7 +930,7 @@ test('Cases 18, 19, 20: Phase 2 targeted announcements, Phase 3 Academic Calenda
           endpoint: 'https://fcm.googleapis.com/fcm/send/sec-b-boy',
           keys: { p256dh: 'p256dh-b', auth: 'auth-b' },
         },
-        preferences: { enabled: true, announcements: true, scheduleReminders: true },
+        preferences: { enabled: true, cancellations: true, scheduleReminders: true },
       },
     },
     schedules: {
@@ -1002,11 +1002,11 @@ test('Cases 18, 19, 20: Phase 2 targeted announcements, Phase 3 Academic Calenda
       method: 'POST',
       headers: { Authorization: 'Bearer cr_a_token', 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        category: 'announcements',
-        eventType: 'announcement_published',
+        category: 'cancellations',
+        eventType: 'class_cancelled',
         title: 'Cross Section Attempt',
         body: 'Should be rejected.',
-        eventId: 'ann_cross_1',
+        eventId: 'cls_cross_1',
         classId: 'cls_bsse',
         sectionId: 'sec_b',
         targetClass: 'BSSE 4th Section B',
@@ -1019,11 +1019,11 @@ test('Cases 18, 19, 20: Phase 2 targeted announcements, Phase 3 Academic Calenda
       method: 'POST',
       headers: { Authorization: 'Bearer cr_a_token', 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        category: 'announcements',
-        eventType: 'announcement_published',
+        category: 'cancellations',
+        eventType: 'class_cancelled',
         title: 'Section A Update',
-        body: 'Bring lab manual.',
-        eventId: 'ann_sec_a_1',
+        body: 'Class cancelled today.',
+        eventId: 'cls_sec_a_1',
         classId: 'cls_bsse',
         sectionId: 'sec_a',
         targetClass: 'BSSE 4th Section A',

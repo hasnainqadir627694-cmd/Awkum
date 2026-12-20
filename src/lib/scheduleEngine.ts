@@ -64,6 +64,10 @@ export interface RecurringScheduleEntry {
 export interface RecurringSchedule {
   id: string;
   classId: string;
+  assignedClass?: string;
+  sectionId?: string;
+  className?: string;
+  sectionName?: string;
   version?: number;
   publishedVersion?: number;
   semester?: string;
@@ -273,6 +277,7 @@ export function getKarachiDateTime(refDate?: Date) {
     minute: '2-digit',
     second: '2-digit',
     hour12: false,
+    hourCycle: 'h23',
   });
 
   const parts = formatter.formatToParts(now);
@@ -294,11 +299,14 @@ export function getKarachiDateTime(refDate?: Date) {
     if (part.type === 'second') secondStr = part.value;
   }
 
-  const hour = parseInt(hourStr, 10);
-  const minute = parseInt(minuteStr, 10);
+  // Some ICU builds emit '24' for midnight even with hour12: false; normalize strictly to 0..23
+  const parsedHour = parseInt(hourStr, 10);
+  const hour = Number.isFinite(parsedHour) ? ((parsedHour % 24) + 24) % 24 : 0;
+  const parsedMinute = parseInt(minuteStr, 10);
+  const minute = Number.isFinite(parsedMinute) ? parsedMinute : 0;
   const totalMinutes = hour * 60 + minute;
   const date = `${year}-${month}-${day}`;
-  const time = `${hourStr.padStart(2, '0')}:${minuteStr.padStart(2, '0')}`;
+  const time = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
 
   const canonicalDay = normalizeWeekday(weekdayShort);
   const dayOfMonth = parseInt(day, 10) || 1;

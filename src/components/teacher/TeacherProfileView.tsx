@@ -21,6 +21,7 @@ import { UserAvatar } from '../common/UserAvatar';
 import { ProfileImageModal } from '../screens/ProfileImageModal';
 import { PwaNotificationSetupCard } from '../common/PwaNotificationSetupCard';
 import { formatAssignmentSectionLabel } from '../../lib/multiSubjectTeachingPolicy';
+import { subscribeToProfileImageSync } from '../../lib/profileImageService';
 
 interface TeacherProfileViewProps {
   teacher: AdminUser;
@@ -52,6 +53,16 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
   useEffect(() => {
     setProfileImageOverride(undefined);
   }, [teacher.uid, teacher.profileImage?.publicId, teacher.profileImage?.version]);
+
+  useEffect(() => {
+    const targetUid = teacher.uid || teacher.id;
+    if (!targetUid) return;
+    return subscribeToProfileImageSync((event) => {
+      if (event.uid !== targetUid) return;
+      setProfileImageOverride(event.profileImage);
+      onProfileImageUpdated?.(event.profileImage);
+    });
+  }, [teacher.uid, teacher.id, onProfileImageUpdated]);
 
   const activeProfileImage =
     profileImageOverride !== undefined ? profileImageOverride : teacher.profileImage ?? null;
@@ -90,8 +101,9 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
 
   return (
     <div className="space-y-4">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
       {/* 1. Profile Header Card */}
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 shadow-2xs space-y-4 text-center">
+      <div className="lg:col-span-5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 shadow-2xs space-y-4 text-center">
         <div className="relative inline-block mx-auto">
           <button
             type="button"
@@ -188,6 +200,8 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
         )}
       </div>
 
+      {/* Right Column: Subjects, Department, PWA & Logout */}
+      <div className="lg:col-span-7 space-y-4">
       {/* 2. Assigned Subjects Card */}
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-3">
         <div className="flex items-center justify-between gap-2">
@@ -298,6 +312,8 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
           <span>Sign Out of AWKUM ClassHub</span>
         </button>
       </div>
+      </div>
+      </div>
 
       {/* Emblem Footer */}
       <div className="text-center pt-2 pb-4">
@@ -319,16 +335,9 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
         initialConfirmRemove={initialRemoveConfirm}
         currentProfileImage={activeProfileImage}
         viewer={effectiveTeacherViewer}
-        onSaved={(meta, cleanupWarning) => {
+        onSaved={(meta) => {
           broadcastTeacherProfileImage(meta);
-          setPhotoNotice(
-            cleanupWarning
-              ? { type: 'warning', text: cleanupWarning }
-              : {
-                  type: 'success',
-                  text: 'Profile photo updated. Students in your classes will now see your new photo.',
-                }
-          );
+          setPhotoNotice(null);
         }}
         onRemoved={(cleanupWarning) => {
           broadcastTeacherProfileImage(null);

@@ -65,10 +65,14 @@ export function generateAssignmentReportPNG(
   const maxMarks = assignment.totalMarks || 10;
 
   const targetClassLabel = assignment.targetClass || subject.assignedClass || 'Universal';
-  const cleanClassCode = targetClassLabel.replace(/[^a-zA-Z0-9]/g, '');
-  const reportId = `ASG-${cleanClassCode}-${subject.code}-${assignment.id.slice(-6).toUpperCase()}`;
+  const cleanClassCode = targetClassLabel.replace(/[^a-zA-Z0-9]/g, '') || 'Section';
+  const safeSubjCode =
+    String(subject.code || subject.name || 'COURSE')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 14) || 'COURSE';
+  const reportId = `ASG-${cleanClassCode}-${safeSubjCode}-${assignment.id.slice(-6).toUpperCase()}`;
   const modeSlug = physicalMode ? 'Physical_Results' : 'Assignment_Results';
-  const filename = `AWKUM_${modeSlug}_${cleanClassCode}_${subject.code}_${assignment.title
+  const filename = `AWKUM_${modeSlug}_${cleanClassCode}_${safeSubjCode}_${assignment.title
     .replace(/[^a-zA-Z0-9]/g, '_')
     .slice(0, 22)}.png`;
 
@@ -145,8 +149,9 @@ export function generateAssignmentReportPNG(
     );
 
     sortedSubs.forEach((sub) => {
-      if (sub.studentEmail) matchedIds.add(sub.studentEmail.toLowerCase());
-      if (sub.studentId) matchedIds.add(sub.studentId.toLowerCase());
+      if (sub.studentEmail) matchedIds.add(sub.studentEmail.trim().toLowerCase());
+      if (sub.studentId) matchedIds.add(sub.studentId.trim().toLowerCase());
+      if (sub.studentUid) matchedIds.add(sub.studentUid.trim().toLowerCase());
       submittedCount += 1;
       const isGraded = sub.grade !== undefined && sub.grade !== null && sub.grade !== '';
       if (isGraded) {
@@ -174,8 +179,10 @@ export function generateAssignmentReportPNG(
 
     sortedRoster.forEach((st) => {
       if (
-        matchedIds.has((st.email || '').toLowerCase()) ||
-        matchedIds.has((st.rollNumber || '').toLowerCase())
+        (st.email && matchedIds.has(st.email.trim().toLowerCase())) ||
+        (st.rollNumber && matchedIds.has(st.rollNumber.trim().toLowerCase())) ||
+        (st.uid && matchedIds.has(st.uid.trim().toLowerCase())) ||
+        (st.id && matchedIds.has(st.id.trim().toLowerCase()))
       ) {
         return;
       }

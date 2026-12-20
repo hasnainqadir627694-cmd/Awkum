@@ -1002,7 +1002,6 @@ function hasValidSchedulePushSubscription(
     const rawPrefs = d.preferences || userPrefs || {};
     const normalized = {
       enabled: rawPrefs.enabled !== undefined ? Boolean(rawPrefs.enabled) : true,
-      announcements: rawPrefs.announcements !== undefined ? Boolean(rawPrefs.announcements) : true,
       cancellations: rawPrefs.cancellations !== undefined ? Boolean(rawPrefs.cancellations) : true,
       assignments: rawPrefs.assignments !== undefined ? Boolean(rawPrefs.assignments) : true,
       marks: rawPrefs.marks !== undefined ? Boolean(rawPrefs.marks) : true,
@@ -1078,9 +1077,18 @@ export async function syncSectionNotificationIndex(params: {
         const uid = cleanStr(rec.data?.studentUid || rec.data?.uid);
         if (uid && !usersByUid.has(uid)) missingUids.add(uid);
       }
-      for (const uid of missingUids) {
-        const uDoc = await db.getDoc('users', uid, idToken).catch(() => null);
-        if (uDoc) usersByUid.set(uid, { ...uDoc, uid });
+      const missingUidList = Array.from(missingUids);
+      for (let i = 0; i < missingUidList.length; i += 15) {
+        const batch = missingUidList.slice(i, i + 15);
+        const fetched = await Promise.all(
+          batch.map(async (uid) => ({
+            uid,
+            uDoc: await db.getDoc('users', uid, idToken).catch(() => null),
+          }))
+        );
+        for (const item of fetched) {
+          if (item.uDoc) usersByUid.set(item.uid, { ...item.uDoc, uid: item.uid });
+        }
       }
     } else {
       const [uDocs, eDocs, crDocs, grDocs] = await Promise.all([
@@ -1227,7 +1235,7 @@ export async function syncUserPushSubscriptionInSectionIndex(params: {
   const cleanUid = cleanStr(uid);
   if (!cleanUid) return false;
 
-  const userDoc = await db.getDoc('users', cleanUid, idToken).catch(() => null);
+  const userDoc = await db.getDoc('users', cleanUid, idToken);
   const assignedClass = cleanStr(userDoc?.assignedClass);
   const sectionName = cleanStr(userDoc?.sectionName);
   const className = cleanStr(userDoc?.className);
@@ -1238,19 +1246,19 @@ export async function syncUserPushSubscriptionInSectionIndex(params: {
 
   let existingIndex: SectionNotificationIndexDoc | null = null;
   if (classKey) {
-    existingIndex = (await db
-      .getDoc('sectionNotificationIndexes', classKey, idToken)
-      .catch(() => null)) as SectionNotificationIndexDoc | null;
+    existingIndex = (await db.getDoc(
+      'sectionNotificationIndexes',
+      classKey,
+      idToken
+    )) as SectionNotificationIndexDoc | null;
   }
   if ((!existingIndex || !Array.isArray(existingIndex.members)) && userSectionId && typeof db.queryDocs === 'function') {
-    const matched = await db
-      .queryDocs(
-        'sectionNotificationIndexes',
-        [{ field: 'sectionId', op: 'EQUAL', value: userSectionId }],
-        idToken,
-        5
-      )
-      .catch(() => []);
+    const matched = await db.queryDocs(
+      'sectionNotificationIndexes',
+      [{ field: 'sectionId', op: 'EQUAL', value: userSectionId }],
+      idToken,
+      5
+    );
     if (matched.length > 0 && matched[0]?.data) {
       existingIndex = { ...(matched[0].data as SectionNotificationIndexDoc), id: matched[0].id };
       classKey = cleanStr(existingIndex.classKey || matched[0].id);
@@ -1263,9 +1271,7 @@ export async function syncUserPushSubscriptionInSectionIndex(params: {
 
   const subDocs =
     typeof db.queryDocs === 'function'
-      ? await db
-          .queryDocs('pushSubscriptions', [{ field: 'uid', op: 'EQUAL', value: cleanUid }], idToken, 100)
-          .catch(() => [])
+      ? await db.queryDocs('pushSubscriptions', [{ field: 'uid', op: 'EQUAL', value: cleanUid }], idToken, 100)
       : (await listAllDocsPaginated(db, 'pushSubscriptions', idToken)).filter(
           (d) => cleanStr(d.data?.uid) === cleanUid
         );
@@ -1306,6 +1312,384 @@ export async function syncUserPushSubscriptionInSectionIndex(params: {
     idToken
   );
   return true;
+}
+
+export const PENDING_PUSH_INDEX_SYNC_STATE_DOC = 'pendingPushIndexSyncs';
+
+export interface PushSectionIndexMaintainerOptions {
+  db: PushDbAdapter;
+  hasAdminDb: () => boolean;
+  now?: () => number;
+  maxAttempts?: number;
+  retryBaseDelayMs?: number;
+  syncFn?: (params: { db: PushDbAdapter; uid: string; idToken: string; nowMs: number }) => Promise<boolean>;
+  onLog?: (entry: Record<string, any>) => void;
+}
+
+export interface PushSectionIndexMaintainer {
+  enqueue: (uid: string, idToken?: string) => void;
+  flush: (timeoutMs?: number) => Promise<{ processed: number; remaining: number; checkpointed: number }>;
+  drainDurablePending: (idToken?: string, maxBatch?: number) => Promise<{ processed: number; remaining: number }>;
+  getPendingCount: () => number;
+  getStats: () => {
+    enqueuedCount: number;
+    coalescedCount: number;
+    completedCount: number;
+    failedCount: number;
+    checkpointedCount: number;
+    pendingCount: number;
+    inFlightCount: number;
+  };
+}
+
+/**
+ * Non-blocking, deduplicated, resumable section-index maintainer for push subscription updates.
+ * - `enqueue()` coalesces per-UID requests and returns immediately so POST /api/push/subscribe
+ *   responds as soon as `pushSubscriptions` persistence completes.
+ * - Retries transient failures with bounded exponential backoff.
+ * - Checkpoints unresolved UIDs (strictly opaque UIDs + timestamps, zero endpoints/keys/PII)
+ *   to `notificationSchedulerState/pendingPushIndexSyncs` on failure or graceful shutdown (`flush`)
+ *   so subsequent instances or scheduler ticks resume and converge cleanly.
+ */
+export function createPushSectionIndexMaintainer(
+  options: PushSectionIndexMaintainerOptions
+): PushSectionIndexMaintainer {
+  const getNow = options.now || (() => Date.now());
+  const maxAttempts = Math.max(1, Math.min(5, options.maxAttempts ?? 3));
+  const retryBaseDelayMs = Math.max(20, Math.min(10_000, options.retryBaseDelayMs ?? 500));
+  const syncImpl = options.syncFn || syncUserPushSubscriptionInSectionIndex;
+
+  interface QueueEntry {
+    uid: string;
+    idToken: string;
+    attempts: number;
+    nextRunAtMs: number;
+    rerunRequested: boolean;
+  }
+
+  const pendingQueue = new Map<string, QueueEntry>();
+  const inFlightUids = new Set<string>();
+  const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const durableCheckpointedUids = new Set<string>();
+  let scheduledImmediate = false;
+  let flushWaiters: Array<() => void> = [];
+  let durableWriteChain: Promise<void> = Promise.resolve();
+
+  let enqueuedCount = 0;
+  let coalescedCount = 0;
+  let completedCount = 0;
+  let failedCount = 0;
+  let checkpointedCount = 0;
+
+  const emitLog = (event: string, fields: Record<string, any>, level: 'info' | 'warn' = 'info') => {
+    const entry = {
+      component: 'push_index_maintainer',
+      event,
+      ...fields,
+      timestamp: new Date(getNow()).toISOString(),
+    };
+    options.onLog?.(entry);
+    if (process.env.NODE_ENV !== 'test') {
+      if (level === 'warn') console.warn(JSON.stringify(entry));
+      else console.info(JSON.stringify(entry));
+    }
+  };
+
+  const notifyIdleIfDone = () => {
+    if (pendingQueue.size === 0 && inFlightUids.size === 0 && retryTimers.size === 0) {
+      const waiters = flushWaiters;
+      flushWaiters = [];
+      for (const resolve of waiters) resolve();
+    }
+  };
+
+  const persistDurableCheckpoints = (
+    addUids: string[],
+    removeUids: string[],
+    idToken = ''
+  ): Promise<void> => {
+    if (!options.hasAdminDb()) return Promise.resolve();
+    const cleanAdds = addUids.map((u) => cleanStr(u)).filter(Boolean);
+    const cleanRemoves = removeUids.map((u) => cleanStr(u)).filter(Boolean);
+    if (cleanAdds.length === 0 && cleanRemoves.length === 0) return Promise.resolve();
+
+    const op = durableWriteChain.then(async () => {
+      try {
+        const existingDoc = await options.db
+          .getDoc('notificationSchedulerState', PENDING_PUSH_INDEX_SYNC_STATE_DOC, idToken)
+          .catch(() => null);
+        const existingSet = new Set<string>(
+          Array.isArray(existingDoc?.pendingUids)
+            ? existingDoc.pendingUids.map((u: unknown) => cleanStr(u)).filter(Boolean)
+            : []
+        );
+        let changed = false;
+        for (const u of cleanAdds) {
+          if (!existingSet.has(u)) {
+            existingSet.add(u);
+            changed = true;
+          }
+          durableCheckpointedUids.add(u);
+        }
+        for (const u of cleanRemoves) {
+          if (existingSet.delete(u)) {
+            changed = true;
+          }
+          durableCheckpointedUids.delete(u);
+        }
+        if (!changed) return;
+        const nextList = Array.from(existingSet).slice(0, 500);
+        await options.db.setDoc(
+          'notificationSchedulerState',
+          PENDING_PUSH_INDEX_SYNC_STATE_DOC,
+          {
+            id: PENDING_PUSH_INDEX_SYNC_STATE_DOC,
+            pendingUids: nextList,
+            pendingCount: nextList.length,
+            updatedAt: new Date(getNow()).toISOString(),
+          },
+          idToken
+        );
+        if (cleanAdds.length > 0) checkpointedCount += cleanAdds.length;
+      } catch {
+        // Non-fatal: durable checkpointing best-effort during outage
+      }
+    });
+    durableWriteChain = op.catch(() => {});
+    return op;
+  };
+
+  const scheduleDrain = () => {
+    if (scheduledImmediate) return;
+    scheduledImmediate = true;
+    const trigger = typeof setImmediate === 'function' ? setImmediate : (fn: () => void) => setTimeout(fn, 0);
+    trigger(() => {
+      scheduledImmediate = false;
+      void processReadyEntries();
+    });
+  };
+
+  const processEntry = async (entry: QueueEntry) => {
+    const uid = entry.uid;
+    inFlightUids.add(uid);
+    const startedMs = Date.now();
+    try {
+      await syncImpl({
+        db: options.db,
+        uid,
+        idToken: options.hasAdminDb() ? '' : entry.idToken,
+        nowMs: getNow(),
+      });
+      completedCount += 1;
+      if (durableCheckpointedUids.has(uid)) {
+        await persistDurableCheckpoints([], [uid], options.hasAdminDb() ? '' : entry.idToken);
+      }
+      if (entry.rerunRequested) {
+        pendingQueue.set(uid, {
+          uid,
+          idToken: entry.idToken,
+          attempts: 0,
+          nextRunAtMs: getNow(),
+          rerunRequested: false,
+        });
+        scheduleDrain();
+      }
+    } catch (err: any) {
+      const nextAttempt = entry.attempts + 1;
+      if (nextAttempt < maxAttempts) {
+        const delayMs = retryBaseDelayMs * Math.pow(2, nextAttempt - 1);
+        const retryEntry: QueueEntry = {
+          uid,
+          idToken: entry.idToken,
+          attempts: nextAttempt,
+          nextRunAtMs: getNow() + delayMs,
+          rerunRequested: entry.rerunRequested,
+        };
+        pendingQueue.set(uid, retryEntry);
+        const timer = setTimeout(() => {
+          retryTimers.delete(uid);
+          scheduleDrain();
+        }, delayMs);
+        if (typeof (timer as any).unref === 'function') (timer as any).unref();
+        retryTimers.set(uid, timer);
+      } else {
+        failedCount += 1;
+        await persistDurableCheckpoints([uid], [], options.hasAdminDb() ? '' : entry.idToken);
+        emitLog(
+          'push_index_sync_checkpointed',
+          {
+            attempts: nextAttempt,
+            durationMs: Math.max(0, Date.now() - startedMs),
+            reason: cleanStr(err?.code || err?.name || 'SYNC_FAILED').slice(0, 48),
+          },
+          'warn'
+        );
+      }
+    } finally {
+      inFlightUids.delete(uid);
+      if (pendingQueue.has(uid) && !retryTimers.has(uid)) {
+        scheduleDrain();
+      }
+      notifyIdleIfDone();
+    }
+  };
+
+  const processReadyEntries = async () => {
+    const nowMs = getNow();
+    const ready: QueueEntry[] = [];
+    for (const [uid, entry] of pendingQueue.entries()) {
+      if (inFlightUids.has(uid)) continue;
+      if (entry.nextRunAtMs <= nowMs) {
+        pendingQueue.delete(uid);
+        ready.push(entry);
+      }
+    }
+    if (ready.length === 0) {
+      notifyIdleIfDone();
+      return;
+    }
+    await Promise.all(ready.map((entry) => processEntry(entry)));
+  };
+
+  function enqueue(uid: string, idToken = ''): void {
+    const cleanUid = cleanStr(uid);
+    if (!cleanUid) return;
+
+    if (inFlightUids.has(cleanUid)) {
+      coalescedCount += 1;
+      const existing = pendingQueue.get(cleanUid);
+      if (existing) {
+        existing.rerunRequested = true;
+        if (idToken) existing.idToken = idToken;
+      } else {
+        pendingQueue.set(cleanUid, {
+          uid: cleanUid,
+          idToken,
+          attempts: 0,
+          nextRunAtMs: getNow(),
+          rerunRequested: true,
+        });
+      }
+      return;
+    }
+
+    const existingPending = pendingQueue.get(cleanUid);
+    if (existingPending) {
+      coalescedCount += 1;
+      if (idToken) existingPending.idToken = idToken;
+      existingPending.nextRunAtMs = getNow();
+      const t = retryTimers.get(cleanUid);
+      if (t) {
+        clearTimeout(t);
+        retryTimers.delete(cleanUid);
+      }
+      scheduleDrain();
+      return;
+    }
+
+    enqueuedCount += 1;
+    pendingQueue.set(cleanUid, {
+      uid: cleanUid,
+      idToken,
+      attempts: 0,
+      nextRunAtMs: getNow(),
+      rerunRequested: false,
+    });
+    scheduleDrain();
+  }
+
+  async function flush(
+    timeoutMs = 1500
+  ): Promise<{ processed: number; remaining: number; checkpointed: number }> {
+    const beforeCompleted = completedCount;
+    for (const [uid, timer] of retryTimers.entries()) {
+      clearTimeout(timer);
+      retryTimers.delete(uid);
+      const entry = pendingQueue.get(uid);
+      if (entry) entry.nextRunAtMs = getNow();
+    }
+    void processReadyEntries();
+
+    if (pendingQueue.size > 0 || inFlightUids.size > 0) {
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          flushWaiters.push(resolve);
+          notifyIdleIfDone();
+        }),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, Math.max(50, timeoutMs));
+          if (typeof (timer as any).unref === 'function') (timer as any).unref();
+        }),
+      ]);
+    }
+
+    const unresolvedUids = Array.from(new Set([...pendingQueue.keys(), ...inFlightUids]));
+    if (unresolvedUids.length > 0 && options.hasAdminDb()) {
+      await persistDurableCheckpoints(unresolvedUids, []);
+    }
+    await durableWriteChain.catch(() => {});
+
+    return {
+      processed: Math.max(0, completedCount - beforeCompleted),
+      remaining: pendingQueue.size + inFlightUids.size,
+      checkpointed: unresolvedUids.length,
+    };
+  }
+
+  async function drainDurablePending(
+    idToken = '',
+    maxBatch = 10
+  ): Promise<{ processed: number; remaining: number }> {
+    if (!options.hasAdminDb()) return { processed: 0, remaining: 0 };
+    try {
+      const doc = await options.db
+        .getDoc('notificationSchedulerState', PENDING_PUSH_INDEX_SYNC_STATE_DOC, idToken)
+        .catch(() => null);
+      const list: string[] = Array.isArray(doc?.pendingUids)
+        ? Array.from(new Set(doc.pendingUids.map((u: unknown) => cleanStr(u)).filter(Boolean)))
+        : [];
+      if (list.length === 0) return { processed: 0, remaining: 0 };
+
+      const batch = list.slice(0, Math.max(1, maxBatch));
+      const completed: string[] = [];
+      for (const uid of batch) {
+        try {
+          await syncImpl({
+            db: options.db,
+            uid,
+            idToken: options.hasAdminDb() ? '' : idToken,
+            nowMs: getNow(),
+          });
+          completed.push(uid);
+        } catch {
+          // Leave failed UID in durable list for next retry/tick
+        }
+      }
+      if (completed.length > 0) {
+        await persistDurableCheckpoints([], completed, idToken);
+      }
+      const remainingList = list.filter((u) => !completed.includes(u));
+      return { processed: completed.length, remaining: remainingList.length };
+    } catch {
+      return { processed: 0, remaining: 0 };
+    }
+  }
+
+  return {
+    enqueue,
+    flush,
+    drainDurablePending,
+    getPendingCount: () => pendingQueue.size + inFlightUids.size,
+    getStats: () => ({
+      enqueuedCount,
+      coalescedCount,
+      completedCount,
+      failedCount,
+      checkpointedCount,
+      pendingCount: pendingQueue.size,
+      inFlightCount: inFlightUids.size,
+    }),
+  };
 }
 
 /**

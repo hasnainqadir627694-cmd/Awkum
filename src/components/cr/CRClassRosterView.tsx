@@ -62,7 +62,7 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
   });
 
   return (
-    <div className="space-y-4 pb-20">
+    <div className="space-y-4 pb-20 md:pb-4">
       {/* 1. Header with back button */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -139,7 +139,7 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
       </div>
 
       {/* 3. Students List */}
-      <div className="space-y-2.5">
+      <div>
         {roster.length === 0 ? (
           <div className="p-8 text-center text-xs text-[#806A56] bg-white rounded-2xl border border-[#E6D8C7] space-y-1.5">
             <Users className="w-8 h-8 mx-auto text-[#806A56]/50" />
@@ -155,7 +155,8 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
             No students found matching your query in this class.
           </div>
         ) : (
-          filtered.map((st, idx) => {
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+          {filtered.map((st, idx) => {
             const todayRecord = todaySession?.records[st.rollNumber];
             return (
               <div
@@ -216,7 +217,8 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
                 </div>
               </div>
             );
-          })
+          })}
+          </div>
         )}
       </div>
     </div>

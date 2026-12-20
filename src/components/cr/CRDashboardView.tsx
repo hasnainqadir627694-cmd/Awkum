@@ -1,3 +1,4 @@
+import React, { useState } from 'react';
 import {
   CalendarCheck,
   History,
@@ -11,13 +12,13 @@ import {
   FileSpreadsheet,
   ChevronRight,
   Calendar,
-  Megaphone,
   MessageCircle,
 } from 'lucide-react';
 import { AttendanceSession } from '../../lib/attendanceService';
 import { ScheduleItem } from '../../data/portalData';
 import { RepresentativeRoleType, StudentGender, normalizeStudentGender } from '../../data/adminData';
 import { downloadAttendancePDF } from '../../lib/pdfReportService';
+import { LiveClassStartsInTag } from '../common/LiveClassCountdown';
 import { shareAttendanceOnWhatsApp } from '../../lib/attendanceImageService';
 
 interface CRDashboardViewProps {
@@ -31,7 +32,7 @@ interface CRDashboardViewProps {
   nextClass: ScheduleItem | undefined;
   representativeMode?: RepresentativeRoleType;
   genderScope?: StudentGender;
-  onNavigateTab: (tab: 'dashboard' | 'attendance' | 'schedule' | 'students' | 'history' | 'weekly' | 'monthly' | 'notify' | 'coordination') => void;
+  onNavigateTab: (tab: 'dashboard' | 'attendance' | 'schedule' | 'students' | 'history' | 'weekly' | 'monthly' | 'notify') => void;
   onSelectSessionToMark?: (session: AttendanceSession) => void;
   onNotifyTeacherClick: (classItem: ScheduleItem) => void;
   onOpenAssignAssistant?: () => void;
@@ -57,6 +58,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
   const resolvedGenderScope: StudentGender = genderScope || (isGR ? 'female' : 'male');
   const repShort = isGR ? 'GR' : 'CR';
   const groupLabel = isGR ? 'Girls' : 'Boys';
+  const [shareFeedback, setShareFeedback] = useState<string | null>(null);
 
   const getScopedTrackSummary = (sess: AttendanceSession) => {
     const track = resolvedGenderScope === 'female' ? sess.femaleTrack : sess.maleTrack;
@@ -65,6 +67,9 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
         finalized: Boolean(track.finalized),
         presentCount: track.presentCount ?? 0,
         absentCount: track.absentCount ?? 0,
+        unmarkedCount:
+          track.unmarkedCount ??
+          Math.max(0, (track.totalEnrolled ?? 0) - (track.presentCount ?? 0) - (track.absentCount ?? 0)),
         totalEnrolled: track.totalEnrolled ?? 0,
         attendancePercentage: track.attendancePercentage ?? 0,
       };
@@ -74,12 +79,19 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
     );
     if (scopedRecords.length > 0) {
       const present = scopedRecords.filter((r) => r.status === 'present').length;
-      const absent = scopedRecords.length - present;
-      const pct = Math.round((present / scopedRecords.length) * 100);
+      const absent = scopedRecords.filter((r) => r.status === 'absent').length;
+      const unmarked = scopedRecords.filter((r) => r.status === 'unmarked').length;
+      const markedCount = present + absent;
+      const pct = markedCount > 0 ? Math.round((present / markedCount) * 100) : 0;
+      const trackFinalized =
+        resolvedGenderScope === 'female'
+          ? Boolean(sess.femaleTrack?.finalized)
+          : Boolean(sess.maleTrack?.finalized || (!sess.femaleTrack && sess.finalized));
       return {
-        finalized: Boolean(sess.finalized),
+        finalized: trackFinalized,
         presentCount: present,
         absentCount: absent,
+        unmarkedCount: unmarked,
         totalEnrolled: scopedRecords.length,
         attendancePercentage: pct,
       };
@@ -88,6 +100,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
       finalized: !isGR && Boolean(sess.finalized && !sess.femaleTrack),
       presentCount: !isGR ? sess.presentCount : 0,
       absentCount: !isGR ? sess.absentCount : 0,
+      unmarkedCount: !isGR ? (sess.unmarkedCount ?? 0) : 0,
       totalEnrolled: !isGR ? sess.totalEnrolled : 0,
       attendancePercentage: !isGR ? sess.attendancePercentage : 0,
     };
@@ -107,7 +120,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
   };
 
   return (
-    <div className="space-y-4 pb-20">
+    <div className="space-y-5 pb-20 md:pb-4">
       {/* 1. Header Banner */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
         <div>
@@ -127,7 +140,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
           </h1>
           <p className="text-xs text-[#806A56]">
             {classNameLabel && cleanSec
-              ? `Managing ${groupLabel} attendance for ${classNameLabel}, Section ${cleanSec} · Official reports & notices`
+              ? `Managing ${groupLabel} attendance for ${classNameLabel}, Section ${cleanSec} · Official reports & alerts`
               : `${groupLabel}-scoped attendance marking, PDF reports & class coordination`}
           </p>
         </div>
@@ -164,7 +177,13 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
             </p>
           </div>
         ) : (
-          <div className="space-y-2.5">
+          <div className="space-y-3">
+            {shareFeedback && (
+              <div className="p-2.5 bg-[#EAF2E9] border border-[#C5DEC3] rounded-xl text-xs font-medium text-[#3E5B3C]">
+                {shareFeedback}
+              </div>
+            )}
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
             {todaySubjectSessions.map((sess) => {
               const scopedStats = getScopedTrackSummary(sess);
               const isFinalized = scopedStats.finalized;
@@ -253,8 +272,12 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
                           <button
                             type="button"
                             onClick={async () => {
-                              const res = await shareAttendanceOnWhatsApp(sess, sess.teacherWhatsappNumber);
-                              alert(res.message);
+                              const res = await shareAttendanceOnWhatsApp(sess, sess.teacherWhatsappNumber, {
+                                representativeMode,
+                                genderScope: resolvedGenderScope,
+                              });
+                              setShareFeedback(res.message);
+                              setTimeout(() => setShareFeedback(null), 5000);
                             }}
                             className="px-3 py-1.5 bg-[#EAF2E9] hover:bg-[#D5E8D3] text-[#1E6F3B] border border-[#C5DEC3] text-xs font-bold rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer active:scale-95"
                             title="Share Attendance Report on WhatsApp with Teacher"
@@ -264,7 +287,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
                           </button>
                           <button
                             type="button"
-                            onClick={() => downloadAttendancePDF(sess)}
+                            onClick={() => downloadAttendancePDF(sess, { representativeMode, genderScope: resolvedGenderScope })}
                             className="px-3 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-2xs transition-colors flex items-center gap-1.5 cursor-pointer active:scale-95"
                             title="Download Official Subject Attendance PDF"
                           >
@@ -293,6 +316,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
               );
             })}
           </div>
+          </div>
         )}
       </div>
 
@@ -301,7 +325,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
         <span className="text-[11px] font-bold uppercase tracking-wider text-[#806A56] block mb-2 px-1">
           Quick Actions
         </span>
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-4 gap-2.5 md:gap-3">
           {/* Action 1: Mark Attendance */}
           <button
             onClick={() => onNavigateTab('attendance')}
@@ -386,19 +410,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
             <span className="text-[10px] text-[#806A56] mt-0.5 block truncate">Full month & PDF</span>
           </button>
 
-          {/* Action 8: Pinned Class Announcements & Coordination */}
-          <button
-            onClick={() => onNavigateTab('coordination')}
-            className="p-3.5 bg-[#FFF9F1] hover:bg-white border border-[#D8C7B4] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
-          >
-            <div className="w-9 h-9 rounded-xl bg-[#493222] text-[#F3D8A8] flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
-              <Megaphone className="w-4 h-4" />
-            </div>
-            <span className="font-bold text-xs text-[#38271C] block truncate">Class Announcements</span>
-            <span className="text-[10px] text-[#668064] font-semibold mt-0.5 block truncate">Pin Top Notice &amp; Q&amp;A</span>
-          </button>
-
-          {/* Action 9: Assign Attendance Assistant */}
+          {/* Action 8: Assign Attendance Assistant */}
           {onOpenAssignAssistant && (
             <button
               onClick={onOpenAssignAssistant}
@@ -414,42 +426,53 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
         </div>
       </div>
 
-      {/* 4. Upcoming Class & Teacher Alert Card */}
-      {nextClass && (
-        <div className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wider flex items-center gap-1.5">
-              <Clock className="w-3.5 h-3.5" /> Next Scheduled Class Today
-            </span>
-            {nextClass.startsIn && (
-              <span className="px-2 py-0.5 bg-[#668064] text-white text-[10px] font-bold rounded-full">
-                Starts in {nextClass.startsIn}
+      {/* 4 & 5. Upcoming Class + Recent Attendance Activity (side-by-side on desktop) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        {nextClass && (
+          <div className="lg:col-span-5 p-4 sm:p-5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wider flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5" /> Next Scheduled Class Today
               </span>
-            )}
-          </div>
-
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="font-bold text-sm text-[#38271C]">{nextClass.subjectName}</h3>
-              <p className="text-xs text-[#806A56] mt-0.5">
-                Instructor: <strong className="text-[#38271C]">{nextClass.teacher}</strong> · {nextClass.room}
-              </p>
-              <p className="text-[11px] text-[#806A56] font-mono mt-0.5">{nextClass.time}</p>
+              {nextClass.startsIn && nextClass.startTime && nextClass.endTime ? (
+                <LiveClassStartsInTag
+                  startTime={nextClass.startTime}
+                  endTime={nextClass.endTime}
+                  fallbackFormatted={nextClass.startsIn}
+                />
+              ) : nextClass.startsIn ? (
+                <span className="px-2 py-0.5 bg-[#668064] text-white text-[10px] font-bold rounded-full">
+                  Starts in {nextClass.startsIn}
+                </span>
+              ) : null}
             </div>
 
-            <button
-              onClick={() => onNotifyTeacherClick(nextClass)}
-              className="px-3.5 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-xl text-xs font-bold transition-colors flex items-center gap-1.5 shadow-xs cursor-pointer active:scale-95"
-            >
-              <BellRing className="w-3.5 h-3.5" />
-              <span>Notify Teacher</span>
-            </button>
-          </div>
-        </div>
-      )}
+            <div className="flex flex-col sm:flex-row lg:flex-col xl:flex-row xl:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="font-bold text-sm text-[#38271C] truncate">{nextClass.subjectName}</h3>
+                <p className="text-xs text-[#806A56] mt-0.5">
+                  Instructor: <strong className="text-[#38271C]">{nextClass.teacher}</strong> · {nextClass.room}
+                </p>
+                <p className="text-[11px] text-[#806A56] font-mono mt-0.5">{nextClass.time}</p>
+              </div>
 
-      {/* 5. Recent Attendance Sessions Activity */}
-      <div className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs space-y-3">
+              <button
+                onClick={() => onNotifyTeacherClick(nextClass)}
+                className="px-3.5 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 shadow-xs cursor-pointer active:scale-95 shrink-0"
+              >
+                <BellRing className="w-3.5 h-3.5" />
+                <span>Notify Teacher</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* 5. Recent Attendance Sessions Activity */}
+        <div
+          className={`${
+            nextClass ? 'lg:col-span-7' : 'lg:col-span-12'
+          } p-4 sm:p-5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs space-y-3`}
+        >
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-bold text-[#806A56] uppercase tracking-wider">
             Recent Attendance Activity
@@ -497,9 +520,18 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
                 </div>
 
                 <button
-                  onClick={() => downloadAttendancePDF(s)}
-                  className="p-1.5 text-[#493222] hover:bg-[#EFE3D3] rounded-lg transition-colors cursor-pointer"
-                  title="Download Attendance PDF"
+                  type="button"
+                  disabled={!scoped.finalized}
+                  onClick={() => {
+                    if (!scoped.finalized) return;
+                    downloadAttendancePDF(s, { representativeMode, genderScope: resolvedGenderScope });
+                  }}
+                  className={`p-1.5 rounded-lg transition-colors ${
+                    scoped.finalized
+                      ? 'text-[#493222] hover:bg-[#EFE3D3] cursor-pointer'
+                      : 'text-[#806A56]/40 cursor-not-allowed'
+                  }`}
+                  title={scoped.finalized ? 'Download Attendance PDF' : 'Available once finalized'}
                 >
                   <FileDown className="w-4 h-4" />
                 </button>
@@ -508,6 +540,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
             })}
           </div>
         )}
+        </div>
       </div>
     </div>
   );

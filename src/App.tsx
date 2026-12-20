@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense, startTransition } from 'react';
 import { AlertCircle, CheckCircle2 } from 'lucide-react';
 import {
   StudentProfile,
@@ -9,11 +9,9 @@ import {
   DocumentItem,
   AssignmentItem,
   DailyAttendanceRecord,
-  NoticeItem,
 } from './data/portalData';
 import {
   AdminUser,
-  AnnouncementItem,
   StudentEnrollment,
   SubjectConfig,
   UserRole,
@@ -29,9 +27,23 @@ import { SideDrawer } from './components/common/SideDrawer';
 import { StudentDesktopSidebar } from './components/common/StudentDesktopSidebar';
 import { DocumentPreviewModal } from './components/common/DocumentPreviewModal';
 import { AssignmentDetailModal } from './components/common/AssignmentDetailModal';
-import { db, auth } from './lib/firebase';
+import { db, auth, evaluateAccountSwitchCacheHygiene } from './lib/firebase';
 import { signOut, onAuthStateChanged } from 'firebase/auth';
-import { collection, addDoc, serverTimestamp, query, onSnapshot, doc, setDoc } from 'firebase/firestore';
+import {
+  serverTimestamp,
+  doc,
+  setDoc,
+  type QueryDocumentSnapshot,
+  type DocumentData,
+} from 'firebase/firestore';
+import {
+  resetAllSharedSubscriptions,
+  setSharedCacheUserScope,
+} from './lib/firestoreSharedCache';
+import {
+  resetClientFirestoreMetrics,
+  setClientMetricsRole,
+} from './lib/clientFirestoreMetrics';
 import {
   subscribeToUserAccount,
   markCRAccessAcknowledged,
@@ -43,7 +55,11 @@ import {
   recordAuditLog,
   isAuthOnboardingInProgress,
 } from './lib/authService';
-import { clearProfileImageCache } from './lib/profileImageService';
+import {
+  clearProfileImageCache,
+  subscribeToProfileImageSync,
+} from './lib/profileImageService';
+import { ProfileImageToastHost } from './components/common/ProfileImageToastHost';
 import { TeacherIdentityProvider } from './contexts/TeacherIdentityContext';
 import {
   subscribeToStudentPersonalAttendance,
@@ -55,26 +71,42 @@ import { subscribeToStudentActiveEnrollment } from './lib/academicStructureServi
 import { doesOfferingMatchStudentSection } from './lib/academicStructurePolicy';
 import { doesStudentContentBelongToSection } from './lib/multiSubjectTeachingPolicy';
 import {
+  canStudentSubmitOnlineAssignment,
   isOnlineSubmissionAllowed,
+  persistOnlineAssignmentSubmission,
   resolveStudentAssignmentViewState,
 } from './lib/assignmentSubmissionPolicy';
 import { subscribeToStudentSubmissions, TeacherSubmissionItem } from './lib/teacherService';
 import { SubjectInfo } from './data/portalData';
-import { subscribeToPublishedSchedule, subscribeToScheduleOverrides } from './lib/scheduleService';
+import {
+  fetchPublishedScheduleOnce,
+  clearInFlightScheduleFetches,
+  subscribeToScheduleOverrides,
+} from './lib/scheduleService';
+import {
+  buildStudentContentScopeKey,
+  fetchStudentAssignmentsOnce,
+  fetchStudentDocumentsOnce,
+  invalidateStudentContentSessionScope,
+} from './lib/studentContentRefreshService';
+import {
+  evaluateSectionContentSyncDecision,
+  resolveSyncTimestampForChannel,
+  subscribeToSectionContentSync,
+} from './lib/sectionContentSyncService';
 import {
   RecurringSchedule,
   ScheduleOverrideItem,
-  LiveScheduleState,
-  calculateLiveScheduleState,
   getKarachiDateTime,
 } from './lib/scheduleEngine';
+import { useLiveScheduleState } from './hooks/useLiveScheduleState';
 import {
   type AcademicCalendarEntry,
   type AcademicCalendarSettings,
 } from './lib/academicCalendarPolicy';
 import {
-  subscribeToAcademicCalendarEntries,
-  subscribeToAcademicCalendarSettings,
+  fetchAcademicCalendarBundle,
+  fetchInstitutionalNoticesOnce,
 } from './lib/academicCalendarService';
 import { usePersistentState } from './hooks/usePersistentState';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
@@ -83,58 +115,189 @@ import { PushPermissionBanner } from './components/common/PushPermissionBanner';
 import {
   cacheWeeklyScheduleInSW,
   getCachedWeeklyScheduleFromSW,
-  cacheLatestAnnouncementsInSW,
-  getCachedLatestAnnouncementsFromSW,
+  cachePendingAssignmentsInSW,
+  getCachedPendingAssignmentsFromSW,
+  listDownloadedNotesFromSW,
+  saveNoteForOfflineInSW,
+  removeDownloadedNoteFromSW,
   cacheOfflineStudentSessionInSW,
   getCachedOfflineStudentSessionFromSW,
   clearOfflineCacheInSW,
+  isApprovedStudyMaterialUrl,
 } from './lib/offlineCacheService';
+import { fetchDeveloperProfile } from './lib/developerProfileService';
+import { initHeartbeatSync, subscribeHeartbeatSync } from './lib/heartbeatSync';
 import {
   readInstantSessionSnapshot,
   saveInstantSessionSnapshot,
   readInstantStudentPortalSnapshot,
   saveInstantStudentPortalSnapshot,
+  readPortalNavState,
+  savePortalNavState,
   clearAllInstantHydrationCaches,
 } from './lib/instantHydrationCache';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 
-// Screens & Layouts
+// Screens & Layouts (keep LoginScreen and HomeScreen eager for instant boot; preload secondary student tabs after mount)
 import { LoginScreen } from './components/screens/LoginScreen';
 import { HomeScreen } from './components/screens/HomeScreen';
-import { ScheduleScreen } from './components/screens/ScheduleScreen';
-import { ClassesScreen } from './components/screens/ClassesScreen';
-import { AssignmentsScreen } from './components/screens/AssignmentsScreen';
-import { ProgressScreen } from './components/screens/ProgressScreen';
-import { AnnouncementReadGateModal } from './components/common/AnnouncementReadGateModal';
-import { ProfileScreen } from './components/screens/ProfileScreen';
+
+const loadScheduleScreen = () =>
+  import('./components/screens/ScheduleScreen').then((m) => ({ default: m.ScheduleScreen }));
+const loadClassesScreen = () =>
+  import('./components/screens/ClassesScreen').then((m) => ({ default: m.ClassesScreen }));
+const loadAssignmentsScreen = () =>
+  import('./components/screens/AssignmentsScreen').then((m) => ({ default: m.AssignmentsScreen }));
+const loadProgressScreen = () =>
+  import('./components/screens/ProgressScreen').then((m) => ({ default: m.ProgressScreen }));
+const loadProfileScreen = () =>
+  import('./components/screens/ProfileScreen').then((m) => ({ default: m.ProfileScreen }));
+
+const ScheduleScreen = lazy(loadScheduleScreen);
+const ClassesScreen = lazy(loadClassesScreen);
+const AssignmentsScreen = lazy(loadAssignmentsScreen);
+const ProgressScreen = lazy(loadProgressScreen);
+const ProfileScreen = lazy(loadProfileScreen);
 import {
-  acknowledgeAnnouncement,
-  announcementToNoticeItem,
-  subscribeAnnouncementAcknowledgements,
-  subscribeScopedAnnouncements,
-} from './lib/announcementService';
-import {
-  getPendingPopupAnnouncements,
-} from './lib/announcementPolicy';
-import {
+  resetPushClientSessionState,
   syncExistingPushSubscription,
 } from './lib/pwaNotificationService';
-import { UnavailablePortalScreen } from './components/screens/UnavailablePortalScreen';
-import { CRAccessGrantedModal } from './components/cr/CRAccessGrantedModal';
-import { TeacherAccessRevokedScreen } from './components/screens/TeacherAccessRevokedScreen';
+import {
+  PWA_UPDATE_READY_EVENT,
+  type PwaUpdateNoticeDetail,
+  isChunkOrDynamicImportError,
+  recoverFromChunkLoadError,
+  triggerSafeAppReload,
+} from './lib/pwaUpdateManager';
 import { AwkumEmblem } from './components/common/AwkumLogo';
 import {
   EmailVerificationPendingScreen,
-  PendingVerificationContext,
+  type PendingVerificationContext,
 } from './components/screens/EmailVerificationPendingScreen';
 
-// Portal Layouts (statically imported so portal entry never fails with a dynamic chunk/proxy fetch error)
-import { AdminLayout } from './components/admin/AdminLayout';
-import { TeacherLayout } from './components/teacher/TeacherLayout';
-import { CRLayout } from './components/cr/CRLayout';
+// Lazy-loaded Portal Layouts & Heavy Tools (never downloaded on initial Student Portal load)
+const loadAdminLayout = () =>
+  import('./components/admin/AdminLayout').then((m) => ({ default: m.AdminLayout }));
+const loadTeacherLayout = () =>
+  import('./components/teacher/TeacherLayout').then((m) => ({ default: m.TeacherLayout }));
+const loadCRLayout = () =>
+  import('./components/cr/CRLayout').then((m) => ({ default: m.CRLayout }));
 
-function preloadPortalBundleForRole(_role: UserRole | null | undefined, _mode: 'student' | 'cr' = 'student'): void {
-  // No-op: portal layouts are statically bundled for instant, fault-tolerant rendering
+const AdminLayout = lazy(loadAdminLayout);
+const TeacherLayout = lazy(loadTeacherLayout);
+const CRLayout = lazy(loadCRLayout);
+
+const FirestoreClientDiagnosticsModal = lazy(() =>
+  import('./components/common/FirestoreClientDiagnosticsModal').then((m) => ({
+    default: m.FirestoreClientDiagnosticsModal,
+  }))
+);
+const CRAccessGrantedModal = lazy(() =>
+  import('./components/cr/CRAccessGrantedModal').then((m) => ({
+    default: m.CRAccessGrantedModal,
+  }))
+);
+const TeacherAccessRevokedScreen = lazy(() =>
+  import('./components/screens/TeacherAccessRevokedScreen').then((m) => ({
+    default: m.TeacherAccessRevokedScreen,
+  }))
+);
+
+function preloadPortalBundleForRole(
+  role: UserRole | null | undefined,
+  mode: 'student' | 'cr' = 'student'
+): void {
+  if (role === 'master_admin') {
+    void loadAdminLayout().catch(() => {});
+  } else if (role === 'teacher') {
+    void loadTeacherLayout().catch(() => {});
+  } else if ((role === 'cr' || role === 'gr') && mode === 'cr') {
+    void loadCRLayout().catch(() => {});
+  }
+}
+
+function isLikelyOfflineError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return true;
+  }
+  const msg =
+    typeof err === 'string'
+      ? err
+      : err && typeof err === 'object'
+      ? `${String((err as { code?: unknown }).code || '')} ${String((err as { message?: unknown }).message || '')}`
+      : '';
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('offline') ||
+    lower.includes('network') ||
+    lower.includes('unavailable') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('internet_disconnected') ||
+    lower.includes('timeout') ||
+    lower.includes('aborted')
+  );
+}
+
+class PortalChunkErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; isChunkError: boolean }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, isChunkError: false };
+  }
+
+  static getDerivedStateFromError(error: unknown): { hasError: boolean; isChunkError: boolean } {
+    return {
+      hasError: true,
+      isChunkError: isChunkOrDynamicImportError(error),
+    };
+  }
+
+  componentDidCatch(error: unknown): void {
+    if (isChunkOrDynamicImportError(error)) {
+      void recoverFromChunkLoadError({ versionToken: 'portal-chunk-recovery' });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-[#F8F0E5] flex flex-col items-center justify-center p-6 text-center">
+          <div className="max-w-sm w-full bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 shadow-md space-y-3">
+            <h2 className="text-base font-bold text-[#38271C]">
+              {this.state.isChunkError ? 'App Update Required' : 'Unable to load workspace'}
+            </h2>
+            <p className="text-xs text-[#806A56]">
+              {this.state.isChunkError
+                ? 'A newer version of AWKUM ClassHub was published. Reload to fetch the updated module.'
+                : 'Check your network connection and retry loading this portal.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                if (this.state.isChunkError) {
+                  void recoverFromChunkLoadError({ versionToken: 'portal-chunk-recovery-manual' }).then(
+                    (reloaded) => {
+                      if (!reloaded) {
+                        this.setState({ hasError: false, isChunkError: false });
+                      }
+                    }
+                  );
+                } else {
+                  this.setState({ hasError: false, isChunkError: false });
+                }
+              }}
+              className="w-full py-2.5 px-4 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl transition-colors cursor-pointer"
+            >
+              {this.state.isChunkError ? 'Reload Updated App' : 'Retry'}
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 function buildStudentProfileFromUser(user: AdminUser, prev?: StudentProfile): StudentProfile {
@@ -193,28 +356,52 @@ const INITIAL_STUDENT_SNAPSHOT =
     : null;
 
 if (INITIAL_INSTANT_SESSION) {
+  // Align shared Firestore listener cache scope & PII-free telemetry role synchronously on frame 0
+  // so effects mounted before the scope-sync effect never open un-namespaced listeners.
+  setSharedCacheUserScope(INITIAL_INSTANT_SESSION.user.uid || null);
+  setClientMetricsRole(INITIAL_INSTANT_SESSION.userRole || 'anonymous');
   preloadPortalBundleForRole(INITIAL_INSTANT_SESSION.userRole, INITIAL_INSTANT_SESSION.portalMode);
 }
-const AllAnnouncementsScreen = lazy(() =>
-  import('./components/screens/AllAnnouncementsScreen').then((m) => ({
-    default: m.AllAnnouncementsScreen,
-  }))
-);
-const CoordinationHubView = lazy(() =>
-  import('./components/common/CoordinationHubView').then((m) => ({
-    default: m.CoordinationHubView,
-  }))
-);
-const StudentQuizTaskScreen = lazy(() =>
-  import('./components/screens/StudentQuizTaskScreen').then((m) => ({
-    default: m.StudentQuizTaskScreen,
-  }))
-);
-const StudentAttendanceAssistantView = lazy(() =>
+const loadStudentAttendanceAssistantView = () =>
   import('./components/screens/StudentAttendanceAssistantView').then((m) => ({
     default: m.StudentAttendanceAssistantView,
-  }))
-);
+  }));
+const loadDeveloperProfileView = () =>
+  import('./components/common/DeveloperProfileView').then((m) => ({
+    default: m.DeveloperProfileView,
+  }));
+
+const StudentAttendanceAssistantView = lazy(loadStudentAttendanceAssistantView);
+const DeveloperProfileView = lazy(loadDeveloperProfileView);
+
+let studentSecondaryModulesPreloaded = false;
+function preloadStudentSecondaryModules(): void {
+  if (studentSecondaryModulesPreloaded) return;
+  studentSecondaryModulesPreloaded = true;
+  void loadScheduleScreen().catch(() => {});
+  void loadClassesScreen().catch(() => {});
+  void loadAssignmentsScreen().catch(() => {});
+  void loadProgressScreen().catch(() => {});
+  void loadProfileScreen().catch(() => {});
+  void loadStudentAttendanceAssistantView().catch(() => {});
+  void loadDeveloperProfileView().catch(() => {});
+}
+
+if (
+  typeof window !== 'undefined' &&
+  INITIAL_INSTANT_SESSION &&
+  (INITIAL_INSTANT_SESSION.userRole === 'student' ||
+    INITIAL_INSTANT_SESSION.userRole === 'cr' ||
+    INITIAL_INSTANT_SESSION.userRole === 'gr')
+) {
+  const initialPath = window.location.pathname.toLowerCase();
+  if (initialPath === '/schedule') void loadScheduleScreen().catch(() => {});
+  else if (initialPath === '/classes') void loadClassesScreen().catch(() => {});
+  else if (initialPath === '/assignments') void loadAssignmentsScreen().catch(() => {});
+  else if (initialPath === '/progress') void loadProgressScreen().catch(() => {});
+  else if (initialPath === '/profile') void loadProfileScreen().catch(() => {});
+  else if (initialPath === '/about-developer') void loadDeveloperProfileView().catch(() => {});
+}
 
 const PortalLoadingFallback: React.FC<{ label?: string }> = ({ label = 'Loading workspace...' }) => (
   <div className="min-h-screen bg-[#F8F0E5] flex flex-col items-center justify-center p-6 text-center">
@@ -225,11 +412,6 @@ const PortalLoadingFallback: React.FC<{ label?: string }> = ({ label = 'Loading 
     <p className="text-xs text-[#806A56] mt-1">AWKUM ClassHub</p>
   </div>
 );
-import { QuizMarkEntryTask } from './lib/quizPolicy';
-import {
-  fetchStudentActiveQuizTasks,
-  subscribeToStudentActiveQuizTasks,
-} from './lib/quizService';
 import {
   AttendanceAssistantTaskDoc,
   isAttendanceAssistantTaskEffectivelyActive,
@@ -246,7 +428,67 @@ import {
   enforceRootUrl,
 } from './lib/routeService';
 
-export default function App() {
+const AppUpdateBanner: React.FC = () => {
+  const [updateNotice, setUpdateNotice] = useState<PwaUpdateNoticeDetail | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleUpdateReady = (event: Event) => {
+      const detail = (event as CustomEvent<PwaUpdateNoticeDetail>)?.detail;
+      if (detail) {
+        setUpdateNotice(detail);
+      }
+    };
+    window.addEventListener(PWA_UPDATE_READY_EVENT, handleUpdateReady);
+    return () => {
+      window.removeEventListener(PWA_UPDATE_READY_EVENT, handleUpdateReady);
+    };
+  }, []);
+
+  if (!updateNotice) return null;
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed bottom-4 right-4 left-4 sm:left-auto sm:w-96 z-50 bg-[#FFF9F1] border border-[#E6D8C7] text-[#38271C] rounded-2xl shadow-xl p-4 flex flex-col gap-3"
+    >
+      <div className="space-y-1">
+        <p className="text-xs font-bold uppercase tracking-wider text-[#493222]">
+          Update Available
+        </p>
+        <p className="text-xs text-[#806A56] leading-relaxed">
+          {updateNotice.deferredDueToUnsavedInput
+            ? 'A newer version of AWKUM ClassHub is ready. Finish or save your active form before refreshing.'
+            : 'A newer version of AWKUM ClassHub has been cached and is ready to load.'}
+        </p>
+      </div>
+      <div className="flex items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={() => setUpdateNotice(null)}
+          className="px-3 py-1.5 rounded-xl border border-[#E6D8C7] text-xs font-semibold text-[#493222] hover:bg-[#F8F0E5] transition-colors cursor-pointer"
+        >
+          Later
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            triggerSafeAppReload({
+              versionToken: updateNotice.versionToken,
+              force: true,
+            });
+          }}
+          className="px-3.5 py-1.5 rounded-xl bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold transition-colors cursor-pointer"
+        >
+          Refresh Now
+        </button>
+      </div>
+    </div>
+  );
+};
+
+function AppContent() {
   // Authentication & Role-Based Access State (Hydrated synchronously on repeat visits for zero-splash instant boot)
   const [currentUser, setCurrentUser] = useState<AdminUser | null>(
     () => INITIAL_INSTANT_SESSION?.user ?? null
@@ -260,6 +502,7 @@ export default function App() {
 
   // Centralized Authentication Lifecycle State (Skips full-screen splash on repeat visits while revalidating silently in background)
   const [isAuthResolving, setIsAuthResolving] = useState<boolean>(() => !INITIAL_INSTANT_SESSION);
+  const lastExplicitLoginRef = useRef<{ uid: string; at: number } | null>(null);
   const [isRevokedTeacher, setIsRevokedTeacher] = useState<boolean>(false);
   const [revocationDetails, setRevocationDetails] = useState<{
     revokedAt?: string;
@@ -285,7 +528,9 @@ export default function App() {
   });
 
   const setPortalMode = React.useCallback((mode: 'student' | 'cr', repType?: 'cr' | 'gr' | null) => {
-    setPortalModeState(mode);
+    startTransition(() => {
+      setPortalModeState(mode);
+    });
     if (typeof window !== 'undefined') {
       const targetHash = mode === 'cr' ? (repType === 'gr' ? '#gr' : '#cr') : '#student';
       if (window.location.hash.toLowerCase() !== targetHash) {
@@ -295,10 +540,23 @@ export default function App() {
   }, []);
   const [showCRAccessModal, setShowCRAccessModal] = useState<boolean>(false);
 
-  // Navigation & View state for Student Portal initialized dynamically from current browser URL
+  // Navigation & View state for Student Portal initialized dynamically from current browser URL or cached nav state
   const [activeTab, setActiveTab] = useState<TabType>(() => {
     if (typeof window !== 'undefined') {
       const route = getRouteStateFromPath(window.location.pathname);
+      if (route && window.location.pathname !== '/' && window.location.pathname !== '') {
+        return route.activeTab;
+      }
+      const cachedUid = INITIAL_INSTANT_SESSION?.user?.uid;
+      if (cachedUid) {
+        const savedNav = readPortalNavState(cachedUid);
+        if (
+          savedNav?.studentTab &&
+          ['home', 'schedule', 'classes', 'assignments', 'progress'].includes(savedNav.studentTab)
+        ) {
+          return savedNav.studentTab as TabType;
+        }
+      }
       if (route) return route.activeTab;
     }
     return 'home';
@@ -311,26 +569,34 @@ export default function App() {
     }
     return false;
   });
-  const [showAllAnnouncements, setShowAllAnnouncements] = useState<boolean>(() => {
+  const [showAboutDeveloper, setShowAboutDeveloper] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       const route = getRouteStateFromPath(window.location.pathname);
-      if (route?.showAllAnnouncements) return true;
+      if (route) return Boolean(route.showAboutDeveloper);
     }
     return false;
   });
-  const [showCoordinationHub, setShowCoordinationHub] = useState<boolean>(false);
-  const [showManageQuiz, setShowManageQuiz] = useState<boolean>(false);
-  const [activeQuizTasks, setActiveQuizTasks] = useState<QuizMarkEntryTask[]>([]);
   const [showAttendanceAssistant, setShowAttendanceAssistant] = useState<boolean>(false);
   const [activeAttendanceTasks, setActiveAttendanceTasks] = useState<AttendanceAssistantTaskDoc[]>([]);
   const [openedAttendanceTask, setOpenedAttendanceTask] = useState<AttendanceAssistantTaskDoc | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState<boolean>(false);
-  const [isDeviceFrame, setIsDeviceFrame] = useState<boolean>(false);
+  const [showFirestoreDiagnostics, setShowFirestoreDiagnostics] = useState<boolean>(false);
 
   // Selected drill-down states
-  const [selectedSubjectId, setSelectedSubjectId] = useState<string | null>(null);
+  const [selectedSubjectId, setSelectedSubjectId] = useState<string | null>(() => {
+    const cachedUid = INITIAL_INSTANT_SESSION?.user?.uid;
+    if (!cachedUid || typeof window === 'undefined') return null;
+    const savedNav = readPortalNavState(cachedUid);
+    if (savedNav?.studentTab === 'classes' && savedNav.selectedSubjectId) {
+      return savedNav.selectedSubjectId;
+    }
+    return null;
+  });
   const [previewDocument, setPreviewDocument] = useState<DocumentItem | null>(null);
   const [activeAssignment, setActiveAssignment] = useState<AssignmentItem | null>(null);
+  const [offlineNoteDocIds, setOfflineNoteDocIds] = useState<Set<string>>(() => new Set());
+  const [savingOfflineDocId, setSavingOfflineDocId] = useState<string | null>(null);
+  const [offlineCacheVersion, setOfflineCacheVersion] = useState<number>(0);
 
   // Centralized Dynamic Application State (Hydrated from last verified per-UID snapshot on repeat opens; never fabricated)
   const [student, setStudent] = useState<StudentProfile>(() => {
@@ -348,6 +614,7 @@ export default function App() {
   const [activeEnrollment, setActiveEnrollment] = useState<StudentEnrollment | null>(
     () => INITIAL_STUDENT_SNAPSHOT?.activeEnrollment ?? null
   );
+  const [rawCurriculumSubjects, setRawCurriculumSubjects] = useState<SubjectConfig[] | null>(null);
   const [curriculumSubjects, setCurriculumSubjects] = useState<SubjectInfo[]>(
     () =>
       INITIAL_STUDENT_SNAPSHOT && INITIAL_STUDENT_SNAPSHOT.curriculumSubjects.length > 0
@@ -360,11 +627,8 @@ export default function App() {
   const [documents, setDocuments] = useState<DocumentItem[]>(
     () => INITIAL_STUDENT_SNAPSHOT?.documents ?? []
   );
-  const [notices, setNotices] = useState<NoticeItem[]>(
-    () => INITIAL_STUDENT_SNAPSHOT?.notices ?? []
-  );
-  const [scopedAnnouncements, setScopedAnnouncements] = useState<AnnouncementItem[]>([]);
-  const [acknowledgedAnnouncementIds, setAcknowledgedAnnouncementIds] = useState<Set<string>>(new Set());
+  const [rawAssignmentDocs, setRawAssignmentDocs] = useState<Array<{ id: string; data: Record<string, any> }> | null>(null);
+  const [rawDocumentDocs, setRawDocumentDocs] = useState<Array<{ id: string; data: Record<string, any> }> | null>(null);
   const [attendanceRecords, setAttendanceRecords] = useState<DailyAttendanceRecord[]>(
     () => INITIAL_STUDENT_SNAPSHOT?.attendanceRecords ?? []
   );
@@ -391,17 +655,111 @@ export default function App() {
   const [academicCalendarSettings, setAcademicCalendarSettings] =
     useState<AcademicCalendarSettings | null>(null);
   const [academicCalendarEntries, setAcademicCalendarEntries] = useState<AcademicCalendarEntry[]>([]);
-  const [liveScheduleState, setLiveScheduleState] = useState<LiveScheduleState | null>(null);
 
   // Offline Connectivity & Service Worker IndexedDB Cache Metadata
   const isOnline = useOnlineStatus();
   const [scheduleCachedAt, setScheduleCachedAt] = useState<number | null>(
-    () => INITIAL_STUDENT_SNAPSHOT?.savedAt ?? null
-  );
-  const [announcementsCachedAt, setAnnouncementsCachedAt] = useState<number | null>(
-    () => INITIAL_STUDENT_SNAPSHOT?.savedAt ?? null
+    () => INITIAL_STUDENT_SNAPSHOT?.scheduleRefreshedAt ?? INITIAL_STUDENT_SNAPSHOT?.savedAt ?? null
   );
   const [isOfflineSessionFallback, setIsOfflineSessionFallback] = useState<boolean>(false);
+
+  // Manual Refresh & One-Time Fetch Sync State for Student Portal (Assignments, Documents, Published Schedule)
+  type StudentSyncStatus = 'idle' | 'loading' | 'updated' | 'up_to_date' | 'offline' | 'error';
+  interface StudentContentSyncState {
+    isRefreshing: boolean;
+    isLoadingMore: boolean;
+    status: StudentSyncStatus;
+    message: string | null;
+    error: string | null;
+    lastRefreshedAt: number | null;
+    hasMore: boolean;
+    nextCursor: QueryDocumentSnapshot<DocumentData> | null;
+  }
+  interface StudentScheduleSyncState {
+    isChecking: boolean;
+    status: StudentSyncStatus;
+    message: string | null;
+    error: string | null;
+    lastCheckedAt: number | null;
+  }
+
+  const [assignmentsSync, setAssignmentsSync] = useState<StudentContentSyncState>(() => ({
+    isRefreshing: false,
+    isLoadingMore: false,
+    status: 'idle',
+    message: null,
+    error: null,
+    lastRefreshedAt:
+      INITIAL_STUDENT_SNAPSHOT?.assignmentsRefreshedAt ?? INITIAL_STUDENT_SNAPSHOT?.savedAt ?? null,
+    hasMore: false,
+    nextCursor: null,
+  }));
+  const [documentsSync, setDocumentsSync] = useState<StudentContentSyncState>(() => ({
+    isRefreshing: false,
+    isLoadingMore: false,
+    status: 'idle',
+    message: null,
+    error: null,
+    lastRefreshedAt:
+      INITIAL_STUDENT_SNAPSHOT?.documentsRefreshedAt ?? INITIAL_STUDENT_SNAPSHOT?.savedAt ?? null,
+    hasMore: false,
+    nextCursor: null,
+  }));
+  const [scheduleSync, setScheduleSync] = useState<StudentScheduleSyncState>(() => ({
+    isChecking: false,
+    status: 'idle',
+    message: null,
+    error: null,
+    lastCheckedAt:
+      INITIAL_STUDENT_SNAPSHOT?.scheduleRefreshedAt ?? INITIAL_STUDENT_SNAPSHOT?.savedAt ?? null,
+  }));
+
+  const isMountedRef = useRef<boolean>(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const studentSessionTokenRef = useRef<number>(1);
+  const initialScheduleFetchedKeyRef = useRef<string | null>(null);
+  const initialAssignmentsFetchedKeyRef = useRef<string | null>(null);
+  const initialDocumentsFetchedKeyRef = useRef<string | null>(null);
+
+  const [assignmentsSyncVersionMs, setAssignmentsSyncVersionMs] = useState<number | null>(
+    () =>
+      INITIAL_STUDENT_SNAPSHOT?.assignmentsSyncVersionMs ??
+      INITIAL_STUDENT_SNAPSHOT?.assignmentsRefreshedAt ??
+      INITIAL_STUDENT_SNAPSHOT?.savedAt ??
+      null
+  );
+  const [documentsSyncVersionMs, setDocumentsSyncVersionMs] = useState<number | null>(
+    () =>
+      INITIAL_STUDENT_SNAPSHOT?.documentsSyncVersionMs ??
+      INITIAL_STUDENT_SNAPSHOT?.documentsRefreshedAt ??
+      INITIAL_STUDENT_SNAPSHOT?.savedAt ??
+      null
+  );
+  const assignmentsSyncVersionRef = useRef<number | null>(assignmentsSyncVersionMs);
+  assignmentsSyncVersionRef.current = assignmentsSyncVersionMs;
+  const documentsSyncVersionRef = useRef<number | null>(documentsSyncVersionMs);
+  documentsSyncVersionRef.current = documentsSyncVersionMs;
+  const remoteAssignmentsSignalRef = useRef<number>(0);
+  const remoteDocumentsSignalRef = useRef<number>(0);
+
+  const publishedScheduleRef = useRef<RecurringSchedule | null>(publishedSchedule);
+  publishedScheduleRef.current = publishedSchedule;
+  const scheduleOverridesRef = useRef<ScheduleOverrideItem[]>(scheduleOverrides);
+  scheduleOverridesRef.current = scheduleOverrides;
+  const rawAssignmentDocsRef = useRef<Array<{ id: string; data: Record<string, any> }> | null>(rawAssignmentDocs);
+  rawAssignmentDocsRef.current = rawAssignmentDocs;
+  const rawDocumentDocsRef = useRef<Array<{ id: string; data: Record<string, any> }> | null>(rawDocumentDocs);
+  rawDocumentDocsRef.current = rawDocumentDocs;
+  const assignmentsRef = useRef<AssignmentItem[]>(assignments);
+  assignmentsRef.current = assignments;
+  const documentsRef = useRef<DocumentItem[]>(documents);
+  documentsRef.current = documents;
 
   const mapRecurringToScheduleItems = React.useCallback((weeklySchedule: RecurringSchedule): ScheduleItem[] => {
     if (!Array.isArray(weeklySchedule.items) || weeklySchedule.items.length === 0) return [];
@@ -424,24 +782,6 @@ export default function App() {
 
   // Dynamic Real-time Calculations
   const studentAckUid = currentUser?.uid || currentUser?.id || student.uid || student.id;
-  const pendingStudentPopupAnnouncements = useMemo(
-    () =>
-      getPendingPopupAnnouncements(
-        scopedAnnouncements,
-        acknowledgedAnnouncementIds,
-        currentUser?.uid || currentUser?.id,
-        currentUser?.email || student.email
-      ),
-    [
-      scopedAnnouncements,
-      acknowledgedAnnouncementIds,
-      currentUser?.uid,
-      currentUser?.id,
-      currentUser?.email,
-      student.email,
-    ]
-  );
-  const unreadAnnouncementsCount = pendingStudentPopupAnnouncements.length;
   const pendingAssignmentsCount = assignments.filter((a) => a.status === 'todo').length;
 
   const totalFinalizedDays =
@@ -469,6 +809,33 @@ export default function App() {
     : activeScheduleItems.filter((item) => item.day === currentDay);
 
   const dueSoonAssignments = assignments.filter((item) => item.status === 'todo').slice(0, 2);
+
+  // 2f. Isolated boundary-driven schedule state (never runs a 1-second timer in App.tsx)
+  const isStudentOrCRPortalRole =
+    Boolean(currentUser?.uid) &&
+    userRole !== 'master_admin' &&
+    userRole !== 'teacher' &&
+    !isRevokedTeacher &&
+    currentUser?.teacherStatus !== 'revoked';
+
+  const { liveScheduleState, refreshLiveScheduleState } = useLiveScheduleState({
+    enabled: isStudentOrCRPortalRole,
+    publishedSchedule,
+    scheduleOverrides,
+    calendarContext: {
+      settings: academicCalendarSettings,
+      entries: academicCalendarEntries,
+      classId: activeEnrollment?.classId || currentUser?.classId || null,
+      className: activeEnrollment?.className || currentUser?.className || null,
+      sectionId: activeEnrollment?.sectionId || currentUser?.sectionId || null,
+      sectionName: activeEnrollment?.sectionName || currentUser?.sectionName || null,
+      assignedClass:
+        activeEnrollment?.assignedClass ||
+        currentUser?.assignedClass ||
+        publishedSchedule?.classId ||
+        null,
+    },
+  });
 
   // Dynamic live next class fallback
   const nextClass = liveScheduleState?.nextClass
@@ -509,34 +876,108 @@ export default function App() {
     });
   };
 
-  const handleSubmitAssignmentWork = (
+  const submittingAssignmentIdsRef = useRef<Set<string>>(new Set());
+
+  const handleSubmitAssignmentWork = async (
     assignmentId: string,
     answerText: string,
     fileName: string,
     fileUrl?: string,
     isLate?: boolean
-  ) => {
-    const now = new Date();
-    const formattedDate = `${now.toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-    })} at ${now.toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-    })}`;
-
-    const targetAsg = assignments.find((a) => a.id === assignmentId);
-    if (targetAsg && !isOnlineSubmissionAllowed(targetAsg)) {
-      console.warn('[Assignments] Blocked online submission attempt for physical/hardcopy assignment:', assignmentId);
-      return;
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (submittingAssignmentIdsRef.current.has(assignmentId)) {
+      return { ok: false, error: 'Submission is already in progress. Please wait.' };
     }
 
-    setAssignments((prev) =>
-      prev.map((asg) =>
-        asg.id === assignmentId
+    const targetAsg = assignments.find((a) => a.id === assignmentId);
+    if (targetAsg) {
+      const eligibility = canStudentSubmitOnlineAssignment(targetAsg, Date.now());
+      if (!eligibility.allowed) {
+        console.warn('[Assignments] Blocked submission attempt:', assignmentId, eligibility.reason);
+        return {
+          ok: false,
+          error: eligibility.reason || 'Submissions are not permitted for this assignment.',
+        };
+      }
+    }
+
+    submittingAssignmentIdsRef.current.add(assignmentId);
+    try {
+      const now = new Date();
+      const formattedDate = `${now.toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      })} at ${now.toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      })}`;
+
+      const cleanStudentKey = (student.email || student.id || currentUser?.uid || 'st').replace(
+        /[^a-zA-Z0-9]/g,
+        '_'
+      );
+      const subDocId = `${assignmentId}_${cleanStudentKey}`;
+      const submissionPayload = {
+        assignmentId,
+        subjectId: targetAsg?.subjectId || null,
+        subjectName: targetAsg?.subjectName || null,
+        assignmentTitle: targetAsg?.title || null,
+        studentId: student.id,
+        studentEmail: student.email || currentUser?.email || '',
+        uid: currentUser?.uid || student.id,
+        studentName: student.name,
+        submittedContent: answerText,
+        submittedFileName: fileName,
+        fileUrl: fileUrl || null,
+        storageProvider: fileUrl ? 'cloudinary' : 'local',
+        submissionType: 'online',
+        status: 'submitted',
+        isLate: !!isLate,
+        submittedAt: formattedDate,
+        timestamp: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+
+      const persistResult = await persistOnlineAssignmentSubmission({
+        assignment: targetAsg,
+        subDocId,
+        uid: currentUser?.uid,
+        payload: submissionPayload,
+        writeSubmissionDoc: db
+          ? (docId, data) => setDoc(doc(db, 'submissions', docId), data, { merge: true })
+          : null,
+      });
+
+      if (!persistResult.ok) {
+        return {
+          ok: false,
+          error:
+            persistResult.error ||
+            'Failed to save your assignment submission. Please check your connection and try again.',
+        };
+      }
+
+      setAssignments((prev) =>
+        prev.map((asg) =>
+          asg.id === assignmentId
+            ? {
+                ...asg,
+                status: 'submitted',
+                submissionDate: formattedDate,
+                submittedContent: answerText,
+                submittedFileName: fileName,
+                submittedFileUrl: fileUrl,
+                isLate: !!isLate,
+              }
+            : asg
+        )
+      );
+
+      setActiveAssignment((prev) =>
+        prev && prev.id === assignmentId
           ? {
-              ...asg,
+              ...prev,
               status: 'submitted',
               submissionDate: formattedDate,
               submittedContent: answerText,
@@ -544,80 +985,12 @@ export default function App() {
               submittedFileUrl: fileUrl,
               isLate: !!isLate,
             }
-          : asg
-      )
-    );
+          : prev
+      );
 
-    // Also update preview modal if open
-    setActiveAssignment((prev) =>
-      prev && prev.id === assignmentId
-        ? {
-            ...prev,
-            status: 'submitted',
-            submissionDate: formattedDate,
-            submittedContent: answerText,
-            submittedFileName: fileName,
-            submittedFileUrl: fileUrl,
-            isLate: !!isLate,
-          }
-        : prev
-    );
-
-    // Persist to Cloud Firestore strictly bound to this assignment and subject
-    if (db) {
-      const cleanStudentKey = (student.email || student.id || currentUser?.uid || 'st').replace(/[^a-zA-Z0-9]/g, '_');
-      const subDocId = `${assignmentId}_${cleanStudentKey}`;
-
-      setDoc(
-        doc(db, 'submissions', subDocId),
-        {
-          assignmentId,
-          subjectId: targetAsg?.subjectId || null,
-          subjectName: targetAsg?.subjectName || null,
-          assignmentTitle: targetAsg?.title || null,
-          studentId: student.id,
-          studentEmail: student.email || currentUser?.email || '',
-          uid: currentUser?.uid || student.id,
-          studentName: student.name,
-          submittedContent: answerText,
-          submittedFileName: fileName,
-          fileUrl: fileUrl || null,
-          storageProvider: fileUrl ? 'cloudinary' : 'local',
-          submissionType: 'online',
-          status: 'submitted',
-          isLate: !!isLate,
-          submittedAt: formattedDate,
-          timestamp: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      ).catch((err) => {
-        console.info('[Firestore] Submission recorded in student session. Remote sync awaiting authenticated user:', err?.message || err);
-      });
-    }
-  };
-
-  const handleAcknowledgeAnnouncement = async (noticeId: string) => {
-    setAcknowledgedAnnouncementIds((prev) => {
-      const next = new Set(prev);
-      next.add(noticeId);
-      return next;
-    });
-    await acknowledgeAnnouncement(studentAckUid, noticeId);
-  };
-
-  const handleOpenAllAnnouncements = () => {
-    setShowAllAnnouncements(true);
-    setShowCoordinationHub(false);
-    setShowProfile(false);
-    setShowManageQuiz(false);
-    setShowAttendanceAssistant(false);
-    setOpenedAttendanceTask(null);
-    setSelectedSubjectId(null);
-    if (typeof window !== 'undefined') {
-      if (window.location.pathname !== '/announcements') {
-        history.pushState(null, '', '/announcements');
-      }
+      return { ok: true };
+    } finally {
+      submittingAssignmentIdsRef.current.delete(assignmentId);
     }
   };
 
@@ -629,16 +1002,16 @@ export default function App() {
   };
 
   const handleTabChange = (tab: TabType) => {
-    setActiveTab(tab);
-    setShowAllAnnouncements(false);
-    setShowCoordinationHub(false);
-    setShowProfile(false);
-    setShowManageQuiz(false);
-    setShowAttendanceAssistant(false);
-    setOpenedAttendanceTask(null);
-    if (tab !== 'classes') {
-      setSelectedSubjectId(null);
-    }
+    startTransition(() => {
+      setActiveTab(tab);
+      setShowProfile(false);
+      setShowAboutDeveloper(false);
+      setShowAttendanceAssistant(false);
+      setOpenedAttendanceTask(null);
+      if (tab !== 'classes') {
+        setSelectedSubjectId(null);
+      }
+    });
     if (typeof window !== 'undefined') {
       const targetPath = getPathFromRouteState(tab, false, false);
       if (window.location.pathname !== targetPath) {
@@ -648,13 +1021,13 @@ export default function App() {
   };
 
   const handleOpenProfile = () => {
-    setShowProfile(true);
-    setShowAllAnnouncements(false);
-    setShowCoordinationHub(false);
-    setShowManageQuiz(false);
-    setShowAttendanceAssistant(false);
-    setOpenedAttendanceTask(null);
-    setSelectedSubjectId(null);
+    startTransition(() => {
+      setShowProfile(true);
+      setShowAboutDeveloper(false);
+      setShowAttendanceAssistant(false);
+      setOpenedAttendanceTask(null);
+      setSelectedSubjectId(null);
+    });
     if (typeof window !== 'undefined') {
       if (window.location.pathname !== '/profile') {
         history.pushState(null, '', '/profile');
@@ -662,14 +1035,19 @@ export default function App() {
     }
   };
 
-  const handleOpenManageQuiz = () => {
-    setShowManageQuiz(true);
-    setShowAttendanceAssistant(false);
-    setOpenedAttendanceTask(null);
-    setShowAllAnnouncements(false);
-    setShowCoordinationHub(false);
-    setShowProfile(false);
-    setSelectedSubjectId(null);
+  const handleOpenAboutDeveloper = () => {
+    startTransition(() => {
+      setShowAboutDeveloper(true);
+      setShowProfile(false);
+      setShowAttendanceAssistant(false);
+      setOpenedAttendanceTask(null);
+      setSelectedSubjectId(null);
+    });
+    if (typeof window !== 'undefined') {
+      if (window.location.pathname !== '/about-developer') {
+        history.pushState(null, '', '/about-developer');
+      }
+    }
   };
 
   const handleOpenAttendanceAssistant = () => {
@@ -681,13 +1059,13 @@ export default function App() {
       setOpenedAttendanceTask(null);
       return;
     }
-    setOpenedAttendanceTask(activeTask);
-    setShowAttendanceAssistant(true);
-    setShowManageQuiz(false);
-    setShowAllAnnouncements(false);
-    setShowCoordinationHub(false);
-    setShowProfile(false);
-    setSelectedSubjectId(null);
+    startTransition(() => {
+      setOpenedAttendanceTask(activeTask);
+      setShowAttendanceAssistant(true);
+      setShowProfile(false);
+      setShowAboutDeveloper(false);
+      setSelectedSubjectId(null);
+    });
   };
 
   // Listen to browser & Android Back / Forward navigation (popstate)
@@ -696,13 +1074,14 @@ export default function App() {
       if (typeof window === 'undefined') return;
       const route = getRouteStateFromPath(window.location.pathname);
       if (route) {
-        setActiveTab(route.activeTab);
-        setShowAllAnnouncements(Boolean(route.showAllAnnouncements));
-        setShowCoordinationHub(false);
-        setShowProfile(route.showProfile);
-        if (route.activeTab !== 'classes') {
-          setSelectedSubjectId(null);
-        }
+        startTransition(() => {
+          setActiveTab(route.activeTab);
+          setShowProfile(route.showProfile);
+          setShowAboutDeveloper(Boolean(route.showAboutDeveloper));
+          if (route.activeTab !== 'classes') {
+            setSelectedSubjectId(null);
+          }
+        });
       }
     };
 
@@ -725,6 +1104,13 @@ export default function App() {
       }
     }
   }, [currentUser]);
+
+  // Initialize 6-hour heartbeat sync
+  useEffect(() => {
+    return initHeartbeatSync(() => {
+      console.info('[Heartbeat Sync] 6-hour data refresh checkpoint triggered.');
+    });
+  }, []);
 
   // 1. Session Restoration on Initial Load & Firebase Auth State Listener
   useEffect(() => {
@@ -749,6 +1135,7 @@ export default function App() {
         const cleanEmail = firebaseUser.email.trim().toLowerCase();
         const isMasterAdmin = cleanEmail === 'hasnainbuilds724656@gmail.com';
         setAuthResolutionError(null);
+        setSharedCacheUserScope(firebaseUser.uid);
 
         // Check if email is verified in Firebase Auth
         if (!isMasterAdmin && !firebaseUser.emailVerified) {
@@ -760,6 +1147,10 @@ export default function App() {
           setIsOfflineSessionFallback(false);
           setIsAuthResolving(false);
           return;
+        }
+
+        if (isMasterAdmin) {
+          preloadPortalBundleForRole('master_admin');
         }
 
         setPendingVerificationEmail(null);
@@ -792,6 +1183,20 @@ export default function App() {
               });
             }
           } else if (resolution.success && resolution.user && resolution.role) {
+            const hashMode =
+              typeof window !== 'undefined' &&
+              (window.location.hash.toLowerCase() === '#cr' || window.location.hash.toLowerCase() === '#gr')
+                ? 'cr'
+                : 'student';
+            preloadPortalBundleForRole(resolution.role, hashMode);
+
+            const justLoggedInExplicitly =
+              Boolean(
+                lastExplicitLoginRef.current &&
+                  lastExplicitLoginRef.current.uid === firebaseUser.uid &&
+                  Date.now() - lastExplicitLoginRef.current.at < 10000
+              );
+
             setIsOfflineSessionFallback(false);
             setAuthResolutionError(null);
             if (!isMasterAdmin && firebaseUser.emailVerified && resolution.user.emailVerified === false) {
@@ -803,13 +1208,21 @@ export default function App() {
                 status: 'success',
               }).catch(() => {});
             }
-            recordUserLoginEvent(resolution.user, 'session').catch(() => {});
-            handleLoginSuccess(resolution.user, resolution.role);
+            if (!justLoggedInExplicitly) {
+              recordUserLoginEvent(resolution.user, 'session').catch(() => {});
+              handleLoginSuccess(resolution.user, resolution.role);
+            }
           } else {
-            // If offline on campus after a page refresh, safely keep the verified instant snapshot or restore Student session from SW IndexedDB
-            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            // If offline or experiencing a network failure after page refresh, keep the verified non-revoked snapshot or restore cached Student session
+            if (resolution.isOffline || isLikelyOfflineError(resolution.error)) {
               const instantSnapshot = readInstantSessionSnapshot();
-              if (instantSnapshot && instantSnapshot.user.uid === firebaseUser.uid) {
+              if (
+                instantSnapshot &&
+                instantSnapshot.user.uid === firebaseUser.uid &&
+                instantSnapshot.user.teacherStatus !== 'revoked' &&
+                instantSnapshot.user.status !== 'suspended'
+              ) {
+                preloadPortalBundleForRole(instantSnapshot.userRole, instantSnapshot.portalMode);
                 setIsOfflineSessionFallback(true);
                 setAuthResolutionError(null);
                 setCurrentUser(instantSnapshot.user);
@@ -840,6 +1253,7 @@ export default function App() {
                   sectionId: cachedSession.sectionId || undefined,
                   sectionName: cachedSession.sectionName || undefined,
                   academicSession: cachedSession.academicSession || undefined,
+                  profileImage: cachedSession.profileImage ?? null,
                 };
                 setIsOfflineSessionFallback(true);
                 setAuthResolutionError(null);
@@ -858,9 +1272,15 @@ export default function App() {
             setIsAuthResolving(false);
           }
         } catch (e) {
-          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          if (isLikelyOfflineError(e)) {
             const instantSnapshot = readInstantSessionSnapshot();
-            if (instantSnapshot && instantSnapshot.user.uid === firebaseUser.uid) {
+            if (
+              instantSnapshot &&
+              instantSnapshot.user.uid === firebaseUser.uid &&
+              instantSnapshot.user.teacherStatus !== 'revoked' &&
+              instantSnapshot.user.status !== 'suspended'
+            ) {
+              preloadPortalBundleForRole(instantSnapshot.userRole, instantSnapshot.portalMode);
               setIsOfflineSessionFallback(true);
               setAuthResolutionError(null);
               setCurrentUser(instantSnapshot.user);
@@ -891,6 +1311,7 @@ export default function App() {
                 sectionId: cachedSession.sectionId || undefined,
                 sectionName: cachedSession.sectionName || undefined,
                 academicSession: cachedSession.academicSession || undefined,
+                profileImage: cachedSession.profileImage ?? null,
               };
               setIsOfflineSessionFallback(true);
               setAuthResolutionError(null);
@@ -909,7 +1330,12 @@ export default function App() {
           const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
           if (isOffline) {
             const instantSnapshot = readInstantSessionSnapshot();
-            if (instantSnapshot) {
+            if (
+              instantSnapshot &&
+              instantSnapshot.user.teacherStatus !== 'revoked' &&
+              instantSnapshot.user.status !== 'suspended'
+            ) {
+              preloadPortalBundleForRole(instantSnapshot.userRole, instantSnapshot.portalMode);
               setIsOfflineSessionFallback(true);
               setAuthResolutionError(null);
               setCurrentUser(instantSnapshot.user);
@@ -945,6 +1371,7 @@ export default function App() {
                       sectionId: cachedSession.sectionId || undefined,
                       sectionName: cachedSession.sectionName || undefined,
                       academicSession: cachedSession.academicSession || undefined,
+                      profileImage: cachedSession.profileImage ?? null,
                     };
                     setIsOfflineSessionFallback(true);
                     setAuthResolutionError(null);
@@ -1037,6 +1464,7 @@ export default function App() {
       sectionId: activeEnrollment?.sectionId || currentUser.sectionId,
       sectionName: activeEnrollment?.sectionName || currentUser.sectionName,
       academicSession: activeEnrollment?.academicSession || currentUser.academicSession,
+      profileImage: currentUser.profileImage ?? null,
     }).catch(() => {});
   }, [
     isOnline,
@@ -1053,6 +1481,8 @@ export default function App() {
     currentUser?.sectionId,
     currentUser?.sectionName,
     currentUser?.academicSession,
+    currentUser?.profileImage?.publicId,
+    currentUser?.profileImage?.version,
     activeEnrollment?.assignedClass,
     activeEnrollment?.classId,
     activeEnrollment?.className,
@@ -1085,12 +1515,16 @@ export default function App() {
         publishedSchedule,
         publishedScheduleItems,
         scheduleOverrides,
-        notices,
         assignments,
         documents,
         attendanceRecords,
         subjectAttendanceSummary,
         studentSubmissions,
+        assignmentsRefreshedAt: assignmentsSync.lastRefreshedAt,
+        documentsRefreshedAt: documentsSync.lastRefreshedAt,
+        assignmentsSyncVersionMs,
+        documentsSyncVersionMs,
+        scheduleRefreshedAt: scheduleSync.lastCheckedAt ?? scheduleCachedAt,
       });
     }, 250);
 
@@ -1107,12 +1541,17 @@ export default function App() {
     publishedSchedule,
     publishedScheduleItems,
     scheduleOverrides,
-    notices,
     assignments,
     documents,
     attendanceRecords,
     subjectAttendanceSummary,
     studentSubmissions,
+    assignmentsSync.lastRefreshedAt,
+    documentsSync.lastRefreshedAt,
+    assignmentsSyncVersionMs,
+    documentsSyncVersionMs,
+    scheduleSync.lastCheckedAt,
+    scheduleCachedAt,
   ]);
 
   // 1e. Keep instant session snapshot's active portalMode synced and pre-warm CR chunk when switching workspaces
@@ -1135,24 +1574,61 @@ export default function App() {
     });
   }, [currentUser, userRole, portalMode, isRevokedTeacher, isOfflineSessionFallback]);
 
+  const currentUserSeedRef = useRef<AdminUser | null>(currentUser);
+  currentUserSeedRef.current = currentUser;
+
   // 2. Real-time listener for current user permissions and role updates
   useEffect(() => {
     if (!currentUser?.email) return;
 
-    const unsubscribe = subscribeToUserAccount(currentUser.email, (updatedUser) => {
-      if (updatedUser) {
-        setCurrentUser(updatedUser);
+    const unsubscribe = subscribeToUserAccount(
+      currentUser.email,
+      (updatedUser) => {
+        if (updatedUser) {
+          setCurrentUser((prev) => {
+            const keepOptimistic =
+              Boolean(prev?.profileImage?.assetId?.startsWith('pending_')) &&
+              (updatedUser.profileImage?.version || 0) < (prev?.profileImage?.version || 0);
+            const resolvedProfileImage = keepOptimistic
+              ? prev!.profileImage
+              : updatedUser.profileImage;
+            if (
+              prev &&
+              prev.email?.toLowerCase() === updatedUser.email?.toLowerCase() &&
+              !updatedUser.uid &&
+              prev.uid
+            ) {
+              return {
+                ...updatedUser,
+                uid: prev.uid,
+                id: prev.id || prev.uid,
+                profileImage: resolvedProfileImage,
+              };
+            }
+            return keepOptimistic
+              ? { ...updatedUser, profileImage: resolvedProfileImage }
+              : updatedUser;
+          });
 
         // Keep StudentProfile avatar metadata in sync with canonical Firestore users/{uid} updates
-        setStudent((prev) => ({
-          ...prev,
-          uid: updatedUser.uid || prev.uid,
-          profileImage: updatedUser.profileImage !== undefined ? updatedUser.profileImage : prev.profileImage,
-          avatarUrl:
-            updatedUser.avatarUrl && !updatedUser.avatarUrl.includes('images.unsplash.com')
-              ? updatedUser.avatarUrl
-              : '',
-        }));
+        setStudent((prev) => {
+          const keepOptimistic =
+            Boolean(prev.profileImage?.assetId?.startsWith('pending_')) &&
+            (updatedUser.profileImage?.version || 0) < (prev.profileImage?.version || 0);
+          return {
+            ...prev,
+            uid: updatedUser.uid || prev.uid,
+            profileImage: keepOptimistic
+              ? prev.profileImage
+              : updatedUser.profileImage !== undefined
+              ? updatedUser.profileImage
+              : prev.profileImage,
+            avatarUrl:
+              updatedUser.avatarUrl && !updatedUser.avatarUrl.includes('images.unsplash.com')
+                ? updatedUser.avatarUrl
+                : '',
+          };
+        });
 
         // Immediate real-time response to Teacher Revocation or account suspension
         if (updatedUser.teacherStatus === 'revoked' || updatedUser.status === 'suspended') {
@@ -1194,14 +1670,40 @@ export default function App() {
           if (typeof window !== 'undefined' && (window.location.hash === '#cr' || window.location.hash === '#gr')) {
             history.replaceState(null, '', window.location.pathname);
           }
+          }
         }
-      }
-    });
+      },
+      currentUserSeedRef.current
+    );
 
     return () => {
       unsubscribe();
     };
   }, [currentUser?.email]);
+
+  // 2a. Keep optimistic, committed, and rolled-back background profile image updates synchronized across all portals
+  useEffect(() => {
+    return subscribeToProfileImageSync((event) => {
+      setCurrentUser((prev) => {
+        if (!prev) return prev;
+        const activeUid = prev.uid || prev.id;
+        if (!activeUid || activeUid !== event.uid) return prev;
+        return {
+          ...prev,
+          profileImage: event.profileImage,
+          avatarUrl: '',
+        };
+      });
+      setStudent((prev) => {
+        if (prev.uid && prev.uid !== event.uid) return prev;
+        return {
+          ...prev,
+          profileImage: event.profileImage,
+          avatarUrl: '',
+        };
+      });
+    });
+  }, []);
 
   // 2b. URL Hash Guard: Respects #cr, #gr, or #student in browser URL without flickering
   useEffect(() => {
@@ -1266,75 +1768,53 @@ export default function App() {
     return () => unsubEnrollment();
   }, [currentUser?.uid, userRole, isRevokedTeacher, currentUser?.teacherStatus]);
 
-  // 2d-quiz. Real-time temporary student mark-entry task subscription (Student / CR only)
-  const refreshActiveQuizTasksFromServer = React.useCallback(() => {
-    if (
-      !currentUser?.uid ||
-      userRole === 'master_admin' ||
-      userRole === 'teacher' ||
-      isRevokedTeacher ||
-      currentUser.teacherStatus === 'revoked'
-    ) {
-      setActiveQuizTasks([]);
-      return;
-    }
-    fetchStudentActiveQuizTasks()
-      .then((tasks) => setActiveQuizTasks(tasks))
-      .catch(() => {});
-  }, [currentUser?.uid, userRole, isRevokedTeacher, currentUser?.teacherStatus]);
-
-  useEffect(() => {
-    if (
-      !currentUser?.uid ||
-      userRole === 'master_admin' ||
-      userRole === 'teacher' ||
-      isRevokedTeacher ||
-      currentUser.teacherStatus === 'revoked'
-    ) {
-      setActiveQuizTasks([]);
-      setShowManageQuiz(false);
-      return;
-    }
-
-    const unsubTasks = subscribeToStudentActiveQuizTasks(currentUser.uid, (tasks) => {
-      setActiveQuizTasks(tasks);
-    });
-    refreshActiveQuizTasksFromServer();
-
-    const handleWindowFocus = () => refreshActiveQuizTasksFromServer();
-    if (typeof window !== 'undefined') {
-      window.addEventListener('focus', handleWindowFocus);
-    }
-
-    return () => {
-      unsubTasks();
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('focus', handleWindowFocus);
-      }
-    };
-  }, [currentUser?.uid, userRole, isRevokedTeacher, currentUser?.teacherStatus, refreshActiveQuizTasksFromServer]);
-
   // 2d-attendance. Real-time temporary Attendance Assistant task subscription (Student / CR only)
-  const refreshActiveAttendanceTasksFromServer = React.useCallback(() => {
-    if (
-      !currentUser?.uid ||
-      userRole === 'master_admin' ||
-      userRole === 'teacher' ||
-      isRevokedTeacher ||
-      currentUser.teacherStatus === 'revoked'
-    ) {
-      setActiveAttendanceTasks([]);
-      return;
-    }
-    fetchActiveAttendanceAssistantTask()
-      .then((res) => {
-        const active = (res.activeTasks || []).filter((t) =>
-          isAttendanceAssistantTaskEffectivelyActive(t)
-        );
-        setActiveAttendanceTasks(active);
-      })
-      .catch(() => {});
-  }, [currentUser?.uid, userRole, isRevokedTeacher, currentUser?.teacherStatus]);
+  const attendanceTasksRefreshInFlightRef = React.useRef(false);
+  const attendanceTasksBackoffUntilRef = React.useRef(0);
+
+  const refreshActiveAttendanceTasksFromServer = React.useCallback(
+    (force = false) => {
+      if (
+        !currentUser?.uid ||
+        userRole === 'master_admin' ||
+        userRole === 'teacher' ||
+        isRevokedTeacher ||
+        currentUser.teacherStatus === 'revoked'
+      ) {
+        setActiveAttendanceTasks([]);
+        return;
+      }
+      const nowMs = Date.now();
+      if (attendanceTasksRefreshInFlightRef.current) return;
+      if (!force && nowMs < attendanceTasksBackoffUntilRef.current) return;
+
+      attendanceTasksRefreshInFlightRef.current = true;
+      fetchActiveAttendanceAssistantTask()
+        .then((res) => {
+          attendanceTasksBackoffUntilRef.current = 0;
+          const active = (res.activeTasks || []).filter((t) =>
+            isAttendanceAssistantTaskEffectivelyActive(t)
+          );
+          setActiveAttendanceTasks(active);
+        })
+        .catch((err: any) => {
+          const status = Number(err?.status || 0);
+          const code = String(err?.code || '');
+          if (
+            status === 429 ||
+            status === 503 ||
+            code === 'FIRESTORE_QUOTA_EXHAUSTED' ||
+            code === 'FIRESTORE_UNAVAILABLE'
+          ) {
+            attendanceTasksBackoffUntilRef.current = Date.now() + 60_000;
+          }
+        })
+        .finally(() => {
+          attendanceTasksRefreshInFlightRef.current = false;
+        });
+    },
+    [currentUser?.uid, userRole, isRevokedTeacher, currentUser?.teacherStatus]
+  );
 
   useEffect(() => {
     if (
@@ -1350,25 +1830,21 @@ export default function App() {
       return;
     }
 
+    // Rely on the live bounded Firestore subscription instead of duplicating server reads
+    // on every mount and window focus event; fall back to the server endpoint only on listener error.
     const unsubAttendanceTasks = subscribeToStudentActiveAttendanceTasks(
       currentUser.uid,
       (tasks) => {
         const active = tasks.filter((t) => isAttendanceAssistantTaskEffectivelyActive(t));
         setActiveAttendanceTasks(active);
+      },
+      () => {
+        refreshActiveAttendanceTasksFromServer(false);
       }
     );
-    refreshActiveAttendanceTasksFromServer();
-
-    const handleWindowFocus = () => refreshActiveAttendanceTasksFromServer();
-    if (typeof window !== 'undefined') {
-      window.addEventListener('focus', handleWindowFocus);
-    }
 
     return () => {
       unsubAttendanceTasks();
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('focus', handleWindowFocus);
-      }
     };
   }, [
     currentUser?.uid,
@@ -1378,80 +1854,184 @@ export default function App() {
     refreshActiveAttendanceTasksFromServer,
   ]);
 
-  // 2e. Real-time published schedule & date overrides subscription + SW IndexedDB offline caching
-  useEffect(() => {
-    if (!currentUser || userRole === 'master_admin' || userRole === 'teacher' || isRevokedTeacher || currentUser.teacherStatus === 'revoked') return;
+  // Derived primitive student/CR subscription scope keys so profile metadata updates never tear down live listeners
+  const isStudentOrCR =
+    Boolean(currentUser) &&
+    userRole !== 'master_admin' &&
+    userRole !== 'teacher' &&
+    !isRevokedTeacher &&
+    currentUser?.teacherStatus !== 'revoked';
+  const effectiveStudentUid = (currentUser?.uid || currentUser?.id || '').trim();
+  const effectiveStudentSectionId = (activeEnrollment?.sectionId || currentUser?.sectionId || '').trim();
+  const effectiveStudentClassRaw = (
+    activeEnrollment?.assignedClass ||
+    currentUser?.assignedClass ||
+    (student.department && student.section ? `${student.department} ${student.section}` : '')
+  ).trim();
 
-    const classId =
-      activeEnrollment?.assignedClass ||
-      currentUser.assignedClass ||
-      (student.department && student.section ? `${student.department} ${student.section}` : '');
+  // 2e. Cached Weekly Schedule hydration + live date overrides + manual/one-shot published schedule check
+  const triggerScheduleCheck = React.useCallback(
+    async (mode: 'initial' | 'manual') => {
+      if (!isStudentOrCR) return;
+      const classId = effectiveStudentClassRaw;
+      const cacheUid = effectiveStudentUid;
+      if (!classId) {
+        if (mode === 'manual') {
+          setScheduleSync((prev) => ({
+            ...prev,
+            isChecking: false,
+            status: 'error',
+            error: 'Your class section assignment is still loading. Try again shortly.',
+            message: null,
+          }));
+        }
+        return;
+      }
+
+      const capturedToken = studentSessionTokenRef.current;
+      setScheduleSync((prev) => ({
+        ...prev,
+        isChecking: true,
+        status: 'loading',
+        error: null,
+        message: mode === 'manual' ? 'Checking server for latest timetable...' : prev.message,
+      }));
+
+      const [res, calendarRes] = await Promise.all([
+        fetchPublishedScheduleOnce({
+          classId,
+          uid: cacheUid,
+          mode,
+          currentSchedule: publishedScheduleRef.current,
+          includeOverridesOnManual: mode === 'manual',
+          isCancelled: () => !isMountedRef.current || studentSessionTokenRef.current !== capturedToken,
+        }),
+        mode === 'manual'
+          ? fetchAcademicCalendarBundle({ forceRefresh: true }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      if (
+        calendarRes &&
+        calendarRes.success &&
+        isMountedRef.current &&
+        studentSessionTokenRef.current === capturedToken
+      ) {
+        if (calendarRes.settings) setAcademicCalendarSettings(calendarRes.settings);
+        setAcademicCalendarEntries(calendarRes.entries);
+      }
+
+      if (
+        !isMountedRef.current ||
+        studentSessionTokenRef.current !== capturedToken ||
+        res.outcome === 'cancelled'
+      ) {
+        return;
+      }
+
+      if (res.ok) {
+        if (res.changed && res.schedule) {
+          setPublishedSchedule(res.schedule);
+          setPublishedScheduleItems(mapRecurringToScheduleItems(res.schedule));
+          setScheduleCachedAt(res.checkedAtMs);
+          if (cacheUid) {
+            cacheWeeklyScheduleInSW({
+              uid: cacheUid,
+              classId,
+              schedule: res.schedule,
+              overrides: res.overrides ?? scheduleOverridesRef.current,
+            })
+              .then((saved) => {
+                if (
+                  isMountedRef.current &&
+                  studentSessionTokenRef.current === capturedToken &&
+                  saved?.cachedAt
+                ) {
+                  setScheduleCachedAt(saved.cachedAt);
+                }
+              })
+              .catch(() => {});
+          }
+        }
+        if (Array.isArray(res.overrides)) {
+          setScheduleOverrides(res.overrides);
+        }
+        setScheduleSync({
+          isChecking: false,
+          status: res.changed
+            ? 'updated'
+            : 'up_to_date',
+          message: res.message,
+          error: null,
+          lastCheckedAt: res.checkedAtMs,
+        });
+      } else {
+        setScheduleSync((prev) => ({
+          ...prev,
+          isChecking: false,
+          status: res.outcome === 'offline' ? 'offline' : 'error',
+          message: null,
+          error: res.message,
+        }));
+      }
+    },
+    [
+      isStudentOrCR,
+      effectiveStudentClassRaw,
+      effectiveStudentUid,
+      mapRecurringToScheduleItems,
+    ]
+  );
+
+  // Hydrate SW IndexedDB schedule + pending assignments cache + subscribe to live class cancellations/reschedules
+  useEffect(() => {
+    if (!isStudentOrCR) return;
+
+    const classId = effectiveStudentClassRaw;
     if (!classId) return;
 
-    const cacheUid = currentUser.uid || currentUser.id;
+    const cacheUid = effectiveStudentUid;
     let cancelled = false;
-    let hasLiveSchedule = false;
     let hasLiveOverrides = false;
-    let latestSchedule: RecurringSchedule | null = null;
-    let latestOverrides: ScheduleOverrideItem[] = [];
 
-    // Hydrate cached Weekly Schedule & overrides immediately from Service Worker IndexedDB
+    // Hydrate cached Weekly Schedule, overrides, & pending assignments immediately from Service Worker IndexedDB (0 Firestore reads)
     if (cacheUid) {
       getCachedWeeklyScheduleFromSW({ uid: cacheUid, classId })
         .then((cached) => {
           if (cancelled || !cached) return;
-          if (!hasLiveSchedule && cached.schedule) {
-            latestSchedule = cached.schedule;
+          if (!publishedScheduleRef.current && cached.schedule) {
             setPublishedSchedule(cached.schedule);
             setPublishedScheduleItems(mapRecurringToScheduleItems(cached.schedule));
           }
-          if (!hasLiveOverrides && Array.isArray(cached.overrides)) {
-            latestOverrides = cached.overrides;
+          if (!hasLiveOverrides && Array.isArray(cached.overrides) && scheduleOverridesRef.current.length === 0) {
             setScheduleOverrides(cached.overrides);
           }
           if (cached.cachedAt) {
-            setScheduleCachedAt(cached.cachedAt);
+            setScheduleCachedAt((prev) => prev ?? cached.cachedAt);
+          }
+        })
+        .catch(() => {});
+
+      getCachedPendingAssignmentsFromSW({ uid: cacheUid, classId })
+        .then((cached) => {
+          if (cancelled || !cached || !Array.isArray(cached.assignments) || cached.assignments.length === 0) return;
+          if (assignmentsRef.current.length === 0) {
+            setAssignments(cached.assignments);
           }
         })
         .catch(() => {});
     }
 
-    const unsubSchedule = subscribeToPublishedSchedule(classId, (weeklySchedule) => {
-      if (cancelled) return;
-      hasLiveSchedule = true;
-      if (weeklySchedule) {
-        latestSchedule = weeklySchedule;
-        setPublishedSchedule(weeklySchedule);
-        setPublishedScheduleItems(mapRecurringToScheduleItems(weeklySchedule));
-        if (cacheUid) {
-          cacheWeeklyScheduleInSW({
-            uid: cacheUid,
-            classId,
-            schedule: weeklySchedule,
-            overrides: latestOverrides,
-          })
-            .then((saved) => {
-              if (!cancelled && saved?.cachedAt) setScheduleCachedAt(saved.cachedAt);
-            })
-            .catch(() => {});
-        }
-      } else if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-        latestSchedule = null;
-        setPublishedSchedule(null);
-        setPublishedScheduleItems([]);
-      }
-    });
-
+    // Keep live scheduleOverrides listener intact for urgent class cancellation & room reschedule alerts
     const unsubOverrides = subscribeToScheduleOverrides(classId, (overrides) => {
       if (cancelled) return;
       hasLiveOverrides = true;
-      latestOverrides = overrides;
       setScheduleOverrides(overrides);
-      if (cacheUid && latestSchedule) {
+      if (cacheUid && publishedScheduleRef.current) {
         cacheWeeklyScheduleInSW({
           uid: cacheUid,
           classId,
-          schedule: latestSchedule,
+          schedule: publishedScheduleRef.current,
           overrides,
         })
           .then((saved) => {
@@ -1463,96 +2043,231 @@ export default function App() {
 
     return () => {
       cancelled = true;
-      unsubSchedule();
       unsubOverrides();
     };
   }, [
-    currentUser?.uid,
-    currentUser?.id,
-    currentUser?.email,
-    currentUser?.assignedClass,
-    activeEnrollment?.assignedClass,
-    student.department,
-    student.section,
-    userRole,
-    isRevokedTeacher,
-    currentUser?.teacherStatus,
+    isStudentOrCR,
+    effectiveStudentUid,
+    effectiveStudentClassRaw,
     mapRecurringToScheduleItems,
   ]);
 
-  // 2e-b. Read-only Institutional Academic Calendar subscription (Admin holidays, closures, semester bounds)
+  // Write-through pending/active student assignments to SW IndexedDB when online for full offline continuity
+  useEffect(() => {
+    if (
+      !isOnline ||
+      isOfflineSessionFallback ||
+      !isStudentOrCR ||
+      !effectiveStudentUid ||
+      !effectiveStudentClassRaw
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void cachePendingAssignmentsInSW({
+        uid: effectiveStudentUid,
+        classId: effectiveStudentClassRaw,
+        assignments,
+      });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [
+    isOnline,
+    isOfflineSessionFallback,
+    isStudentOrCR,
+    effectiveStudentUid,
+    effectiveStudentClassRaw,
+    assignments,
+  ]);
+
+  // Keep offline cached note/file index synced with SW IndexedDB + handle Save Offline pins
+  useEffect(() => {
+    if (!isStudentOrCR || !effectiveStudentUid) {
+      setOfflineNoteDocIds(new Set());
+      return;
+    }
+    let cancelled = false;
+    listDownloadedNotesFromSW(effectiveStudentUid)
+      .then((summary) => {
+        if (cancelled) return;
+        setOfflineNoteDocIds(new Set(summary.entries.map((e) => e.docId)));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isStudentOrCR, effectiveStudentUid, offlineCacheVersion]);
+
+  const handleToggleSaveNoteOffline = React.useCallback(
+    async (doc: DocumentItem) => {
+      if (!effectiveStudentUid || !doc.id) return;
+      const isAlreadySaved = offlineNoteDocIds.has(doc.id);
+      if (!isAlreadySaved && (!isOnline || !doc.fileUrl)) return;
+      setSavingOfflineDocId(doc.id);
+      try {
+        if (isAlreadySaved) {
+          await removeDownloadedNoteFromSW(effectiveStudentUid, doc.id);
+        } else if (doc.fileUrl) {
+          await saveNoteForOfflineInSW({
+            uid: effectiveStudentUid,
+            docId: doc.id,
+            fileUrl: doc.fileUrl,
+            fileName: doc.fileName || doc.title,
+            fileType: doc.fileType || 'pdf',
+            subjectId: doc.subjectId || '',
+            subjectName: doc.subjectName || '',
+            title: doc.title,
+            sourceType: 'document',
+            pinnedOffline: true,
+          });
+        }
+        setOfflineCacheVersion((v) => v + 1);
+      } catch {
+        // Non-fatal offline cache error
+      } finally {
+        setSavingOfflineDocId((prev) => (prev === doc.id ? null : prev));
+      }
+    },
+    [effectiveStudentUid, isOnline, offlineNoteDocIds]
+  );
+
+  // Persist UID-scoped student portal tab & subject drill-down in localStorage for instant navigation recall
+  useEffect(() => {
+    if (!isStudentOrCR || !effectiveStudentUid || showProfile || showAboutDeveloper) return;
+    savePortalNavState(effectiveStudentUid, {
+      studentTab: activeTab,
+      selectedSubjectId,
+    });
+  }, [isStudentOrCR, effectiveStudentUid, activeTab, selectedSubjectId, showProfile, showAboutDeveloper]);
+
+  // 1f. Ref for deduplicating auto-cached recent study notes per session
+  const autoCachedDocIdsAttemptedRef = useRef<Set<string>>(new Set());
+
+  // Eagerly auto-cache up to 6 recent approved course documents (<= 8 MB) for seamless offline reading within 100 MB LRU cap
+  useEffect(() => {
+    if (
+      !isStudentOrCR ||
+      !effectiveStudentUid ||
+      !isOnline ||
+      isOfflineSessionFallback ||
+      documents.length === 0
+    ) {
+      return;
+    }
+    const navConn =
+      typeof navigator !== 'undefined'
+        ? (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
+        : undefined;
+    if (navConn?.saveData === true) return;
+
+    const candidates = documents
+      .filter((doc) => {
+        if (!doc.id || !doc.fileUrl) return false;
+        if (offlineNoteDocIds.has(doc.id) || autoCachedDocIdsAttemptedRef.current.has(doc.id)) {
+          return false;
+        }
+        if (!isApprovedStudyMaterialUrl(doc.fileUrl)) return false;
+        const rawBytes = Number((doc as DocumentItem & { fileSizeBytes?: number }).fileSizeBytes || 0);
+        if (rawBytes > 8 * 1024 * 1024) return false;
+        return true;
+      })
+      .slice(0, 6);
+
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      let cachedAny = false;
+      for (const doc of candidates) {
+        if (cancelled) break;
+        autoCachedDocIdsAttemptedRef.current.add(doc.id);
+        try {
+          const saved = await saveNoteForOfflineInSW({
+            uid: effectiveStudentUid,
+            docId: doc.id,
+            fileUrl: doc.fileUrl!,
+            fileName: doc.fileName || doc.title,
+            fileType: doc.fileType || 'pdf',
+            subjectId: doc.subjectId || '',
+            subjectName: doc.subjectName || '',
+            title: doc.title,
+            sourceType: 'document',
+            pinnedOffline: false,
+            estimatedBytes: Number((doc as DocumentItem & { fileSizeBytes?: number }).fileSizeBytes || 0) || undefined,
+          });
+          if (saved) cachedAny = true;
+        } catch {
+          // Non-fatal background cache skip
+        }
+      }
+      if (!cancelled && cachedAny) {
+        setOfflineCacheVersion((v) => v + 1);
+      }
+    }, 900);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    isStudentOrCR,
+    effectiveStudentUid,
+    isOnline,
+    isOfflineSessionFallback,
+    documents,
+    offlineNoteDocIds,
+  ]);
+
+  // Controlled one-time initial schedule fetch when opening Schedule page (or initial boot if cache is empty)
+  useEffect(() => {
+    if (!isStudentOrCR || !effectiveStudentUid || !effectiveStudentClassRaw) return;
+    const scopeKey = `${effectiveStudentUid}::${effectiveStudentClassRaw.toLowerCase()}`;
+    if (initialScheduleFetchedKeyRef.current === scopeKey) return;
+
+    const hasCachedSchedule = Boolean(publishedScheduleRef.current);
+    if (activeTab !== 'schedule' && hasCachedSchedule) return;
+
+    initialScheduleFetchedKeyRef.current = scopeKey;
+    void triggerScheduleCheck('initial');
+  }, [
+    isStudentOrCR,
+    effectiveStudentUid,
+    effectiveStudentClassRaw,
+    activeTab,
+    triggerScheduleCheck,
+  ]);
+
+  // 2e-b. Boot + 6-hour heartbeat Institutional Academic Calendar & non-urgent notices loader
   useEffect(() => {
     if (!currentUser?.uid) {
       setAcademicCalendarSettings(null);
       setAcademicCalendarEntries([]);
       return;
     }
-    const unsubCalSettings = subscribeToAcademicCalendarSettings((settings) => {
-      setAcademicCalendarSettings(settings);
+
+    let cancelled = false;
+    const syncCalendarAndNotices = async (forceRefresh = false) => {
+      const [bundle] = await Promise.all([
+        fetchAcademicCalendarBundle({ forceRefresh }).catch(() => null),
+        fetchInstitutionalNoticesOnce({ forceRefresh }).catch(() => []),
+      ]);
+      if (cancelled || !bundle || !bundle.success) return;
+      if (bundle.settings) {
+        setAcademicCalendarSettings(bundle.settings);
+      }
+      setAcademicCalendarEntries(bundle.entries);
+    };
+
+    void syncCalendarAndNotices(false);
+    const unsubHeartbeat = subscribeHeartbeatSync(() => {
+      void syncCalendarAndNotices(true);
     });
-    const unsubCalEntries = subscribeToAcademicCalendarEntries((entries) => {
-      setAcademicCalendarEntries(entries);
-    });
+
     return () => {
-      unsubCalSettings();
-      unsubCalEntries();
+      cancelled = true;
+      unsubHeartbeat();
     };
   }, [currentUser?.uid]);
-
-  // 2f. Deterministic 1-second interval effect for live active/upcoming class countdown
-  useEffect(() => {
-    const calendarContext = {
-      settings: academicCalendarSettings,
-      entries: academicCalendarEntries,
-      classId: activeEnrollment?.classId || currentUser?.classId || null,
-      className: activeEnrollment?.className || currentUser?.className || null,
-      sectionId: activeEnrollment?.sectionId || currentUser?.sectionId || null,
-      sectionName: activeEnrollment?.sectionName || currentUser?.sectionName || null,
-      assignedClass:
-        activeEnrollment?.assignedClass ||
-        currentUser?.assignedClass ||
-        publishedSchedule?.classId ||
-        null,
-    };
-
-    const updateLiveState = () => {
-      const state = calculateLiveScheduleState(
-        publishedSchedule,
-        scheduleOverrides,
-        new Date(),
-        calendarContext
-      );
-      setLiveScheduleState(state);
-    };
-
-    updateLiveState();
-    const interval = setInterval(updateLiveState, 1000);
-
-    const handleFocus = () => updateLiveState();
-    window.addEventListener('focus', handleFocus);
-    window.addEventListener('visibilitychange', handleFocus);
-
-    return () => {
-      clearInterval(interval);
-      window.removeEventListener('focus', handleFocus);
-      window.removeEventListener('visibilitychange', handleFocus);
-    };
-  }, [
-    publishedSchedule,
-    scheduleOverrides,
-    academicCalendarSettings,
-    academicCalendarEntries,
-    activeEnrollment?.classId,
-    activeEnrollment?.className,
-    activeEnrollment?.sectionId,
-    activeEnrollment?.sectionName,
-    activeEnrollment?.assignedClass,
-    currentUser?.classId,
-    currentUser?.className,
-    currentUser?.sectionId,
-    currentUser?.sectionName,
-    currentUser?.assignedClass,
-  ]);
 
   // 2g. Verify & heal Web Push subscription silently on authenticated Student/CR/GR/Master Admin portal or PWA boot
   useEffect(() => {
@@ -1575,7 +2290,9 @@ export default function App() {
             : 'student';
 
     const activeUid = currentUser.uid;
-    const runPushSync = () => {
+    const runPushSync = (forceReplayMissed = false) => {
+      if (isOfflineSessionFallback) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       void syncExistingPushSubscription({
         uid: activeUid,
         email: currentUser.email,
@@ -1594,161 +2311,554 @@ export default function App() {
         sectionId: activeEnrollment?.sectionId || currentUser.sectionId || null,
         assignedClass:
           activeEnrollment?.assignedClass || currentUser.assignedClass || null,
+        forceReplayMissed,
       });
     };
 
-    runPushSync();
-    window.addEventListener('classhub_pwa_installed', runPushSync);
-    window.addEventListener('appinstalled', runPushSync);
+    runPushSync(false);
+    const handlePwaSync = () => runPushSync(false);
+    const handleOnlineReconnect = () => runPushSync(true);
+    window.addEventListener('classhub_pwa_installed', handlePwaSync);
+    window.addEventListener('appinstalled', handlePwaSync);
+    window.addEventListener('online', handleOnlineReconnect);
     return () => {
-      window.removeEventListener('classhub_pwa_installed', runPushSync);
-      window.removeEventListener('appinstalled', runPushSync);
+      window.removeEventListener('classhub_pwa_installed', handlePwaSync);
+      window.removeEventListener('appinstalled', handlePwaSync);
+      window.removeEventListener('online', handleOnlineReconnect);
     };
+    // Enrollment hydration & profile field updates must not re-fire POST /api/push/subscribe;
+    // backend resolves academic scope from Firestore users/{uid}.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     currentUser?.uid,
-    currentUser?.email,
-    currentUser?.gender,
-    currentUser?.crStatus,
-    currentUser?.grStatus,
-    currentUser?.classId,
-    currentUser?.sectionId,
-    currentUser?.assignedClass,
-    activeEnrollment?.classId,
-    activeEnrollment?.sectionId,
-    activeEnrollment?.assignedClass,
     userRole,
     isRevokedTeacher,
     currentUser?.teacherStatus,
+    isOfflineSessionFallback,
   ]);
+
+  useEffect(() => {
+    const activeUid = currentUser?.uid;
+    return () => {
+      if (activeUid) {
+        resetPushClientSessionState(activeUid);
+      }
+    };
+  }, [currentUser?.uid]);
 
   // 2h. Scheduled PKT daily summaries (7:30 AM PKT) & first-class T-30m reminders are dispatched
   // exclusively by the server-side external cron-job.org scheduler (`POST /api/notifications/scheduler/tick`).
   // Browser-side polling is intentionally disabled so closed-tab delivery is authoritative and zero-duplicate.
 
   // 3. Real-time personal attendance subscription for enrolled student (daily + subject-wise)
+  const effectiveStudentRosterId = currentUser?.studentId || currentUser?.id || student.id || '';
+  const effectiveStudentEmail = currentUser?.email || student.email || '';
   useEffect(() => {
-    if (!currentUser || userRole === 'master_admin' || userRole === 'teacher' || isRevokedTeacher || currentUser.teacherStatus === 'revoked') return;
+    if (!isStudentOrCR) return;
 
-    const classId =
-      activeEnrollment?.assignedClass ||
-      currentUser.assignedClass ||
-      (student.department && student.section ? `${student.department} ${student.section}` : '');
+    const classId = effectiveStudentClassRaw;
     if (!classId) return;
-    const studentId = currentUser.studentId || currentUser.id || student.id;
-    const email = currentUser.email || student.email;
 
-    const unsubDaily = subscribeToStudentPersonalAttendance(classId, studentId, email, (records) => {
-      setAttendanceRecords(records);
-    });
+    const unsubDaily = subscribeToStudentPersonalAttendance(
+      classId,
+      effectiveStudentRosterId,
+      effectiveStudentEmail,
+      (records) => {
+        setAttendanceRecords(records);
+      },
+      { sectionId: effectiveStudentSectionId || undefined }
+    );
 
-    const unsubSubjectWise = subscribeToStudentSubjectWiseAttendance(classId, studentId, email, (summary) => {
-      setSubjectAttendanceSummary(summary);
-    });
+    const unsubSubjectWise = subscribeToStudentSubjectWiseAttendance(
+      classId,
+      effectiveStudentRosterId,
+      effectiveStudentEmail,
+      (summary) => {
+        setSubjectAttendanceSummary(summary);
+      },
+      { sectionId: effectiveStudentSectionId || undefined }
+    );
 
     return () => {
       unsubDaily();
       unsubSubjectWise();
     };
   }, [
-    currentUser?.email,
-    currentUser?.assignedClass,
-    currentUser?.studentId,
-    activeEnrollment?.assignedClass,
-    student.section,
-    userRole,
+    isStudentOrCR,
+    effectiveStudentClassRaw,
+    effectiveStudentSectionId,
+    effectiveStudentRosterId,
+    effectiveStudentEmail,
   ]);
 
-  // 4. Real-time Curriculum Subjects Subscription scoped to student's enrolled section
+  // Keep shared Firestore listener cache scope & PII-free telemetry role aligned with active user.
+  // Never clear the shared cache scope if a currentUser is still authenticated with a transiently missing uid.
+  const hasCurrentUser = Boolean(currentUser);
   useEffect(() => {
-    const isStudentOrCR =
-      Boolean(currentUser) &&
-      userRole !== 'master_admin' &&
-      userRole !== 'teacher' &&
-      !isRevokedTeacher &&
-      currentUser?.teacherStatus !== 'revoked';
+    if (!hasCurrentUser) {
+      setSharedCacheUserScope(null);
+    } else if (currentUser?.uid) {
+      setSharedCacheUserScope(currentUser.uid);
+    }
+    setClientMetricsRole(userRole || 'anonymous');
+  }, [hasCurrentUser, currentUser?.uid, userRole]);
+
+  // 4. Real-time Curriculum Subjects Subscription strictly scoped to active student/CR's enrolled section
+  // Depends ONLY on student portal eligibility and authoritative sectionId so metadata hydration never re-subscribes.
+  useEffect(() => {
+    if (!isStudentOrCR) return;
+
+    const unsubscribe = subscribeToCurriculumSubjects(
+      (remoteSubjs) => {
+        setRawCurriculumSubjects(remoteSubjs || []);
+      },
+      effectiveStudentSectionId ? { sectionId: effectiveStudentSectionId } : undefined
+    );
+    return () => unsubscribe();
+  }, [isStudentOrCR, effectiveStudentSectionId]);
+
+  // 4B. Pure in-memory curriculum subject filtering & mapping (0 Firestore reads)
+  useEffect(() => {
+    if (!isStudentOrCR || rawCurriculumSubjects === null) return;
 
     const studentScope = {
-      sectionId: activeEnrollment?.sectionId || currentUser?.sectionId,
+      sectionId: effectiveStudentSectionId || undefined,
       classId: activeEnrollment?.classId || currentUser?.classId,
-      assignedClass:
-        activeEnrollment?.assignedClass ||
-        currentUser?.assignedClass ||
-        (student.section ? `${student.department} ${student.section}` : undefined),
+      assignedClass: effectiveStudentClassRaw || undefined,
     };
 
-    const unsubscribe = subscribeToCurriculumSubjects((remoteSubjs) => {
-      if (remoteSubjs && remoteSubjs.length > 0) {
-        const filtered = isStudentOrCR
-          ? remoteSubjs.filter((s) => doesOfferingMatchStudentSection(s, studentScope))
-          : remoteSubjs;
-        const colors = ['#493222', '#668064', '#C84B31', '#B78103', '#3A7BD5', '#6A5ACD'];
-        const mapped: SubjectInfo[] = filtered.map((s, idx) => ({
-          id: s.id,
-          name: s.name,
-          fullName: s.name,
-          code: s.code,
-          teacher: s.assignedTeacher || 'Faculty Member',
-          teacherEmail: s.teacherEmail || 'faculty@awkum.edu.pk',
-          teacherUid: s.teacherUid || undefined,
-          assignedClass: s.assignedClass || undefined,
-          classId: s.classId || undefined,
-          className: s.className || undefined,
-          sectionId: s.sectionId || undefined,
-          sectionName: s.sectionName || undefined,
-          room: s.assignedClass ? `Class: ${s.assignedClass}` : 'Main Campus',
-          iconName: 'code',
-          creditHours: `${s.creditHours} Credit Hours`,
-          totalNotes: 0,
-          totalAssignments: 0,
-          color: colors[idx % colors.length],
-        }));
-        setCurriculumSubjects(mapped);
-      } else {
-        setCurriculumSubjects([]);
-      }
-    });
-    return () => unsubscribe();
+    if (rawCurriculumSubjects.length > 0) {
+      const filtered = rawCurriculumSubjects.filter((s) => doesOfferingMatchStudentSection(s, studentScope));
+      const colors = ['#493222', '#668064', '#C84B31', '#B78103', '#3A7BD5', '#6A5ACD'];
+      const mapped: SubjectInfo[] = filtered.map((s, idx) => ({
+        id: s.id,
+        name: s.name,
+        fullName: s.name,
+        code: s.code,
+        teacher: s.assignedTeacher || 'Faculty Member',
+        teacherEmail: s.teacherEmail || '',
+        teacherUid: s.teacherUid || undefined,
+        assignedClass: s.assignedClass || undefined,
+        classId: s.classId || undefined,
+        className: s.className || undefined,
+        sectionId: s.sectionId || undefined,
+        sectionName: s.sectionName || undefined,
+        room: s.assignedClass ? `Class: ${s.assignedClass}` : 'Main Campus',
+        iconName: 'code',
+        creditHours: `${s.creditHours} Credit Hours`,
+        totalNotes: 0,
+        totalAssignments: 0,
+        color: colors[idx % colors.length],
+      }));
+      setCurriculumSubjects(mapped);
+    } else {
+      setCurriculumSubjects([]);
+    }
   }, [
-    currentUser?.uid,
-    currentUser?.sectionId,
-    currentUser?.classId,
-    currentUser?.assignedClass,
-    currentUser?.teacherStatus,
-    activeEnrollment?.sectionId,
+    isStudentOrCR,
+    rawCurriculumSubjects,
+    effectiveStudentSectionId,
     activeEnrollment?.classId,
-    activeEnrollment?.assignedClass,
-    student.section,
-    student.department,
-    userRole,
-    isRevokedTeacher,
+    currentUser?.classId,
+    effectiveStudentClassRaw,
   ]);
 
   // 5. Real-time Student Personal Submissions & Grades Subscription
   useEffect(() => {
-    if (!currentUser || userRole === 'master_admin' || userRole === 'teacher' || isRevokedTeacher || currentUser.teacherStatus === 'revoked') return;
+    if (!isStudentOrCR) return;
     const unsubscribe = subscribeToStudentSubmissions(
       {
-        uid: currentUser.uid,
-        studentId: currentUser.studentId || student.id || currentUser.id,
-        email: currentUser.email,
+        uid: currentUser?.uid,
+        studentId: effectiveStudentRosterId,
+        email: currentUser?.email,
       },
       (subs) => {
         setStudentSubmissions(subs);
       }
     );
     return () => unsubscribe();
-  }, [currentUser?.uid, currentUser?.email, currentUser?.studentId, currentUser?.id, student.id, userRole, isRevokedTeacher, currentUser?.teacherStatus]);
+  }, [isStudentOrCR, currentUser?.uid, currentUser?.email, effectiveStudentRosterId]);
 
-  // 6. Real-time Firestore synchronization for assignments, documents, and announcements
+  // 5B. Lightweight Section Content Sync Signal Listener (1 doc per section, shared across coursework & attendance archive)
+  const triggerAssignmentsFetchRef = useRef<
+    ((opts: {
+      mode: 'initial' | 'manual';
+      append?: boolean;
+      cursor?: QueryDocumentSnapshot<DocumentData> | null;
+      preferServer?: boolean;
+      syncedSignalVersionMs?: number;
+    }) => Promise<void>) | null
+  >(null);
+  const triggerDocumentsFetchRef = useRef<
+    ((opts: {
+      mode: 'initial' | 'manual';
+      append?: boolean;
+      cursor?: QueryDocumentSnapshot<DocumentData> | null;
+      preferServer?: boolean;
+      syncedSignalVersionMs?: number;
+    }) => Promise<void>) | null
+  >(null);
+
   useEffect(() => {
-    if (!db || !currentUser || userRole === 'master_admin' || userRole === 'teacher' || isRevokedTeacher || currentUser.teacherStatus === 'revoked') return;
+    if (!db || !isStudentOrCR || !effectiveStudentUid) return;
+    if (!effectiveStudentSectionId && !effectiveStudentClassRaw) return;
+
+    const scopeSuffix = buildStudentContentScopeKey({
+      sectionId: effectiveStudentSectionId,
+      targetClass: effectiveStudentClassRaw,
+    });
+    const contentScopeKey = `${effectiveStudentUid}::${scopeSuffix}`;
+
+    const unsubscribe = subscribeToSectionContentSync(
+      {
+        sectionId: effectiveStudentSectionId || undefined,
+        classId: effectiveStudentClassRaw || undefined,
+      },
+      (syncDoc) => {
+        if (!syncDoc) return;
+        const remoteAsgMs = resolveSyncTimestampForChannel(syncDoc, 'assignments');
+        const remoteDocMs = resolveSyncTimestampForChannel(syncDoc, 'documents');
+        remoteAssignmentsSignalRef.current = remoteAsgMs;
+        remoteDocumentsSignalRef.current = remoteDocMs;
+
+        const hasCachedAsg = Boolean(
+          assignmentsRef.current.length > 0 || assignmentsSyncVersionRef.current
+        );
+        const asgDecision = evaluateSectionContentSyncDecision({
+          mode: 'initial',
+          hasCachedItems: hasCachedAsg,
+          localSyncedVersionMs: assignmentsSyncVersionRef.current,
+          remoteSignalVersionMs: remoteAsgMs,
+        });
+        if (asgDecision.reason === 'remote_signal_newer' && triggerAssignmentsFetchRef.current) {
+          initialAssignmentsFetchedKeyRef.current = contentScopeKey;
+          void triggerAssignmentsFetchRef.current({
+            mode: 'initial',
+            preferServer: true,
+            syncedSignalVersionMs: remoteAsgMs,
+          });
+        }
+
+        const hasCachedDoc = Boolean(
+          documentsRef.current.length > 0 || documentsSyncVersionRef.current
+        );
+        const docDecision = evaluateSectionContentSyncDecision({
+          mode: 'initial',
+          hasCachedItems: hasCachedDoc,
+          localSyncedVersionMs: documentsSyncVersionRef.current,
+          remoteSignalVersionMs: remoteDocMs,
+        });
+        if (docDecision.reason === 'remote_signal_newer' && triggerDocumentsFetchRef.current) {
+          initialDocumentsFetchedKeyRef.current = contentScopeKey;
+          void triggerDocumentsFetchRef.current({
+            mode: 'initial',
+            preferServer: true,
+            syncedSignalVersionMs: remoteDocMs,
+          });
+        }
+      }
+    );
+
+    return () => unsubscribe();
+  }, [
+    isStudentOrCR,
+    effectiveStudentUid,
+    effectiveStudentSectionId,
+    effectiveStudentClassRaw,
+  ]);
+
+  // 6A. Controlled One-Shot Initial Fetch & Manual Refresh for Student Assignments and Documents
+  // Real-time snapshot listeners for assignments and documents are intentionally removed in the Student Portal
+  // to eliminate unnecessary idle/session Firestore reads.
+  const triggerAssignmentsFetch = React.useCallback(
+    async (opts: {
+      mode: 'initial' | 'manual';
+      append?: boolean;
+      cursor?: QueryDocumentSnapshot<DocumentData> | null;
+      preferServer?: boolean;
+      syncedSignalVersionMs?: number;
+    }) => {
+      if (!isStudentOrCR || !effectiveStudentUid) return;
+      const capturedToken = studentSessionTokenRef.current;
+
+      setAssignmentsSync((prev) => ({
+        ...prev,
+        isRefreshing: !opts.append,
+        isLoadingMore: Boolean(opts.append),
+        status: opts.append ? prev.status : 'loading',
+        error: null,
+        message: opts.mode === 'manual' && !opts.append ? 'Refreshing assignments...' : prev.message,
+      }));
+
+      const res = await fetchStudentAssignmentsOnce({
+        uid: effectiveStudentUid,
+        sectionId: effectiveStudentSectionId,
+        targetClass: effectiveStudentClassRaw,
+        mode: opts.mode,
+        preferServer: opts.preferServer,
+        append: opts.append,
+        cursor: opts.cursor ?? null,
+        cursorId: opts.cursor?.id,
+        existingRawDocs: rawAssignmentDocsRef.current,
+        existingDisplayIds: assignmentsRef.current.map((a) => a.id),
+        isCancelled: () => !isMountedRef.current || studentSessionTokenRef.current !== capturedToken,
+      });
+
+      if (
+        !isMountedRef.current ||
+        studentSessionTokenRef.current !== capturedToken ||
+        res.outcome === 'cancelled'
+      ) {
+        return;
+      }
+
+      if (res.ok && res.rawDocs !== null) {
+        setRawAssignmentDocs(res.rawDocs);
+        const syncedMs = Math.max(
+          opts.syncedSignalVersionMs || 0,
+          remoteAssignmentsSignalRef.current || 0,
+          res.fetchedAtMs || Date.now()
+        );
+        setAssignmentsSyncVersionMs(syncedMs);
+        setAssignmentsSync({
+          isRefreshing: false,
+          isLoadingMore: false,
+          status: res.changed ? 'updated' : 'up_to_date',
+          message: res.message,
+          error: null,
+          lastRefreshedAt: res.fetchedAtMs,
+          hasMore: res.hasMore,
+          nextCursor: res.nextCursor,
+        });
+      } else {
+        setAssignmentsSync((prev) => ({
+          ...prev,
+          isRefreshing: false,
+          isLoadingMore: false,
+          status: res.outcome === 'offline' ? 'offline' : 'error',
+          message: null,
+          error: res.message,
+        }));
+      }
+    },
+    [
+      isStudentOrCR,
+      effectiveStudentUid,
+      effectiveStudentSectionId,
+      effectiveStudentClassRaw,
+    ]
+  );
+  triggerAssignmentsFetchRef.current = triggerAssignmentsFetch;
+
+  const triggerDocumentsFetch = React.useCallback(
+    async (opts: {
+      mode: 'initial' | 'manual';
+      append?: boolean;
+      cursor?: QueryDocumentSnapshot<DocumentData> | null;
+      preferServer?: boolean;
+      syncedSignalVersionMs?: number;
+    }) => {
+      if (!isStudentOrCR || !effectiveStudentUid) return;
+      const capturedToken = studentSessionTokenRef.current;
+
+      setDocumentsSync((prev) => ({
+        ...prev,
+        isRefreshing: !opts.append,
+        isLoadingMore: Boolean(opts.append),
+        status: opts.append ? prev.status : 'loading',
+        error: null,
+        message: opts.mode === 'manual' && !opts.append ? 'Refreshing documents...' : prev.message,
+      }));
+
+      const res = await fetchStudentDocumentsOnce({
+        uid: effectiveStudentUid,
+        sectionId: effectiveStudentSectionId,
+        targetClass: effectiveStudentClassRaw,
+        mode: opts.mode,
+        preferServer: opts.preferServer,
+        append: opts.append,
+        cursor: opts.cursor ?? null,
+        cursorId: opts.cursor?.id,
+        existingRawDocs: rawDocumentDocsRef.current,
+        existingDisplayIds: documentsRef.current.map((d) => d.id),
+        isCancelled: () => !isMountedRef.current || studentSessionTokenRef.current !== capturedToken,
+      });
+
+      if (
+        !isMountedRef.current ||
+        studentSessionTokenRef.current !== capturedToken ||
+        res.outcome === 'cancelled'
+      ) {
+        return;
+      }
+
+      if (res.ok && res.rawDocs !== null) {
+        setRawDocumentDocs(res.rawDocs);
+        const syncedMs = Math.max(
+          opts.syncedSignalVersionMs || 0,
+          remoteDocumentsSignalRef.current || 0,
+          res.fetchedAtMs || Date.now()
+        );
+        setDocumentsSyncVersionMs(syncedMs);
+        setDocumentsSync({
+          isRefreshing: false,
+          isLoadingMore: false,
+          status: res.changed ? 'updated' : 'up_to_date',
+          message: res.message,
+          error: null,
+          lastRefreshedAt: res.fetchedAtMs,
+          hasMore: res.hasMore,
+          nextCursor: res.nextCursor,
+        });
+      } else {
+        setDocumentsSync((prev) => ({
+          ...prev,
+          isRefreshing: false,
+          isLoadingMore: false,
+          status: res.outcome === 'offline' ? 'offline' : 'error',
+          message: null,
+          error: res.message,
+        }));
+      }
+    },
+    [
+      isStudentOrCR,
+      effectiveStudentUid,
+      effectiveStudentSectionId,
+      effectiveStudentClassRaw,
+    ]
+  );
+  triggerDocumentsFetchRef.current = triggerDocumentsFetch;
+
+  // Background warm-up of secondary tabs, developer profile cache, and recent study notes on login & PWA install
+  useEffect(() => {
+    if (!currentUser?.uid) return;
+    const warmTimer = window.setTimeout(() => {
+      if (isOnline && !isOfflineSessionFallback) {
+        void fetchDeveloperProfile({ mode: 'public' }).catch(() => {});
+      }
+      if (isStudentOrCR) {
+        preloadStudentSecondaryModules();
+      }
+    }, 120);
+
+    const handlePwaInstalledWarmup = () => {
+      preloadPortalBundleForRole(userRole, portalMode);
+      if (isOnline && !isOfflineSessionFallback) {
+        void fetchDeveloperProfile({ mode: 'public' }).catch(() => {});
+        if (isStudentOrCR && effectiveStudentUid && effectiveStudentClassRaw) {
+          preloadStudentSecondaryModules();
+          void triggerScheduleCheck('initial');
+          void triggerAssignmentsFetch({ mode: 'initial' });
+          void triggerDocumentsFetch({ mode: 'initial' });
+        }
+      }
+    };
+
+    window.addEventListener('appinstalled', handlePwaInstalledWarmup);
+    window.addEventListener('classhub_pwa_installed', handlePwaInstalledWarmup);
+    return () => {
+      window.clearTimeout(warmTimer);
+      window.removeEventListener('appinstalled', handlePwaInstalledWarmup);
+      window.removeEventListener('classhub_pwa_installed', handlePwaInstalledWarmup);
+    };
+  }, [
+    currentUser?.uid,
+    userRole,
+    portalMode,
+    isStudentOrCR,
+    isOnline,
+    isOfflineSessionFallback,
+    effectiveStudentUid,
+    effectiveStudentClassRaw,
+    triggerScheduleCheck,
+    triggerAssignmentsFetch,
+    triggerDocumentsFetch,
+  ]);
+
+  useEffect(() => {
+    if (!db || !isStudentOrCR || !effectiveStudentUid) return;
+
+    const scopeSuffix = buildStudentContentScopeKey({
+      sectionId: effectiveStudentSectionId,
+      targetClass: effectiveStudentClassRaw,
+    });
+    const contentScopeKey = `${effectiveStudentUid}::${scopeSuffix}`;
+    const hasCachedPortalSnapshot = Boolean(
+      INITIAL_STUDENT_SNAPSHOT && INITIAL_STUDENT_SNAPSHOT.uid === effectiveStudentUid
+    );
+
+    const shouldFetchAssignments =
+      initialAssignmentsFetchedKeyRef.current !== contentScopeKey &&
+      (activeTab === 'assignments' ||
+        (activeTab === 'classes' && Boolean(selectedSubjectId)) ||
+        !hasCachedPortalSnapshot);
+
+    if (shouldFetchAssignments) {
+      initialAssignmentsFetchedKeyRef.current = contentScopeKey;
+      const hasCachedAssignments = Boolean(
+        hasCachedPortalSnapshot &&
+          (assignmentsRef.current.length > 0 || assignmentsSyncVersionRef.current)
+      );
+      const asgDecision = evaluateSectionContentSyncDecision({
+        mode: 'initial',
+        hasCachedItems: hasCachedAssignments,
+        localSyncedVersionMs: assignmentsSyncVersionRef.current,
+        remoteSignalVersionMs: remoteAssignmentsSignalRef.current,
+      });
+      if (asgDecision.shouldFetchFromFirestore) {
+        void triggerAssignmentsFetch({
+          mode: 'initial',
+          preferServer: asgDecision.reason === 'remote_signal_newer',
+          syncedSignalVersionMs: remoteAssignmentsSignalRef.current || undefined,
+        });
+      }
+    }
+
+    const shouldFetchDocuments =
+      initialDocumentsFetchedKeyRef.current !== contentScopeKey &&
+      (activeTab === 'classes' || !hasCachedPortalSnapshot);
+
+    if (shouldFetchDocuments) {
+      initialDocumentsFetchedKeyRef.current = contentScopeKey;
+      const hasCachedDocuments = Boolean(
+        hasCachedPortalSnapshot &&
+          (documentsRef.current.length > 0 || documentsSyncVersionRef.current)
+      );
+      const docDecision = evaluateSectionContentSyncDecision({
+        mode: 'initial',
+        hasCachedItems: hasCachedDocuments,
+        localSyncedVersionMs: documentsSyncVersionRef.current,
+        remoteSignalVersionMs: remoteDocumentsSignalRef.current,
+      });
+      if (docDecision.shouldFetchFromFirestore) {
+        void triggerDocumentsFetch({
+          mode: 'initial',
+          preferServer: docDecision.reason === 'remote_signal_newer',
+          syncedSignalVersionMs: remoteDocumentsSignalRef.current || undefined,
+        });
+      }
+    }
+  }, [
+    isStudentOrCR,
+    effectiveStudentUid,
+    effectiveStudentSectionId,
+    effectiveStudentClassRaw,
+    activeTab,
+    selectedSubjectId,
+    triggerAssignmentsFetch,
+    triggerDocumentsFetch,
+  ]);
+
+  // 6B. Pure in-memory derivation of student assignments and documents (0 Firestore reads)
+  useEffect(() => {
+    if (!currentUser || userRole === 'master_admin' || userRole === 'teacher' || isRevokedTeacher || currentUser.teacherStatus === 'revoked') return;
 
     const studentClassRaw = (
       activeEnrollment?.assignedClass ||
       currentUser?.assignedClass ||
       (student.department && student.section ? `${student.department} ${student.section}` : '')
     ).trim();
-    const studentClass = studentClassRaw.toLowerCase();
 
     const studentSectionScope = {
       sectionId: activeEnrollment?.sectionId || currentUser?.sectionId || undefined,
@@ -1758,206 +2868,115 @@ export default function App() {
       assignedClass: studentClassRaw || undefined,
     };
 
-    // A. Real assignments with strict class/section/offering isolation and per-assignment submission isolation
-    let unsubAssignments = () => {};
-    try {
-      unsubAssignments = onSnapshot(collection(db, 'assignments'), (snapshot) => {
-        const list: AssignmentItem[] = [];
-        const submissionMap = new Map(studentSubmissions.map((s) => [s.assignmentId, s]));
+    if (rawAssignmentDocs !== null) {
+      const submissionMap = new Map(studentSubmissions.map((s) => [s.assignmentId, s]));
+      const list: AssignmentItem[] = [];
+      for (const { id, data } of rawAssignmentDocs) {
+        const belongsToSection = doesStudentContentBelongToSection(
+          {
+            subjectId: data.subjectId || data.subject,
+            subjectName: data.subjectName || data.subject,
+            subjectCode: data.subjectCode,
+            assignmentId: data.assignmentId,
+            classId: data.classId,
+            className: data.className,
+            sectionId: data.sectionId,
+            sectionName: data.sectionName,
+            targetClass: data.targetClass || data.assignedClass,
+          },
+          curriculumSubjects,
+          studentSectionScope,
+          { allowInstitutionWide: false }
+        );
+        if (!belongsToSection) continue;
 
-        snapshot.forEach((d) => {
-          if (d.exists()) {
-            const data = d.data();
-            const belongsToSection = doesStudentContentBelongToSection(
-              {
-                subjectId: data.subjectId || data.subject,
-                subjectName: data.subjectName || data.subject,
-                subjectCode: data.subjectCode,
-                assignmentId: data.assignmentId,
-                classId: data.classId,
-                className: data.className,
-                sectionId: data.sectionId,
-                sectionName: data.sectionName,
-                targetClass: data.targetClass || data.assignedClass,
-              },
-              curriculumSubjects,
-              studentSectionScope,
-              { allowInstitutionWide: false }
-            );
-            if (!belongsToSection) return;
+        const mySub = submissionMap.get(id);
+        const viewState = resolveStudentAssignmentViewState(data, mySub);
 
-            const mySub = submissionMap.get(d.id);
-            const viewState = resolveStudentAssignmentViewState(data, mySub);
-
-            list.push({
-              id: d.id,
-              ...data,
-              submissionMode: viewState.submissionMode,
-              allowOnlineSubmission: viewState.allowOnlineSubmission,
-              physicalInstructions: data.physicalInstructions || undefined,
-              resultsFinalized: viewState.resultsFinalized,
-              resultsFinalizedAt: data.resultsFinalizedAt || undefined,
-              resultsFinalizedBy: data.resultsFinalizedBy || undefined,
-              status: viewState.status,
-              grade: viewState.grade,
-              teacherFeedback: viewState.teacherFeedback,
-              submissionDate: viewState.submissionDate,
-              submittedContent: viewState.submittedContent,
-              submittedFileName: viewState.submittedFileName,
-              submittedFileUrl: viewState.submittedFileUrl,
-              isLate: viewState.isLate,
-              submissionType: viewState.submissionType,
-              submittedPhysically: viewState.submittedPhysically,
-              autoZeroed: viewState.autoZeroed,
-              publishedToStudent: viewState.publishedToStudent,
-            } as unknown as AssignmentItem);
-          }
-        });
-        setAssignments(list);
-
-        // Keep open AssignmentDetailModal synchronized in real time when teacher publishes/updates marks
-        setActiveAssignment((prev) => {
-          if (!prev) return null;
-          return list.find((a) => a.id === prev.id) || prev;
-        });
-      }, (err) => {
-        console.info('[App] Assignments sync notice:', err.message);
+        list.push({
+          id,
+          ...data,
+          submissionMode: viewState.submissionMode,
+          allowOnlineSubmission: viewState.allowOnlineSubmission,
+          physicalInstructions: data.physicalInstructions || undefined,
+          resultsFinalized: viewState.resultsFinalized,
+          resultsFinalizedAt: data.resultsFinalizedAt || undefined,
+          resultsFinalizedBy: data.resultsFinalizedBy || undefined,
+          status: viewState.status,
+          grade: viewState.grade,
+          teacherFeedback: viewState.teacherFeedback,
+          submissionDate: viewState.submissionDate,
+          submittedContent: viewState.submittedContent,
+          submittedFileName: viewState.submittedFileName,
+          submittedFileUrl: viewState.submittedFileUrl,
+          isLate: viewState.isLate,
+          submissionType: viewState.submissionType,
+          submittedPhysically: viewState.submittedPhysically,
+          autoZeroed: viewState.autoZeroed,
+          publishedToStudent: viewState.publishedToStudent,
+        } as unknown as AssignmentItem);
+      }
+      setAssignments(list);
+      setActiveAssignment((prev) => {
+        if (!prev) return null;
+        return list.find((a) => a.id === prev.id) || prev;
       });
-    } catch (e) {}
-
-    // B. Real documents strictly isolated to the student's enrolled class, section, and subject offerings
-    let unsubDocuments = () => {};
-    try {
-      unsubDocuments = onSnapshot(collection(db, 'documents'), (snapshot) => {
-        const list: DocumentItem[] = [];
-        snapshot.forEach((d) => {
-          if (d.exists()) {
-            const data = d.data();
-            const belongsToSection = doesStudentContentBelongToSection(
-              {
-                subjectId: data.subjectId || data.subject,
-                subjectName: data.subjectName || data.subject,
-                subjectCode: data.subjectCode,
-                assignmentId: data.assignmentId,
-                classId: data.classId,
-                className: data.className,
-                sectionId: data.sectionId,
-                sectionName: data.sectionName,
-                targetClass: data.targetClass || data.assignedClass,
-              },
-              curriculumSubjects,
-              studentSectionScope,
-              { allowInstitutionWide: false }
-            );
-            if (!belongsToSection) return;
-
-            list.push({ id: d.id, ...data } as DocumentItem);
-          }
-        });
-        setDocuments(list);
-      }, (err) => {
-        console.info('[App] Documents sync notice:', err.message);
-      });
-    } catch (e) {}
-
-    // C. Real-time role- & section-scoped announcements + persistent acknowledgements + SW offline cache
-    const cacheUid = currentUser.uid || currentUser.id;
-    let cancelledNotices = false;
-    let hasLiveNotices = false;
-
-    if (cacheUid) {
-      getCachedLatestAnnouncementsFromSW({ uid: cacheUid, classId: studentClass || 'default' })
-        .then((cached) => {
-          if (cancelledNotices || hasLiveNotices || !cached) return;
-          if (Array.isArray(cached.items)) {
-            setNotices(cached.items);
-          }
-          if (cached.cachedAt) {
-            setAnnouncementsCachedAt(cached.cachedAt);
-          }
+    } else if (studentSubmissions.length > 0 && assignmentsRef.current.length > 0) {
+      // Keep submission & grading statuses live even while assignments list is served from instant cache
+      const submissionMap = new Map(studentSubmissions.map((s) => [s.assignmentId, s]));
+      setAssignments((prev) =>
+        prev.map((asg) => {
+          const mySub = submissionMap.get(asg.id);
+          if (!mySub) return asg;
+          const viewState = resolveStudentAssignmentViewState(asg as unknown as Record<string, any>, mySub);
+          return {
+            ...asg,
+            status: viewState.status,
+            grade: viewState.grade,
+            teacherFeedback: viewState.teacherFeedback,
+            submissionDate: viewState.submissionDate,
+            submittedContent: viewState.submittedContent,
+            submittedFileName: viewState.submittedFileName,
+            submittedFileUrl: viewState.submittedFileUrl,
+            isLate: viewState.isLate,
+            submissionType: viewState.submissionType,
+            submittedPhysically: viewState.submittedPhysically,
+            autoZeroed: viewState.autoZeroed,
+            publishedToStudent: viewState.publishedToStudent,
+          };
         })
-        .catch(() => {});
+      );
     }
 
-    const mappedSubjectConfigs: SubjectConfig[] = curriculumSubjects.map((s) => ({
-      id: s.id,
-      name: s.name,
-      code: s.code,
-      creditHours: parseInt(s.creditHours, 10) || 3,
-      assignedTeacher: s.teacher || null,
-      teacherEmail: s.teacherEmail || '',
-      teacherUid: s.teacherUid,
-      status: s.teacher ? 'Assigned' : 'Unassigned',
-      assignedClass: s.assignedClass,
-      classId: s.classId,
-      className: s.className,
-      sectionId: s.sectionId,
-      sectionName: s.sectionName,
-      description: s.fullName || s.name,
-      isActive: true,
-    }));
-
-    const unsubAcks = subscribeAnnouncementAcknowledgements(cacheUid, (ackSet) => {
-      if (!cancelledNotices) {
-        setAcknowledgedAnnouncementIds(ackSet);
+    if (rawDocumentDocs !== null) {
+      const docList: DocumentItem[] = [];
+      for (const { id, data } of rawDocumentDocs) {
+        const belongsToSection = doesStudentContentBelongToSection(
+          {
+            subjectId: data.subjectId || data.subject,
+            subjectName: data.subjectName || data.subject,
+            subjectCode: data.subjectCode,
+            assignmentId: data.assignmentId,
+            classId: data.classId,
+            className: data.className,
+            sectionId: data.sectionId,
+            sectionName: data.sectionName,
+            targetClass: data.targetClass || data.assignedClass,
+          },
+          curriculumSubjects,
+          studentSectionScope,
+          { allowInstitutionWide: false }
+        );
+        if (!belongsToSection) continue;
+        docList.push({ id, ...data } as DocumentItem);
       }
-    });
-
-    const unsubNotices = subscribeScopedAnnouncements(
-      {
-        portalContext: 'student',
-        uid: currentUser.uid || currentUser.id,
-        email: currentUser.email || student.email,
-        role: isUserGR(currentUser) && !isUserCR(currentUser)
-          ? 'gr'
-          : isUserCR(currentUser)
-            ? 'cr'
-            : 'student',
-        roles: currentUser.roles,
-        isCR: isUserCR(currentUser),
-        isGR: isUserGR(currentUser),
-        crStatus: currentUser.crStatus,
-        grStatus: currentUser.grStatus,
-        gender: normalizeStudentGender(currentUser.gender, 'male'),
-        classId: studentSectionScope.classId,
-        className: studentSectionScope.className,
-        sectionId: studentSectionScope.sectionId,
-        sectionName: studentSectionScope.sectionName,
-        assignedClass: studentSectionScope.assignedClass,
-      },
-      mappedSubjectConfigs,
-      (scopedItems) => {
-        if (cancelledNotices) return;
-        hasLiveNotices = true;
-        setScopedAnnouncements(scopedItems);
-
-        const mappedNotices = scopedItems.map(announcementToNoticeItem);
-        setNotices(mappedNotices);
-
-        if (cacheUid) {
-          cacheLatestAnnouncementsInSW({
-            uid: cacheUid,
-            classId: studentClass || 'default',
-            items: mappedNotices,
-          })
-            .then((saved) => {
-              if (!cancelledNotices && saved?.cachedAt) {
-                setAnnouncementsCachedAt(saved.cachedAt);
-              }
-            })
-            .catch(() => {});
-        }
-      }
-    );
-
-    return () => {
-      cancelledNotices = true;
-      unsubAssignments();
-      unsubDocuments();
-      unsubAcks();
-      unsubNotices();
-    };
+      setDocuments(docList);
+    }
   }, [
+    rawAssignmentDocs,
+    rawDocumentDocs,
+    curriculumSubjects,
+    studentSubmissions,
     currentUser?.uid,
     currentUser?.id,
     currentUser?.email,
@@ -1971,6 +2990,7 @@ export default function App() {
     currentUser?.isGR,
     currentUser?.crStatus,
     currentUser?.grStatus,
+    currentUser?.teacherStatus,
     activeEnrollment?.assignedClass,
     activeEnrollment?.sectionId,
     activeEnrollment?.classId,
@@ -1978,9 +2998,9 @@ export default function App() {
     activeEnrollment?.sectionName,
     student.department,
     student.section,
+    student.email,
     userRole,
-    curriculumSubjects,
-    studentSubmissions,
+    isRevokedTeacher,
   ]);
 
   const handleLoginSuccess = (
@@ -2010,20 +3030,73 @@ export default function App() {
       return;
     }
 
-    // If a different account is signing in on this device, clear prior account's cached operational state
-    if (student.uid && student.uid !== user.uid) {
+    // Enforce multi-user persistent cache & shared-listener isolation before switching sessions
+    const accountCacheHygiene = evaluateAccountSwitchCacheHygiene(user.uid);
+    setSharedCacheUserScope(user.uid);
+    setClientMetricsRole(role);
+
+    // If a different account is signing in on this device, clear prior account's cached operational state & session metrics
+    if ((student.uid && student.uid !== user.uid) || accountCacheHygiene.switchedAccount) {
+      studentSessionTokenRef.current += 1;
+      invalidateStudentContentSessionScope();
+      clearInFlightScheduleFetches();
+      initialScheduleFetchedKeyRef.current = null;
+      initialAssignmentsFetchedKeyRef.current = null;
+      initialDocumentsFetchedKeyRef.current = null;
+      remoteAssignmentsSignalRef.current = 0;
+      remoteDocumentsSignalRef.current = 0;
+      setAssignmentsSyncVersionMs(null);
+      setDocumentsSyncVersionMs(null);
+      resetClientFirestoreMetrics();
+      setClientMetricsRole(role);
+      setShowFirestoreDiagnostics(false);
       clearAllInstantHydrationCaches();
+      clearOfflineCacheInSW().catch(() => {});
       setActiveEnrollment(null);
+      setRawCurriculumSubjects(null);
       setCurriculumSubjects(SUBJECTS);
       setPublishedSchedule(null);
       setPublishedScheduleItems(SCHEDULE_ITEMS);
       setScheduleOverrides([]);
-      setNotices([]);
+      setScheduleCachedAt(null);
+      setRawAssignmentDocs(null);
+      setRawDocumentDocs(null);
       setAssignments([]);
       setDocuments([]);
+      setAssignmentsSync({
+        isRefreshing: false,
+        isLoadingMore: false,
+        status: 'idle',
+        message: null,
+        error: null,
+        lastRefreshedAt: null,
+        hasMore: false,
+        nextCursor: null,
+      });
+      setDocumentsSync({
+        isRefreshing: false,
+        isLoadingMore: false,
+        status: 'idle',
+        message: null,
+        error: null,
+        lastRefreshedAt: null,
+        hasMore: false,
+        nextCursor: null,
+      });
+      setScheduleSync({
+        isChecking: false,
+        status: 'idle',
+        message: null,
+        error: null,
+        lastCheckedAt: null,
+      });
       setAttendanceRecords([]);
       setSubjectAttendanceSummary(null);
       setStudentSubmissions([]);
+      setOfflineNoteDocIds(new Set());
+      autoCachedDocIdsAttemptedRef.current.clear();
+      setSavingOfflineDocId(null);
+      setOfflineCacheVersion((v) => v + 1);
     }
 
     setIsRevokedTeacher(false);
@@ -2071,24 +3144,34 @@ export default function App() {
         const route = getRouteStateFromPath(pendingRedirect);
         if (route) {
           setActiveTab(route.activeTab);
-          setShowAllAnnouncements(Boolean(route.showAllAnnouncements));
           setShowProfile(route.showProfile);
+          setShowAboutDeveloper(Boolean(route.showAboutDeveloper));
           if (typeof window !== 'undefined') {
             history.pushState(null, '', pendingRedirect);
           }
         }
       } else if (typeof window !== 'undefined') {
         if (window.location.pathname === '/' || window.location.pathname === '') {
-          history.replaceState(null, '', '/home');
-          setActiveTab('home');
-          setShowAllAnnouncements(false);
+          const savedNav = readPortalNavState(user.uid);
+          const restoredTab: TabType =
+            savedNav?.studentTab &&
+            ['home', 'schedule', 'classes', 'assignments', 'progress'].includes(savedNav.studentTab)
+              ? (savedNav.studentTab as TabType)
+              : 'home';
+          const targetPath = getPathFromRouteState(restoredTab, false, false);
+          history.replaceState(null, '', targetPath);
+          setActiveTab(restoredTab);
+          if (restoredTab === 'classes' && savedNav?.selectedSubjectId) {
+            setSelectedSubjectId(savedNav.selectedSubjectId);
+          }
           setShowProfile(false);
+          setShowAboutDeveloper(false);
         } else {
           const route = getRouteStateFromPath(window.location.pathname);
           if (route) {
             setActiveTab(route.activeTab);
-            setShowAllAnnouncements(Boolean(route.showAllAnnouncements));
             setShowProfile(route.showProfile);
+            setShowAboutDeveloper(Boolean(route.showAboutDeveloper));
           }
         }
       }
@@ -2120,6 +3203,23 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    lastExplicitLoginRef.current = null;
+    studentSessionTokenRef.current += 1;
+    invalidateStudentContentSessionScope();
+    clearInFlightScheduleFetches();
+    initialScheduleFetchedKeyRef.current = null;
+    initialAssignmentsFetchedKeyRef.current = null;
+    initialDocumentsFetchedKeyRef.current = null;
+    remoteAssignmentsSignalRef.current = 0;
+    remoteDocumentsSignalRef.current = 0;
+    setAssignmentsSyncVersionMs(null);
+    setDocumentsSyncVersionMs(null);
+    setSharedCacheUserScope(null);
+    resetAllSharedSubscriptions();
+    resetClientFirestoreMetrics();
+    setClientMetricsRole('anonymous');
+    setShowFirestoreDiagnostics(false);
+    resetPushClientSessionState();
     clearProfileImageCache();
     clearAllInstantHydrationCaches();
     clearOfflineCacheInSW().catch(() => {});
@@ -2143,19 +3243,46 @@ export default function App() {
     setIsAuthResolving(false);
     setIsOfflineSessionFallback(false);
     setScheduleCachedAt(null);
-    setAnnouncementsCachedAt(null);
+    setAssignmentsSync({
+      isRefreshing: false,
+      isLoadingMore: false,
+      status: 'idle',
+      message: null,
+      error: null,
+      lastRefreshedAt: null,
+      hasMore: false,
+      nextCursor: null,
+    });
+    setDocumentsSync({
+      isRefreshing: false,
+      isLoadingMore: false,
+      status: 'idle',
+      message: null,
+      error: null,
+      lastRefreshedAt: null,
+      hasMore: false,
+      nextCursor: null,
+    });
+    setScheduleSync({
+      isChecking: false,
+      status: 'idle',
+      message: null,
+      error: null,
+      lastCheckedAt: null,
+    });
     setStudent(INITIAL_STUDENT);
     setActiveEnrollment(null);
+    setRawCurriculumSubjects(null);
     setCurriculumSubjects(SUBJECTS);
     setPublishedSchedule(null);
     setPublishedScheduleItems(SCHEDULE_ITEMS);
     setScheduleOverrides([]);
-    setNotices([]);
+    setRawAssignmentDocs(null);
+    setRawDocumentDocs(null);
     setPortalMode('student');
     setShowCRAccessModal(false);
     setShowProfile(false);
-    setShowManageQuiz(false);
-    setActiveQuizTasks([]);
+    setShowAboutDeveloper(false);
     setShowAttendanceAssistant(false);
     setActiveAttendanceTasks([]);
     setOpenedAttendanceTask(null);
@@ -2165,6 +3292,10 @@ export default function App() {
     setStudentSubmissions([]);
     setAssignments([]);
     setDocuments([]);
+    setOfflineNoteDocIds(new Set());
+    autoCachedDocIdsAttemptedRef.current.clear();
+    setSavingOfflineDocId(null);
+    setOfflineCacheVersion((v) => v + 1);
   };
 
   // 0. Email verification pending screen: blocks all access to portals until verified
@@ -2264,7 +3395,9 @@ export default function App() {
   if (!currentUser || !userRole) {
     return (
       <LoginScreen
+        onPreloadRole={preloadPortalBundleForRole}
         onLoginSuccess={(user, role, meta) => {
+          lastExplicitLoginRef.current = { uid: user.uid || user.id || '', at: Date.now() };
           setAuthResolutionError(null);
           handleLoginSuccess(user, role, meta);
         }}
@@ -2281,29 +3414,43 @@ export default function App() {
   // 1.1 Dedicated Teacher Access Revoked Screen (Strict Priority - Zero Student Portal Leak)
   if (currentUser.teacherStatus === 'revoked' || isRevokedTeacher) {
     return (
-      <TeacherAccessRevokedScreen
-        user={currentUser}
-        onLogout={handleLogout}
-        revocationDetails={revocationDetails || undefined}
-      />
+      <PortalChunkErrorBoundary>
+        <Suspense fallback={<PortalLoadingFallback label="Loading status screen..." />}>
+          <TeacherAccessRevokedScreen
+            user={currentUser}
+            onLogout={handleLogout}
+            revocationDetails={revocationDetails || undefined}
+          />
+        </Suspense>
+      </PortalChunkErrorBoundary>
     );
   }
 
   // 2. If Master Admin, render protected Master Admin Control Room
   if (userRole === 'master_admin') {
     return (
-      <Suspense fallback={<PortalLoadingFallback label="Loading Master Admin Portal..." />}>
-        <AdminLayout currentUser={currentUser} onLogout={handleLogout} />
-      </Suspense>
+      <>
+        <PortalChunkErrorBoundary>
+          <Suspense fallback={<PortalLoadingFallback label="Loading Master Admin Portal..." />}>
+            <AdminLayout currentUser={currentUser} onLogout={handleLogout} />
+          </Suspense>
+        </PortalChunkErrorBoundary>
+        <ProfileImageToastHost />
+      </>
     );
   }
 
   // 3. If Faculty/Teacher (active & unrevoked), render dedicated Teacher Portal directly
   if (userRole === 'teacher') {
     return (
-      <Suspense fallback={<PortalLoadingFallback label="Loading Teacher Portal..." />}>
-        <TeacherLayout currentUser={currentUser} onLogout={handleLogout} />
-      </Suspense>
+      <>
+        <PortalChunkErrorBoundary>
+          <Suspense fallback={<PortalLoadingFallback label="Loading Teacher Portal..." />}>
+            <TeacherLayout currentUser={currentUser} onLogout={handleLogout} />
+          </Suspense>
+        </PortalChunkErrorBoundary>
+        <ProfileImageToastHost />
+      </>
     );
   }
 
@@ -2311,29 +3458,34 @@ export default function App() {
   if (isUserRepresentative(currentUser) && portalMode === 'cr') {
     const activeRepType = getUserRepresentativeType(currentUser);
     return (
-      <Suspense
-        fallback={
-          <PortalLoadingFallback
-            label={activeRepType === 'gr' ? 'Loading GR Workspace...' : 'Loading CR Workspace...'}
-          />
-        }
-      >
-        <CRLayout
-          currentUser={currentUser}
-          todaySchedule={todaySchedule}
-          nextClass={nextClass}
-          onReturnToStudentPortal={() => {
-            setPortalMode('student');
-            if (
-              typeof window !== 'undefined' &&
-              (window.location.hash === '#cr' || window.location.hash === '#gr')
-            ) {
-              history.replaceState(null, '', window.location.pathname);
+      <>
+        <PortalChunkErrorBoundary>
+          <Suspense
+            fallback={
+              <PortalLoadingFallback
+                label={activeRepType === 'gr' ? 'Loading GR Workspace...' : 'Loading CR Workspace...'}
+              />
             }
-          }}
-          onLogout={handleLogout}
-        />
-      </Suspense>
+          >
+            <CRLayout
+              currentUser={currentUser}
+              todaySchedule={todaySchedule}
+              nextClass={nextClass}
+              onReturnToStudentPortal={() => {
+                setPortalMode('student');
+                if (
+                  typeof window !== 'undefined' &&
+                  (window.location.hash === '#cr' || window.location.hash === '#gr')
+                ) {
+                  history.replaceState(null, '', window.location.pathname);
+                }
+              }}
+              onLogout={handleLogout}
+            />
+          </Suspense>
+        </PortalChunkErrorBoundary>
+        <ProfileImageToastHost />
+      </>
     );
   }
 
@@ -2342,12 +3494,8 @@ export default function App() {
 
   const activeSectionTitle = showAttendanceAssistant
     ? 'Attendance Assistant'
-    : showManageQuiz
-    ? 'Manage Quiz (Temporary)'
-    : showAllAnnouncements
-    ? 'All Announcements'
-    : showCoordinationHub
-    ? 'Coordination Hub & Q&A'
+    : showAboutDeveloper
+    ? 'About Developer'
     : showProfile
     ? 'Profile & Settings'
     : selectedSubjectId
@@ -2381,155 +3529,113 @@ export default function App() {
       publishedSchedule={publishedSchedule}
       assignments={assignments}
     >
-    <div className="min-h-screen bg-[#EFE3D3]/40 text-[#38271C] flex justify-center selection:bg-[#493222] selection:text-[#FFF9F1]">
-      {/* Container: If isDeviceFrame is on, wraps into an authentic smartphone shell; otherwise, responsive full layout */}
-      <div
-        className={`w-full transition-all duration-300 ${
-          isDeviceFrame
-            ? 'max-w-[430px] my-4 sm:my-8 rounded-[40px] shadow-2xl border-[10px] border-[#38271C] overflow-hidden bg-[#F8F0E5] ring-1 ring-black/10 mx-auto'
-            : 'w-full bg-[#F8F0E5] min-h-screen flex flex-col lg:flex-row'
-        }`}
-      >
-        {/* Device Speaker Notch in Phone Mode */}
-        {isDeviceFrame && (
-          <div className="bg-[#38271C] h-5 w-full flex items-center justify-center">
-            <div className="w-16 h-1.5 bg-[#493222] rounded-full" />
-          </div>
-        )}
+    <div className="min-h-screen w-full bg-[#F8F0E5] text-[#38271C] flex flex-col md:flex-row selection:bg-[#493222] selection:text-[#FFF9F1]">
+      {/* Desktop Sidebar: visible on md: (768px) and wider */}
+      <div className="hidden md:block shrink-0">
+        <StudentDesktopSidebar
+          activeTab={activeTab}
+          onChangeTab={(tab) => {
+            handleTabChange(tab);
+          }}
+          student={student}
+          viewer={currentUser}
+          pendingAssignmentsCount={pendingAssignmentsCount}
+          showProfile={showProfile}
+          onOpenProfile={handleOpenProfile}
+          showAboutDeveloper={showAboutDeveloper}
+          onOpenAboutDeveloper={handleOpenAboutDeveloper}
+          isCR={isUserCR(currentUser)}
+          isGR={isUserGR(currentUser)}
+          assignedClass={authoritativeAssignedClass}
+          onOpenCRPanel={() => {
+            const repType = getUserRepresentativeType(currentUser);
+            setPortalMode('cr', repType);
+          }}
+          activeAssistantTask={currentActiveAttendanceTask}
+          showAttendanceAssistant={showAttendanceAssistant}
+          onOpenAttendanceAssistant={handleOpenAttendanceAssistant}
+          onOpenFirestoreDiagnostics={() => setShowFirestoreDiagnostics(true)}
+          onLogout={handleLogout}
+        />
+      </div>
 
-        {/* Desktop Sidebar: strictly visible on lg: (1024px) and wider when NOT in device frame emulation */}
-        {!isDeviceFrame && (
-          <div className="hidden lg:block shrink-0">
-            <StudentDesktopSidebar
-              activeTab={activeTab}
-              onChangeTab={(tab) => {
-                handleTabChange(tab);
-              }}
-              student={student}
-              viewer={currentUser}
-              unreadAnnouncementsCount={unreadAnnouncementsCount}
-              pendingAssignmentsCount={pendingAssignmentsCount}
-              showAllAnnouncements={showAllAnnouncements}
-              onOpenAllAnnouncements={handleOpenAllAnnouncements}
-              showCoordinationHub={showCoordinationHub}
-              onOpenCoordinationHub={() => {
-                setShowCoordinationHub(true);
-                setShowAllAnnouncements(false);
-                setShowProfile(false);
-                setShowManageQuiz(false);
-                setShowAttendanceAssistant(false);
-                setOpenedAttendanceTask(null);
-                setSelectedSubjectId(null);
-              }}
-              showProfile={showProfile}
-              onOpenProfile={handleOpenProfile}
-              isCR={isUserCR(currentUser)}
-              isGR={isUserGR(currentUser)}
-              assignedClass={authoritativeAssignedClass}
-              onOpenCRPanel={() => {
-                const repType = getUserRepresentativeType(currentUser);
-                setPortalMode('cr', repType);
-              }}
-              activeQuizTasksCount={activeQuizTasks.length}
-              showManageQuiz={showManageQuiz}
-              onOpenManageQuiz={handleOpenManageQuiz}
-              activeAssistantTask={currentActiveAttendanceTask}
-              showAttendanceAssistant={showAttendanceAssistant}
-              onOpenAttendanceAssistant={handleOpenAttendanceAssistant}
-              onLogout={handleLogout}
-            />
-          </div>
-        )}
+      {/* Content Column (Header + Main Content Area) */}
+      <div className="flex-1 flex flex-col min-w-0 w-full">
+        {/* Global App Shell Header */}
+        <Header
+          student={student}
+          viewer={currentUser}
+          onOpenProfile={() => {
+            if (showProfile) {
+              handleTabChange(activeTab);
+            } else {
+              handleOpenProfile();
+            }
+          }}
+          onOpenDrawer={() => setIsDrawerOpen(true)}
+          isCR={isUserCR(currentUser)}
+          isGR={isUserGR(currentUser)}
+          assignedClass={authoritativeAssignedClass}
+          onOpenCRPanel={() => setPortalMode('cr', getUserRepresentativeType(currentUser))}
+          activeSectionTitle={activeSectionTitle}
+        />
 
-        {/* Content Column (Header + Main Content Area) */}
-        <div className={`flex-1 flex flex-col min-w-0 ${!isDeviceFrame ? 'w-full max-w-2xl lg:max-w-none mx-auto' : ''}`}>
-          {/* Global App Shell Header */}
-          <Header
-            student={student}
-            viewer={currentUser}
-            onOpenProfile={() => {
-              if (showProfile) {
-                handleTabChange(activeTab);
-              } else {
-                handleOpenProfile();
-              }
+        {/* Offline Campus Connectivity Banner (renders only while offline) */}
+        <OfflineBanner
+          isOnline={isOnline}
+          lastSyncedAt={scheduleCachedAt || null}
+        />
+
+        {/* One-Tap Phone & Browser Push Permission Banner (shown until permission granted) */}
+        <PushPermissionBanner
+          uid={studentAckUid}
+          email={currentUser?.email || student.email}
+          role={
+            isUserGR(currentUser) && !isUserCR(currentUser)
+              ? 'gr'
+              : isUserCR(currentUser)
+                ? 'cr'
+                : 'student'
+          }
+          roles={
+            currentUser?.roles ||
+            (isUserGR(currentUser) && !isUserCR(currentUser)
+              ? ['student', 'gr']
+              : isUserCR(currentUser)
+                ? ['student', 'cr']
+                : ['student'])
+          }
+          gender={normalizeStudentGender(currentUser?.gender, 'male')}
+          isCR={isUserCR(currentUser)}
+          isGR={isUserGR(currentUser)}
+          classId={activeEnrollment?.classId || currentUser?.classId || null}
+          sectionId={activeEnrollment?.sectionId || currentUser?.sectionId || null}
+          assignedClass={authoritativeAssignedClass || null}
+          className="mx-4 mt-3 md:mx-6 md:mt-4 lg:mx-8"
+        />
+
+        {/* Main Content Area with Instant Non-Blocking Transitions */}
+        <main className="relative min-h-[calc(100vh-120px)] overflow-x-hidden p-4 pb-28 md:p-6 md:pb-10 lg:p-8 lg:pb-12 w-full flex-1">
+          <motion.div
+            key={
+              showAttendanceAssistant
+                ? 'attendance-assistant'
+                : showAboutDeveloper
+                ? 'about-developer'
+                : showProfile
+                ? 'profile'
+                : selectedSubjectId
+                ? `subject-${selectedSubjectId}`
+                : activeTab
+            }
+            initial={{ opacity: 0.92, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{
+              duration: 0.14,
+              ease: [0.22, 1, 0.36, 1],
             }}
-            onOpenDrawer={() => setIsDrawerOpen(true)}
-            isDeviceFrame={isDeviceFrame}
-            onToggleDeviceFrame={() => setIsDeviceFrame(!isDeviceFrame)}
-            isCR={isUserCR(currentUser)}
-            isGR={isUserGR(currentUser)}
-            assignedClass={authoritativeAssignedClass}
-            onOpenCRPanel={() => setPortalMode('cr', getUserRepresentativeType(currentUser))}
-            activeSectionTitle={activeSectionTitle}
-          />
-
-          {/* Offline Campus Connectivity Banner (renders only while offline) */}
-          <OfflineBanner
-            isOnline={isOnline}
-            lastSyncedAt={Math.max(scheduleCachedAt || 0, announcementsCachedAt || 0) || null}
-          />
-
-          {/* One-Tap Phone & Browser Push Permission Banner (shown until permission granted) */}
-          <PushPermissionBanner
-            uid={studentAckUid}
-            email={currentUser?.email || student.email}
-            role={
-              isUserGR(currentUser) && !isUserCR(currentUser)
-                ? 'gr'
-                : isUserCR(currentUser)
-                  ? 'cr'
-                  : 'student'
-            }
-            roles={
-              currentUser?.roles ||
-              (isUserGR(currentUser) && !isUserCR(currentUser)
-                ? ['student', 'gr']
-                : isUserCR(currentUser)
-                  ? ['student', 'cr']
-                  : ['student'])
-            }
-            gender={normalizeStudentGender(currentUser?.gender, 'male')}
-            isCR={isUserCR(currentUser)}
-            isGR={isUserGR(currentUser)}
-            classId={activeEnrollment?.classId || currentUser?.classId || null}
-            sectionId={activeEnrollment?.sectionId || currentUser?.sectionId || null}
-            assignedClass={authoritativeAssignedClass || null}
-            className="mx-4 mt-3 lg:mx-8 lg:mt-4"
-          />
-
-          {/* Main Content Area with Smooth Page Transitions */}
-          <main className={`relative min-h-[calc(100vh-120px)] overflow-x-hidden ${
-            isDeviceFrame
-              ? 'p-4 pb-28'
-              : 'p-4 pb-28 lg:p-8 lg:pb-12 max-w-7xl mx-auto w-full flex-1'
-          }`}>
-          <AnimatePresence mode="wait" initial={false}>
-            <motion.div
-              key={
-                showAttendanceAssistant
-                  ? 'attendance-assistant'
-                  : showManageQuiz
-                  ? 'manage-quiz'
-                  : showAllAnnouncements
-                  ? 'all-announcements'
-                  : showCoordinationHub
-                  ? 'coordination-hub'
-                  : showProfile
-                  ? 'profile'
-                  : selectedSubjectId
-                  ? `subject-${selectedSubjectId}`
-                  : activeTab
-              }
-              initial={{ opacity: 0, y: 10, scale: 0.99 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -8, scale: 0.99 }}
-              transition={{
-                duration: 0.2,
-                ease: [0.22, 1, 0.36, 1],
-              }}
-            >
-              <Suspense fallback={<PortalLoadingFallback label="Loading view..." />}>
+          >
+            <Suspense fallback={<PortalLoadingFallback label="Loading view..." />}>
               {showAttendanceAssistant && (currentActiveAttendanceTask || openedAttendanceTask) ? (
                 <StudentAttendanceAssistantView
                   currentUser={currentUser}
@@ -2538,54 +3644,12 @@ export default function App() {
                     setShowAttendanceAssistant(false);
                     setOpenedAttendanceTask(null);
                   }}
-                  onTaskCompleted={refreshActiveAttendanceTasksFromServer}
+                  onTaskCompleted={() => refreshActiveAttendanceTasksFromServer(true)}
                 />
-              ) : showManageQuiz ? (
-                <StudentQuizTaskScreen
-                  activeTasks={activeQuizTasks}
-                  onBack={() => setShowManageQuiz(false)}
-                  onTasksChanged={refreshActiveQuizTasksFromServer}
-                />
-              ) : showAllAnnouncements ? (
-                <AllAnnouncementsScreen
-                  announcements={scopedAnnouncements}
-                  acknowledgedIds={acknowledgedAnnouncementIds}
-                  onAcknowledge={handleAcknowledgeAnnouncement}
-                  onBack={() => handleTabChange(activeTab)}
-                  studentSectionLabel={authoritativeAssignedClass || undefined}
-                />
-              ) : showCoordinationHub ? (
-                <CoordinationHubView
-                  userRole={isUserRepresentative(currentUser) ? 'cr' : 'student'}
-                  currentUser={currentUser}
-                  student={student}
-                  assignedSubjects={curriculumSubjects.map((s) => ({
-                    id: s.id,
-                    name: s.name,
-                    code: s.code,
-                    creditHours: Number(s.creditHours) || 3,
-                    assignedTeacher: s.teacher || null,
-                    teacherEmail: s.teacherEmail || '',
-                    status: (s.teacher ? 'Assigned' : 'Unassigned') as 'Assigned' | 'Unassigned',
-                    assignedClass: `${student.program || 'BSCS'} ${student.section || '3A'}`,
-                    description: s.fullName || s.name,
-                    isActive: true,
-                  }))}
-                  todaySchedule={todaySchedule}
-                  nextClass={nextClass}
-                  onBack={() => {
-                    setShowCoordinationHub(false);
-                  }}
-                  onNavigateToTab={(tab, itemId) => {
-                    setShowCoordinationHub(false);
-                    if (tab === 'assignments' && itemId) {
-                      const found = assignments.find((a) => a.id === itemId);
-                      if (found) setActiveAssignment(found);
-                    }
-                    if (['home', 'schedule', 'classes', 'assignments', 'progress'].includes(tab)) {
-                      handleTabChange(tab as TabType);
-                    }
-                  }}
+              ) : showAboutDeveloper ? (
+                <DeveloperProfileView
+                  onBack={() => handleTabChange('home')}
+                  backLabel="Back to Student Portal"
                 />
               ) : showProfile ? (
                 <ProfileScreen
@@ -2597,6 +3661,8 @@ export default function App() {
                   isGR={isUserGR(currentUser)}
                   assignedClass={currentUser?.assignedClass}
                   onOpenCRPanel={() => setPortalMode('cr', getUserRepresentativeType(currentUser))}
+                  isOffline={!isOnline}
+                  offlineCacheVersion={offlineCacheVersion}
                 />
               ) : (
                 <>
@@ -2607,7 +3673,6 @@ export default function App() {
                       todaySchedule={todaySchedule}
                       recentDocuments={documents}
                       dueSoonAssignments={dueSoonAssignments}
-                      notices={notices}
                       onChangeTab={handleTabChange}
                       onOpenDocument={(doc) => setPreviewDocument(doc)}
                       onOpenAssignment={(asg) => setActiveAssignment(asg)}
@@ -2624,9 +3689,8 @@ export default function App() {
                       onOpenCRPanel={() => setPortalMode('cr', getUserRepresentativeType(currentUser))}
                       totalSubjectsCount={curriculumSubjects.length}
                       liveScheduleState={liveScheduleState}
+                      onLiveBoundaryCrossed={refreshLiveScheduleState}
                       isOffline={!isOnline}
-                      announcementsCachedAt={announcementsCachedAt}
-                      onOpenAllAnnouncements={handleOpenAllAnnouncements}
                     />
                   )}
 
@@ -2640,6 +3704,14 @@ export default function App() {
                       liveScheduleState={liveScheduleState}
                       isOffline={!isOnline}
                       scheduleCachedAt={scheduleCachedAt}
+                      onCheckLatestSchedule={() => {
+                        void triggerScheduleCheck('manual');
+                      }}
+                      isCheckingSchedule={scheduleSync.isChecking}
+                      scheduleSyncStatus={scheduleSync.status}
+                      scheduleSyncMessage={scheduleSync.message}
+                      scheduleSyncError={scheduleSync.error}
+                      scheduleLastCheckedAt={scheduleSync.lastCheckedAt}
                     />
                   )}
 
@@ -2652,11 +3724,43 @@ export default function App() {
                       }))}
                       documents={documents}
                       assignments={assignments}
-                      notices={notices}
                       selectedSubjectId={selectedSubjectId}
                       onSelectSubject={(id) => setSelectedSubjectId(id)}
                       onOpenDocument={(doc) => setPreviewDocument(doc)}
                       onOpenAssignment={(asg) => setActiveAssignment(asg)}
+                      isOffline={!isOnline}
+                      onRefreshDocuments={() => {
+                        void triggerDocumentsFetch({ mode: 'manual' });
+                      }}
+                      isRefreshingDocuments={documentsSync.isRefreshing}
+                      documentsSyncStatus={documentsSync.status}
+                      documentsSyncMessage={documentsSync.message}
+                      documentsSyncError={documentsSync.error}
+                      documentsLastRefreshedAt={documentsSync.lastRefreshedAt}
+                      hasMoreDocuments={documentsSync.hasMore}
+                      isLoadingMoreDocuments={documentsSync.isLoadingMore}
+                      onLoadMoreDocuments={
+                        documentsSync.nextCursor
+                          ? () => {
+                              void triggerDocumentsFetch({
+                                mode: 'manual',
+                                append: true,
+                                cursor: documentsSync.nextCursor,
+                              });
+                            }
+                          : undefined
+                      }
+                      onRefreshAssignments={() => {
+                        void triggerAssignmentsFetch({ mode: 'manual' });
+                      }}
+                      isRefreshingAssignments={assignmentsSync.isRefreshing}
+                      assignmentsSyncStatus={assignmentsSync.status}
+                      assignmentsSyncMessage={assignmentsSync.message}
+                      assignmentsSyncError={assignmentsSync.error}
+                      assignmentsLastRefreshedAt={assignmentsSync.lastRefreshedAt}
+                      offlineNoteDocIds={offlineNoteDocIds}
+                      savingOfflineDocId={savingOfflineDocId}
+                      onToggleSaveNoteOffline={handleToggleSaveNoteOffline}
                     />
                   )}
 
@@ -2669,6 +3773,28 @@ export default function App() {
                         totalAssignments: assignments.filter((a) => a.subjectId === s.id || a.subjectName?.toLowerCase() === s.name.toLowerCase()).length,
                       }))}
                       onOpenAssignment={(asg) => setActiveAssignment(asg)}
+                      isOffline={!isOnline}
+                      onRefreshAssignments={() => {
+                        void triggerAssignmentsFetch({ mode: 'manual' });
+                      }}
+                      isRefreshingAssignments={assignmentsSync.isRefreshing}
+                      assignmentsSyncStatus={assignmentsSync.status}
+                      assignmentsSyncMessage={assignmentsSync.message}
+                      assignmentsSyncError={assignmentsSync.error}
+                      assignmentsLastRefreshedAt={assignmentsSync.lastRefreshedAt}
+                      hasMoreAssignments={assignmentsSync.hasMore}
+                      isLoadingMoreAssignments={assignmentsSync.isLoadingMore}
+                      onLoadMoreAssignments={
+                        assignmentsSync.nextCursor
+                          ? () => {
+                              void triggerAssignmentsFetch({
+                                mode: 'manual',
+                                append: true,
+                                cursor: assignmentsSync.nextCursor,
+                              });
+                            }
+                          : undefined
+                      }
                     />
                   )}
 
@@ -2681,19 +3807,17 @@ export default function App() {
                   )}
                 </>
               )}
-              </Suspense>
-            </motion.div>
-          </AnimatePresence>
+            </Suspense>
+          </motion.div>
         </main>
       </div>
 
-        {/* Docked Mobile Bottom Navigation */}
-        <BottomNav
-          activeTab={activeTab}
-          onChangeTab={handleTabChange}
-          pendingAssignmentsCount={pendingAssignmentsCount}
-          isDeviceFrame={isDeviceFrame}
-        />
+      {/* Docked Mobile Bottom Navigation */}
+      <BottomNav
+        activeTab={activeTab}
+        onChangeTab={handleTabChange}
+        pendingAssignmentsCount={pendingAssignmentsCount}
+      />
 
         {/* Side Drawer Menu */}
         <SideDrawer
@@ -2703,21 +3827,12 @@ export default function App() {
           onChangeTab={handleTabChange}
           student={student}
           viewer={currentUser}
-          unreadAnnouncementsCount={unreadAnnouncementsCount}
           pendingAssignmentsCount={pendingAssignmentsCount}
-          onOpenAllAnnouncements={() => {
-            handleOpenAllAnnouncements();
-          }}
-          onOpenCoordinationHub={() => {
-            setShowCoordinationHub(true);
-            setShowAllAnnouncements(false);
-            setShowProfile(false);
-          }}
           onOpenProfile={() => {
             handleOpenProfile();
           }}
-          onOpenSettings={() => {
-            handleOpenProfile();
+          onOpenAboutDeveloper={() => {
+            handleOpenAboutDeveloper();
           }}
           onOpenHelp={() => {
             handleOpenProfile();
@@ -2730,11 +3845,6 @@ export default function App() {
             setIsDrawerOpen(false);
             setPortalMode('cr', getUserRepresentativeType(currentUser));
           }}
-          activeQuizTasksCount={activeQuizTasks.length}
-          onOpenManageQuiz={() => {
-            setIsDrawerOpen(false);
-            handleOpenManageQuiz();
-          }}
           activeAssistantTask={currentActiveAttendanceTask}
           onOpenAttendanceAssistant={() => {
             setIsDrawerOpen(false);
@@ -2746,62 +3856,84 @@ export default function App() {
         <DocumentPreviewModal
           document={previewDocument}
           onClose={() => setPreviewDocument(null)}
+          studentUid={effectiveStudentUid}
+          isOffline={!isOnline}
+          onOfflineCacheChange={() => setOfflineCacheVersion((v) => v + 1)}
         />
 
         <AssignmentDetailModal
           assignment={activeAssignment}
           onClose={() => setActiveAssignment(null)}
+          studentUid={effectiveStudentUid}
+          isOffline={!isOnline}
+          onOfflineCacheChange={() => setOfflineCacheVersion((v) => v + 1)}
           onSubmitWork={handleSubmitAssignmentWork}
         />
 
-        <CRAccessGrantedModal
-          isOpen={
-            showCRAccessModal &&
-            isUserRepresentative(currentUser) &&
-            (currentUser?.crStatus === 'active' || currentUser?.grStatus === 'active') &&
-            currentUser?.role !== 'teacher' &&
-            !isRevokedTeacher
-          }
-          representativeRole={getUserRepresentativeType(currentUser) || 'cr'}
-          assignedClass={authoritativeAssignedClass}
-          classNameLabel={authoritativeClassName}
-          sectionNameLabel={authoritativeSectionName}
-          onOpenCRPanel={() => {
-            const repType = getUserRepresentativeType(currentUser) || 'cr';
-            setShowCRAccessModal(false);
-            if (currentUser?.email) {
-              if (repType === 'gr') {
-                markGRAccessAcknowledged(currentUser.email, currentUser.uid);
-                setCurrentUser((prev) => (prev ? { ...prev, grAcknowledged: true } : null));
-              } else {
-                markCRAccessAcknowledged(currentUser.email, currentUser.uid);
-                setCurrentUser((prev) => (prev ? { ...prev, crAcknowledged: true } : null));
-              }
-            }
-            setPortalMode('cr', repType);
-          }}
-          onContinueStudentPortal={() => {
-            const repType = getUserRepresentativeType(currentUser) || 'cr';
-            setShowCRAccessModal(false);
-            if (currentUser?.email) {
-              if (repType === 'gr') {
-                markGRAccessAcknowledged(currentUser.email, currentUser.uid);
-                setCurrentUser((prev) => (prev ? { ...prev, grAcknowledged: true } : null));
-              } else {
-                markCRAccessAcknowledged(currentUser.email, currentUser.uid);
-                setCurrentUser((prev) => (prev ? { ...prev, crAcknowledged: true } : null));
-              }
-            }
-          }}
-        />
+        {showCRAccessModal &&
+          isUserRepresentative(currentUser) &&
+          (currentUser?.crStatus === 'active' || currentUser?.grStatus === 'active') &&
+          currentUser?.role !== 'teacher' &&
+          !isRevokedTeacher && (
+          <Suspense fallback={null}>
+            <CRAccessGrantedModal
+              isOpen={true}
+              representativeRole={getUserRepresentativeType(currentUser) || 'cr'}
+              assignedClass={authoritativeAssignedClass}
+              classNameLabel={authoritativeClassName}
+              sectionNameLabel={authoritativeSectionName}
+              onOpenCRPanel={() => {
+                const repType = getUserRepresentativeType(currentUser) || 'cr';
+                setShowCRAccessModal(false);
+                if (currentUser?.email) {
+                  if (repType === 'gr') {
+                    markGRAccessAcknowledged(currentUser.email, currentUser.uid);
+                    setCurrentUser((prev) => (prev ? { ...prev, grAcknowledged: true } : null));
+                  } else {
+                    markCRAccessAcknowledged(currentUser.email, currentUser.uid);
+                    setCurrentUser((prev) => (prev ? { ...prev, crAcknowledged: true } : null));
+                  }
+                }
+                setPortalMode('cr', repType);
+              }}
+              onContinueStudentPortal={() => {
+                const repType = getUserRepresentativeType(currentUser) || 'cr';
+                setShowCRAccessModal(false);
+                if (currentUser?.email) {
+                  if (repType === 'gr') {
+                    markGRAccessAcknowledged(currentUser.email, currentUser.uid);
+                    setCurrentUser((prev) => (prev ? { ...prev, grAcknowledged: true } : null));
+                  } else {
+                    markCRAccessAcknowledged(currentUser.email, currentUser.uid);
+                    setCurrentUser((prev) => (prev ? { ...prev, crAcknowledged: true } : null));
+                  }
+                }
+              }}
+            />
+          </Suspense>
+        )}
 
-        {/* Mandatory 7-Second Read-Gate Live Announcement Popup */}
-        <AnnouncementReadGateModal
-          announcements={pendingStudentPopupAnnouncements}
-          onAcknowledge={handleAcknowledgeAnnouncement}
-        />
-      </div>
+        {/* Read-only Current Session Firestore Client Diagnostics Panel */}
+        {showFirestoreDiagnostics && (
+          <Suspense fallback={null}>
+            <FirestoreClientDiagnosticsModal
+              isOpen={showFirestoreDiagnostics}
+              onClose={() => setShowFirestoreDiagnostics(false)}
+              portalLabel="Student Portal"
+            />
+          </Suspense>
+        )}
+        <ProfileImageToastHost />
     </div>
     </TeacherIdentityProvider>
+  );
+}
+
+export default function App() {
+  return (
+    <>
+      <AppUpdateBanner />
+      <AppContent />
+    </>
   );
 }

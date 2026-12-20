@@ -3,6 +3,7 @@ import {
   FileText,
   Upload,
   Download,
+  Eye,
   Search,
   CheckCircle2,
   X,
@@ -10,11 +11,19 @@ import {
   AlertCircle,
   Plus,
   Lock,
+  RefreshCw,
 } from 'lucide-react';
 import { SubjectConfig, AdminUser } from '../../data/adminData';
 import { DocumentItem } from '../../data/portalData';
 import { uploadTeacherDocument } from '../../lib/teacherService';
 import { formatTeacherClassSectionBadge } from '../../lib/multiSubjectTeachingPolicy';
+import {
+  MAX_DOCUMENT_UPLOAD_BYTES,
+  classifyDocumentFormat,
+  isBlockedExecutableFile,
+} from '../../lib/documentFiles';
+import { downloadDocumentFile } from '../../lib/documentParsers';
+import { DocumentPreviewModal } from '../common/DocumentPreviewModal';
 
 interface TeacherDocumentsViewProps {
   selectedSubject: SubjectConfig;
@@ -23,6 +32,7 @@ interface TeacherDocumentsViewProps {
   isOpenUploadModal: boolean;
   onCloseUploadModal: () => void;
   onOpenUploadModal: () => void;
+  onRefreshDocuments?: () => void;
 }
 
 export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
@@ -32,9 +42,14 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
   isOpenUploadModal,
   onCloseUploadModal,
   onOpenUploadModal,
+  onRefreshDocuments,
 }) => {
   const [activeCategory, setActiveCategory] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [previewDoc, setPreviewDoc] = useState<DocumentItem | null>(null);
+  const [downloadingDocId, setDownloadingDocId] = useState<string | null>(null);
+  const [viewError, setViewError] = useState<string>('');
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
 
   // Upload Modal Form state
   const [docTitle, setDocTitle] = useState('');
@@ -76,9 +91,16 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
   const applySelectedFile = (file: File | null | undefined) => {
     setModalError('');
     if (!file) return;
-    // Max file size 100MB for Cloudinary asset upload
-    if (file.size > 100 * 1024 * 1024) {
-      setModalError('File size exceeds 100MB limit. Please select a smaller document.');
+    if (file.size === 0) {
+      setModalError('The selected file appears to be empty (0 bytes).');
+      return;
+    }
+    if (isBlockedExecutableFile(file.name)) {
+      setModalError('Executable or installer files are blocked for security. Please choose a document, presentation, spreadsheet, code, media, or archive file.');
+      return;
+    }
+    if (file.size > MAX_DOCUMENT_UPLOAD_BYTES) {
+      setModalError('File size exceeds the 15 MB upload limit. Please select a smaller document.');
       return;
     }
     setSelectedFile(file);
@@ -173,14 +195,32 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={onOpenUploadModal}
-            className="px-4 py-2.5 bg-[#493222] hover:bg-[#38271C] active:scale-95 text-[#FFF9F1] text-xs font-bold rounded-xl shadow-xs transition-colors flex items-center gap-2 cursor-pointer shrink-0 self-start sm:self-auto"
-          >
-            <Upload className="w-4 h-4 text-amber-300" />
-            <span>+ Upload New Document</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
+            {onRefreshDocuments && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsRefreshing(true);
+                  onRefreshDocuments();
+                  setTimeout(() => setIsRefreshing(false), 600);
+                }}
+                aria-label="Refresh course documents"
+                title="Refresh course documents"
+                className="px-3 py-2.5 bg-white hover:bg-[#EFE3D3] text-[#493222] text-xs font-bold rounded-xl border border-[#D8C7B4] transition-colors flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenUploadModal}
+              className="px-4 py-2.5 bg-[#493222] hover:bg-[#38271C] active:scale-95 text-[#FFF9F1] text-xs font-bold rounded-xl shadow-xs transition-colors flex items-center gap-2 cursor-pointer"
+            >
+              <Upload className="w-4 h-4 text-amber-300" />
+              <span>+ Upload New Document</span>
+            </button>
+          </div>
         </div>
 
         {/* Category Pills & Search */}
@@ -212,46 +252,100 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search documents by title or file name..."
-              className="w-full pl-10 pr-4 py-2 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
+              className="w-full pl-10 pr-16 py-2 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[#806A56] hover:text-[#38271C] cursor-pointer"
+              >
+                Clear
+              </button>
+            )}
           </div>
         </div>
       </div>
 
-      {/* 2. Documents List */}
-      {filteredDocs.length === 0 ? (
-        <div className="p-8 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl text-center space-y-2">
-          <FileText className="w-10 h-10 text-[#806A56] mx-auto opacity-40" />
-          <h3 className="text-sm font-bold text-[#38271C]">No Documents Uploaded</h3>
-          <p className="text-xs text-[#806A56]">
-            {searchQuery
-              ? `No document matching "${searchQuery}" was found.`
-              : `No ${activeCategory !== 'All' ? activeCategory : ''} files published yet for ${selectedSubject.name}.`}
-          </p>
+      {viewError && (
+        <div className="p-3 bg-[#FDE8E4] border border-[#F5C2B8] text-[#C84B31] text-xs rounded-2xl flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{viewError}</span>
+          </div>
           <button
             type="button"
-            onClick={onOpenUploadModal}
-            className="mt-2 px-4 py-2 bg-[#493222] text-[#FFF9F1] text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer active:scale-95"
+            onClick={() => setViewError('')}
+            className="text-xs font-bold underline cursor-pointer shrink-0"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Upload First Document</span>
+            Dismiss
           </button>
         </div>
+      )}
+
+      {/* 2. Documents List */}
+      {filteredDocs.length === 0 ? (
+        <div className="p-8 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl text-center space-y-2.5">
+          <FileText className="w-10 h-10 text-[#806A56] mx-auto opacity-40" />
+          <h3 className="text-sm font-bold text-[#38271C]">
+            {documents.length === 0
+              ? 'No Documents Uploaded'
+              : searchQuery.trim()
+              ? 'No Matching Documents Found'
+              : `No ${activeCategory} Documents Yet`}
+          </h3>
+          <p className="text-xs text-[#806A56] max-w-md mx-auto">
+            {documents.length === 0
+              ? `No course materials have been uploaded yet for ${selectedSubject.name}.`
+              : searchQuery.trim() && activeCategory !== 'All'
+              ? `No ${activeCategory.toLowerCase()} documents matching "${searchQuery.trim()}" were found.`
+              : searchQuery.trim()
+              ? `No document matching "${searchQuery.trim()}" was found across ${documents.length} uploaded ${documents.length === 1 ? 'file' : 'files'}.`
+              : `No documents are categorized under "${activeCategory}" for ${selectedSubject.name}.`}
+          </p>
+          {documents.length === 0 ? (
+            <button
+              type="button"
+              onClick={onOpenUploadModal}
+              className="mt-2 px-4 py-2 bg-[#493222] text-[#FFF9F1] text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer active:scale-95"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Upload First Document</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setActiveCategory('All');
+              }}
+              className="mt-2 px-4 py-2 bg-white hover:bg-[#EFE3D3] border border-[#D8C7B4] text-[#493222] text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <span>Reset Search &amp; Filter</span>
+            </button>
+          )}
+        </div>
       ) : (
-        <div className="space-y-2.5">
-          {filteredDocs.map((doc) => (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+          {filteredDocs.map((doc) => {
+            const formatInfo = classifyDocumentFormat(doc);
+            const isDownloadingThis = downloadingDocId === doc.id;
+            return (
             <div
               key={doc.id}
-              className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] hover:border-[#D8C7B4] rounded-2xl flex items-center justify-between gap-3 shadow-2xs transition-colors"
+              onClick={() => setPreviewDoc(doc)}
+              className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] hover:border-[#493222] rounded-2xl flex items-center justify-between gap-3 shadow-2xs transition-colors cursor-pointer group"
             >
               <div className="flex items-center gap-3.5 min-w-0">
-                <div className="w-10 h-10 rounded-2xl bg-[#EFE3D3] text-[#493222] flex items-center justify-center font-bold text-xs shrink-0 border border-[#D8C7B4]">
-                  {doc.fileType?.toUpperCase() || 'PDF'}
+                <div
+                  className={`w-11 h-11 rounded-2xl flex items-center justify-center font-extrabold text-[10px] tracking-tight shrink-0 border px-1 ${formatInfo.badgeClasses}`}
+                >
+                  {formatInfo.badgeLabel}
                 </div>
 
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <h3 className="font-bold text-xs sm:text-sm text-[#38271C] truncate">
+                    <h3 className="font-bold text-xs sm:text-sm text-[#38271C] truncate group-hover:text-[#493222]">
                       {doc.title}
                     </h3>
                     {doc.category && (
@@ -261,28 +355,57 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 text-[11px] text-[#806A56] mt-0.5 flex-wrap">
-                    <span>Uploaded: {doc.uploadDate || doc.date || 'Recent'}</span>
+                  <div className="flex items-center gap-1.5 text-[11px] text-[#806A56] mt-0.5 flex-wrap">
+                    <span>{formatInfo.categoryLabel}</span>
                     {doc.fileSize && <span>· {doc.fileSize}</span>}
-                    {doc.uploadedBy && <span>· By {doc.uploadedBy}</span>}
+                    <span>· {doc.uploadDate || doc.date || 'Recent'}</span>
                   </div>
                 </div>
               </div>
 
               {doc.fileUrl && (
-                <a
-                  href={doc.fileUrl}
-                  download={doc.fileName || doc.title}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="p-2 bg-white border border-[#E6D8C7] hover:bg-[#F8F0E5] text-[#493222] rounded-xl transition-colors cursor-pointer shrink-0"
-                  title="Download Document"
-                >
-                  <Download className="w-4 h-4" />
-                </a>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPreviewDoc(doc);
+                    }}
+                    className="p-2 bg-white border border-[#E6D8C7] hover:bg-[#F8F0E5] text-[#493222] rounded-xl transition-colors cursor-pointer"
+                    title="Preview Document"
+                    aria-label="Preview Document"
+                  >
+                    <Eye className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isDownloadingThis}
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      setViewError('');
+                      setDownloadingDocId(doc.id);
+                      const res = await downloadDocumentFile({
+                        fileUrl: doc.fileUrl,
+                        fileName: doc.fileName,
+                        fileType: doc.fileExtension || doc.fileType,
+                        title: doc.title,
+                      });
+                      setDownloadingDocId(null);
+                      if (!res.ok && res.error) {
+                        setViewError(res.error);
+                      }
+                    }}
+                    className="p-2 bg-white border border-[#E6D8C7] hover:bg-[#F8F0E5] text-[#493222] rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+                    title="Download Document"
+                    aria-label="Download Document"
+                  >
+                    <Download className="w-4 h-4" />
+                  </button>
+                </div>
               )}
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -380,7 +503,7 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
 
               <div>
                 <label className="block text-xs font-bold text-[#38271C] mb-1">
-                  Select File (PDF, PPT, Word, Images - Up to 100MB)
+                  Select Document or Study File (Up to 15 MB)
                 </label>
                 <label
                   htmlFor="teacher-doc-upload"
@@ -391,18 +514,17 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
                   <input
                     type="file"
                     id="teacher-doc-upload"
-                    accept=".pdf,.ppt,.pptx,.doc,.docx,.png,.jpg,.jpeg"
                     onChange={handleFileChange}
                     className="hidden"
                   />
                   <File className="w-8 h-8 text-[#493222]" />
                   <span className="text-xs font-bold text-[#493222] break-all">
-                    {selectedFile ? selectedFile.name : 'Click or drop file here to upload'}
+                    {selectedFile ? selectedFile.name : 'Click or drop any document here to upload'}
                   </span>
                   <span className="text-[10px] text-[#806A56]">
                     {selectedFile
                       ? `${(selectedFile.size / 1024).toFixed(0)} KB`
-                      : 'PDF, PPT, DOC, Images up to 100MB'}
+                      : 'PDF, PPTX, DOCX, XLSX, CSV, TXT, Code, Images, Audio, Video, or ZIP up to 15 MB'}
                   </span>
                 </label>
               </div>
@@ -427,6 +549,11 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
           </div>
         </div>
       )}
+
+      <DocumentPreviewModal
+        document={previewDoc}
+        onClose={() => setPreviewDoc(null)}
+      />
     </div>
   );
 };

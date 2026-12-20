@@ -42,13 +42,15 @@ import {
   normalizeAcademicKey,
 } from '../../lib/academicStructurePolicy';
 import { formatTeacherClassSectionBadge } from '../../lib/multiSubjectTeachingPolicy';
+import { computeSectionRepresentativeCoverage } from '../../lib/smartAttendancePolicy';
 import { UserAvatar } from '../common/UserAvatar';
 
 interface CRAssignmentsViewProps {
   users: AdminUser[];
   viewer?: AdminUser;
   adminEmail?: string;
-  representativeMode?: RepresentativeRoleType;
+  representativeMode?: 'unified' | RepresentativeRoleType;
+  initialRepresentativeTab?: 'cr' | 'gr';
   onNavigateToClasses?: () => void;
   initialSelectedClass?: string | null;
 }
@@ -69,20 +71,29 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
   users,
   viewer,
   adminEmail = 'hasnainbuilds724656@gmail.com',
-  representativeMode = 'cr',
+  representativeMode = 'unified',
+  initialRepresentativeTab = 'cr',
   onNavigateToClasses,
   initialSelectedClass = null,
 }) => {
-  const isGRMode = representativeMode === 'gr';
-  const requiredGender = isGRMode ? 'female' : 'male';
-  const repShort = isGRMode ? 'GR' : 'CR';
-  const repFull = isGRMode ? 'Girl Representative' : 'Class Representative';
-  const repPlural = isGRMode ? 'GRs' : 'CRs';
-  const repFullPlural = isGRMode ? 'Girl Representatives' : 'Class Representatives';
-  const genderStudentLabel = isGRMode ? 'Female' : 'Male';
-  const genderStudentsPlural = isGRMode ? 'Female Students' : 'Male Students';
-  const genderStudentSingular = isGRMode ? 'Female Student' : 'Male Student';
-  const trackLabel = isGRMode ? 'Girls attendance' : 'Boys attendance';
+  const isUnifiedMode = representativeMode === 'unified';
+  const [activeRepTab, setActiveRepTab] = useState<'cr' | 'gr'>(() =>
+    representativeMode === 'gr' ? 'gr' : representativeMode === 'cr' ? 'cr' : initialRepresentativeTab
+  );
+
+  useEffect(() => {
+    if (representativeMode === 'gr') setActiveRepTab('gr');
+    else if (representativeMode === 'cr') setActiveRepTab('cr');
+  }, [representativeMode]);
+
+  const effectiveRepTab: 'cr' | 'gr' =
+    representativeMode === 'gr' ? 'gr' : representativeMode === 'cr' ? 'cr' : activeRepTab;
+  const isGRTab = effectiveRepTab === 'gr';
+  const repShort = isGRTab ? 'GR' : 'CR';
+  const repFull = isGRTab ? 'Girl Representative' : 'Class Representative';
+  const genderStudentLabel = isGRTab ? 'Female' : 'Male';
+  const genderStudentsPlural = isGRTab ? 'Girls' : 'Boys';
+  const trackLabel = isGRTab ? 'Girls attendance' : 'Boys attendance';
 
   const effectiveViewer: Partial<AdminUser> = viewer || { role: 'master_admin', email: adminEmail };
 
@@ -90,23 +101,28 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
   const [sections, setSections] = useState<AcademicSection[]>([]);
   const [enrollments, setEnrollments] = useState<StudentEnrollment[]>([]);
 
-  // 3-Level Drill-Down Navigation: Class -> Section -> Section Students & CR Governance
+  // 3-Level Drill-Down Navigation: Class -> Section -> Section Students & Dual CR/GR Governance
   const [selectedClassId, setSelectedClassId] = useState<string | null>(null);
   const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [appliedInitialDeepLink, setAppliedInitialDeepLink] = useState<string | null>(null);
 
-  // Level 3 CR Appointment & Revocation Modals
-  const [candidateForAppoint, setCandidateForAppoint] = useState<AdminUser | null>(null);
-  const [showRevokeModal, setShowRevokeModal] = useState(false);
+  // Level 3 CR & GR Appointment & Revocation Modals
+  const [candidateForAppoint, setCandidateForAppoint] = useState<{
+    user: AdminUser;
+    role: 'cr' | 'gr';
+  } | null>(null);
+  const [revokeModalTarget, setRevokeModalTarget] = useState<'cr' | 'gr' | null>(null);
   const [revocationReason, setRevocationReason] = useState('');
   const [sectionCRRecord, setSectionCRRecord] = useState<SectionCRRecord | null>(null);
+  const [sectionGRRecord, setSectionGRRecord] = useState<SectionCRRecord | null>(null);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null
   );
-  const [lastConfirmedCRAppointment, setLastConfirmedCRAppointment] = useState<{
+  const [lastConfirmedAppointment, setLastConfirmedAppointment] = useState<{
+    role: 'cr' | 'gr';
     studentName: string;
     studentEmail: string;
     className: string;
@@ -196,7 +212,6 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
     [sections, selectedSectionId, selectedClassId]
   );
 
-  // Cleanly reset drill-down if parent class or section is removed
   useEffect(() => {
     if (selectedClassId && classes.length > 0 && !classes.some((c) => c.id === selectedClassId)) {
       setSelectedClassId(null);
@@ -214,49 +229,72 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
     }
   }, [sections, selectedSectionId]);
 
-  // Fetch authoritative CR/GR metadata (e.g. grantedAt timestamp) when entering Level 3
+  // Fetch authoritative CR & GR metadata when entering Level 3
   useEffect(() => {
     let active = true;
     if (!selectedSectionId) {
       setSectionCRRecord(null);
+      setSectionGRRecord(null);
       return;
     }
-    const fetchDetails = isGRMode
-      ? fetchSectionGRDetails(selectedSectionId).then((res) => (res.success ? res.activeGR || null : null))
-      : fetchSectionCRDetails(selectedSectionId).then((res) => (res.success ? res.activeCR || null : null));
 
-    fetchDetails
-      .then((rec) => {
-        if (!active) return;
-        setSectionCRRecord(rec);
-      })
-      .catch(() => {});
+    Promise.all([
+      fetchSectionCRDetails(selectedSectionId)
+        .then((res) => (res.success ? res.activeCR || null : null))
+        .catch(() => null),
+      fetchSectionGRDetails(selectedSectionId)
+        .then((res) => (res.success ? res.activeGR || null : null))
+        .catch(() => null),
+    ]).then(([crRec, grRec]) => {
+      if (!active) return;
+      setSectionCRRecord(crRec);
+      setSectionGRRecord(grRec);
+    });
+
     return () => {
       active = false;
     };
-  }, [selectedSectionId, isGRMode]);
+  }, [selectedSectionId]);
 
   const sectionsByClassId = useMemo(() => {
     const map = new Map<string, AcademicSection[]>();
-    sections.forEach((sec) => {
-      const list = map.get(sec.classId) || [];
-      list.push(sec);
-      map.set(sec.classId, list);
-    });
-    map.forEach((arr) => arr.sort((a, b) => a.name.localeCompare(b.name)));
+    for (const cls of classes) {
+      const clsKey = normalizeAcademicKey(cls.id);
+      const nameKey = normalizeAcademicKey(cls.name);
+      const fullKey = cls.fullName ? normalizeAcademicKey(cls.fullName) : '';
+
+      const matched = sections.filter((sec) => {
+        if (sec.classId === cls.id) return true;
+        const secClassKey = normalizeAcademicKey(sec.classId);
+        if (secClassKey && (secClassKey === clsKey || secClassKey === nameKey || (fullKey && secClassKey === fullKey))) {
+          return true;
+        }
+        if (sec.className) {
+          const secNameKey = normalizeAcademicKey(sec.className);
+          if (secNameKey === nameKey || (fullKey && secNameKey === fullKey) || secNameKey === clsKey) {
+            return true;
+          }
+        }
+        return false;
+      });
+      matched.sort((a, b) => a.name.localeCompare(b.name));
+      map.set(cls.id, matched);
+    }
     return map;
-  }, [sections]);
+  }, [classes, sections]);
 
   const activeEnrollmentByUid = useMemo(
     () => buildActiveEnrollmentByUidMap(enrollments),
     [enrollments]
   );
 
-  // Strictly scoped student list per section AND strictly filtered by gender (CR = Male only, GR = Female only)
-  const studentsBySectionId = useMemo(() => {
-    const map = new Map<string, AdminUser[]>();
+  // Strictly scoped Boys and Girls lists per section
+  const { maleStudentsBySectionId, femaleStudentsBySectionId } = useMemo(() => {
+    const maleMap = new Map<string, AdminUser[]>();
+    const femaleMap = new Map<string, AdminUser[]>();
+
     for (const sec of sections) {
-      const list = filterStudentsStrictlyForSection({
+      const scoped = filterStudentsStrictlyForSection({
         users: safeUsers,
         enrollments,
         targetSection: {
@@ -267,32 +305,43 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
           sectionLabel: sec.label,
         },
         includeSuspended: true,
-      })
-        .filter((u) => {
-          const enr = u.uid ? activeEnrollmentByUid.get(u.uid) : undefined;
-          const resolvedGender = normalizeStudentGender(u.gender ?? enr?.gender, 'male');
-          return resolvedGender === requiredGender;
-        })
-        .sort((a, b) => {
-          const rollA = a.studentId || a.name || '';
-          const rollB = b.studentId || b.name || '';
-          return rollA.localeCompare(rollB);
-        });
-      map.set(sec.id, list);
-    }
-    return map;
-  }, [sections, safeUsers, enrollments, activeEnrollmentByUid, requiredGender]);
+      }).sort((a, b) => {
+        const rollA = a.studentId || a.name || '';
+        const rollB = b.studentId || b.name || '';
+        return rollA.localeCompare(rollB);
+      });
 
-  // Resolve the single authoritative active CR or GR per section (if any)
-  const activeCRBySectionId = useMemo(() => {
+      const boys: AdminUser[] = [];
+      const girls: AdminUser[] = [];
+      for (const stu of scoped) {
+        const enr = stu.uid ? activeEnrollmentByUid.get(stu.uid) : undefined;
+        const resolvedGender = normalizeStudentGender(stu.gender ?? enr?.gender, 'male');
+        if (resolvedGender === 'female') girls.push(stu);
+        else boys.push(stu);
+      }
+
+      maleMap.set(sec.id, boys);
+      femaleMap.set(sec.id, girls);
+    }
+
+    return { maleStudentsBySectionId: maleMap, femaleStudentsBySectionId: femaleMap };
+  }, [sections, safeUsers, enrollments, activeEnrollmentByUid]);
+
+  const resolveRepMapForRole = (
+    role: 'cr' | 'gr',
+    studentMap: Map<string, AdminUser[]>
+  ): Map<string, ResolvedSectionCR> => {
+    const isGR = role === 'gr';
+    const short = isGR ? 'GR' : 'CR';
+    const isActiveRepFn = (u: AdminUser) => (isGR ? isUserGR(u) : isUserCR(u));
     const map = new Map<string, ResolvedSectionCR>();
+
     for (const sec of sections) {
-      const secStudents = studentsBySectionId.get(sec.id) || [];
-      const repEmailKey = normalizeAcademicKey(isGRMode ? sec.assignedGREmail : sec.assignedCREmail);
-      const repUid = String((isGRMode ? sec.assignedGRUid : sec.assignedCRUid) || '').trim();
-      const repNameFallback = isGRMode ? sec.assignedGRName : sec.assignedCRName;
-      const repEmailFallback = isGRMode ? sec.assignedGREmail : sec.assignedCREmail;
-      const isActiveRepFn = (u: AdminUser) => (isGRMode ? isUserGR(u) : isUserCR(u));
+      const secStudents = studentMap.get(sec.id) || [];
+      const repEmailKey = normalizeAcademicKey(isGR ? sec.assignedGREmail : sec.assignedCREmail);
+      const repUid = String((isGR ? sec.assignedGRUid : sec.assignedCRUid) || '').trim();
+      const repNameFallback = isGR ? sec.assignedGRName : sec.assignedCRName;
+      const repEmailFallback = isGR ? sec.assignedGREmail : sec.assignedCREmail;
 
       let matchedUser: AdminUser | undefined =
         secStudents.find(
@@ -319,13 +368,13 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
           avatarUrl: matchedUser.avatarUrl,
           profileImage: matchedUser.profileImage ?? null,
           assignedClass: matchedUser.assignedClass || sec.label,
-          grantedAt: isGRMode ? matchedUser.grAssignedAt : matchedUser.crAssignedAt,
+          grantedAt: isGR ? matchedUser.grAssignedAt : matchedUser.crAssignedAt,
           userRecord: matchedUser,
         });
       } else if (repUid || repNameFallback || repEmailFallback) {
         map.set(sec.id, {
           uid: repUid || String(repEmailFallback || ''),
-          name: String(repNameFallback || repEmailFallback || `Active ${repShort}`),
+          name: String(repNameFallback || repEmailFallback || `Active ${short}`),
           email: String(repEmailFallback || ''),
           assignedClass: sec.label,
           userRecord: null,
@@ -333,9 +382,40 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
       }
     }
     return map;
-  }, [sections, studentsBySectionId, safeUsers, isGRMode, repShort]);
+  };
 
-  const totalActiveCRs = activeCRBySectionId.size;
+  const activeCRBySectionId = useMemo(
+    () => resolveRepMapForRole('cr', maleStudentsBySectionId),
+    [sections, maleStudentsBySectionId, safeUsers]
+  );
+
+  const activeGRBySectionId = useMemo(
+    () => resolveRepMapForRole('gr', femaleStudentsBySectionId),
+    [sections, femaleStudentsBySectionId, safeUsers]
+  );
+
+  const coverageStats = useMemo(() => {
+    let fullCoverage = 0;
+    let missingCR = 0;
+    let missingGR = 0;
+    for (const sec of sections) {
+      const cov = computeSectionRepresentativeCoverage({
+        hasCR: activeCRBySectionId.has(sec.id),
+        hasGR: activeGRBySectionId.has(sec.id),
+      });
+      if (cov.hasFullCoverage) fullCoverage += 1;
+      if (cov.missingCR) missingCR += 1;
+      if (cov.missingGR) missingGR += 1;
+    }
+    return {
+      totalSections: sections.length,
+      fullCoverage,
+      missingCR,
+      missingGR,
+      activeCRs: activeCRBySectionId.size,
+      activeGRs: activeGRBySectionId.size,
+    };
+  }, [sections, activeCRBySectionId, activeGRBySectionId]);
 
   const filteredClasses = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -362,10 +442,17 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
     );
   }, [selectedClass, sectionsByClassId, searchTerm]);
 
-  const currentSectionStudents = useMemo(() => {
+  const currentSectionBoys = useMemo(() => {
     if (!selectedSection) return [];
-    return studentsBySectionId.get(selectedSection.id) || [];
-  }, [selectedSection, studentsBySectionId]);
+    return maleStudentsBySectionId.get(selectedSection.id) || [];
+  }, [selectedSection, maleStudentsBySectionId]);
+
+  const currentSectionGirls = useMemo(() => {
+    if (!selectedSection) return [];
+    return femaleStudentsBySectionId.get(selectedSection.id) || [];
+  }, [selectedSection, femaleStudentsBySectionId]);
+
+  const currentSectionStudents = isGRTab ? currentSectionGirls : currentSectionBoys;
 
   const filteredSectionStudents = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -398,6 +485,22 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
     return fromMap;
   }, [selectedSection, activeCRBySectionId, sectionCRRecord]);
 
+  const currentSectionActiveGR: ResolvedSectionCR | null = useMemo(() => {
+    if (!selectedSection) return null;
+    const fromMap = activeGRBySectionId.get(selectedSection.id) || null;
+    if (!fromMap) return null;
+    if (sectionGRRecord && sectionGRRecord.sectionId === selectedSection.id) {
+      return {
+        ...fromMap,
+        grantedAt: fromMap.grantedAt || sectionGRRecord.grantedAt,
+      };
+    }
+    return fromMap;
+  }, [selectedSection, activeGRBySectionId, sectionGRRecord]);
+
+  const currentTabActiveRep = isGRTab ? currentSectionActiveGR : currentSectionActiveCR;
+  const revokeModalRep = revokeModalTarget === 'gr' ? currentSectionActiveGR : currentSectionActiveCR;
+
   const showBanner = (type: 'success' | 'error', message: string) => {
     setFeedback({ type, message });
     window.setTimeout(() => {
@@ -405,18 +508,25 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
     }, 5500);
   };
 
-  const handleConfirmAppointCR = async () => {
+  const handleConfirmAppoint = async () => {
     if (!selectedSection || !candidateForAppoint) return;
-    if (currentSectionActiveCR) {
+    const targetRole = candidateForAppoint.role;
+    const targetShort = targetRole === 'gr' ? 'GR' : 'CR';
+    const targetFull = targetRole === 'gr' ? 'Girl Representative' : 'Class Representative';
+    const existingForRole = targetRole === 'gr' ? currentSectionActiveGR : currentSectionActiveCR;
+
+    if (existingForRole) {
       setFeedback({
         type: 'error',
-        message: `Revoke ${currentSectionActiveCR.name}'s ${repShort} role first before appointing another student in ${selectedSectionBadge}.`,
+        message: `Revoke ${existingForRole.name}'s ${targetShort} role first before appointing another student in ${selectedSectionBadge}.`,
       });
       setCandidateForAppoint(null);
       return;
     }
 
-    const candidateUid = String(candidateForAppoint.uid || candidateForAppoint.id || '').trim();
+    const candidateUid = String(
+      candidateForAppoint.user.uid || candidateForAppoint.user.id || ''
+    ).trim();
     if (!candidateUid) {
       showBanner('error', 'Selected student does not have a valid account UID.');
       return;
@@ -424,20 +534,23 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
 
     setIsSubmitting(true);
     try {
-      const res = isGRMode
-        ? await appointSectionGR(selectedSection.id, candidateUid)
-        : await appointSectionCR(selectedSection.id, candidateUid);
+      const res =
+        targetRole === 'gr'
+          ? await appointSectionGR(selectedSection.id, candidateUid)
+          : await appointSectionCR(selectedSection.id, candidateUid);
       if (!res.success) {
-        showBanner('error', res.error || `Failed to appoint Section ${repShort}.`);
+        showBanner('error', res.error || `Failed to appoint Section ${targetShort}.`);
         return;
       }
 
       if (res.appointment) {
-        setSectionCRRecord(res.appointment);
+        if (targetRole === 'gr') setSectionGRRecord(res.appointment);
+        else setSectionCRRecord(res.appointment);
       }
-      setLastConfirmedCRAppointment({
-        studentName: res.appointment?.name || candidateForAppoint.name,
-        studentEmail: res.appointment?.email || candidateForAppoint.email,
+      setLastConfirmedAppointment({
+        role: targetRole,
+        studentName: res.appointment?.name || candidateForAppoint.user.name,
+        studentEmail: res.appointment?.email || candidateForAppoint.user.email,
         className: res.appointment?.className || selectedClass?.name || selectedSection.className,
         sectionName: res.appointment?.sectionName || selectedSection.name,
         grantedAt: res.appointment?.grantedAt || new Date().toISOString(),
@@ -445,40 +558,45 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
       setCandidateForAppoint(null);
       showBanner(
         'success',
-        `Appointed ${candidateForAppoint.name} as ${repFull} for ${selectedSectionBadge}. Student Portal access remains intact.`
+        `Appointed ${candidateForAppoint.user.name} as ${targetFull} (${targetShort}) for ${selectedSectionBadge}. Student Portal access remains intact.`
       );
     } catch (err: any) {
-      showBanner('error', err?.message || `Error while appointing Section ${repShort}.`);
+      showBanner('error', err?.message || `Error while appointing Section ${targetShort}.`);
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleConfirmRevokeCR = async () => {
-    if (!selectedSection || !currentSectionActiveCR) return;
+  const handleConfirmRevoke = async () => {
+    if (!selectedSection || !revokeModalTarget || !revokeModalRep) return;
+    const targetRole = revokeModalTarget;
+    const targetShort = targetRole === 'gr' ? 'GR' : 'CR';
+    const targetFull = targetRole === 'gr' ? 'Girl Representative' : 'Class Representative';
 
     setIsSubmitting(true);
     try {
       const cleanReason = revocationReason.trim() || 'Revoked by Master Administrator';
-      const res = isGRMode
-        ? await revokeSectionGR(selectedSection.id, cleanReason)
-        : await revokeSectionCR(selectedSection.id, cleanReason);
+      const res =
+        targetRole === 'gr'
+          ? await revokeSectionGR(selectedSection.id, cleanReason)
+          : await revokeSectionCR(selectedSection.id, cleanReason);
       if (!res.success) {
-        showBanner('error', res.error || `Failed to revoke ${repFull} role.`);
+        showBanner('error', res.error || `Failed to revoke ${targetFull} role.`);
         return;
       }
 
-      const revokedName = currentSectionActiveCR.name;
-      setSectionCRRecord(null);
-      setLastConfirmedCRAppointment(null);
-      setShowRevokeModal(false);
+      const revokedName = revokeModalRep.name;
+      if (targetRole === 'gr') setSectionGRRecord(null);
+      else setSectionCRRecord(null);
+      setLastConfirmedAppointment(null);
+      setRevokeModalTarget(null);
       setRevocationReason('');
       showBanner(
         'success',
-        `Revoked ${repShort} privileges for ${revokedName} in ${selectedSectionBadge}. Their Student Portal access remains active.`
+        `Revoked ${targetShort} privileges for ${revokedName} in ${selectedSectionBadge}. Their Student Portal access remains active.`
       );
     } catch (err: any) {
-      showBanner('error', err?.message || `Error while revoking ${repShort} role.`);
+      showBanner('error', err?.message || `Error while revoking ${targetShort} role.`);
     } finally {
       setIsSubmitting(false);
     }
@@ -509,12 +627,12 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                   setSelectedSectionId(null);
                   setSearchTerm('');
                   setCandidateForAppoint(null);
-                  setShowRevokeModal(false);
+                  setRevokeModalTarget(null);
                 }}
                 className="inline-flex items-center gap-1 text-[#493222] hover:underline cursor-pointer whitespace-nowrap"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
-                <span>{repShort} Management</span>
+                <span>{isUnifiedMode ? 'CR & GR Management' : `${repShort} Management`}</span>
               </button>
 
               {selectedClass && (
@@ -527,7 +645,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                         setSelectedSectionId(null);
                         setSearchTerm('');
                         setCandidateForAppoint(null);
-                        setShowRevokeModal(false);
+                        setRevokeModalTarget(null);
                       }}
                       className="text-[#493222] hover:underline cursor-pointer whitespace-nowrap"
                     >
@@ -548,11 +666,13 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
             </div>
           )}
 
-          <h1 className="text-xl sm:text-2xl font-bold text-[#38271C] tracking-tight">
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-[#38271C] tracking-tight">
             {selectedSection
-              ? `${selectedSectionBadge} — ${repFull}`
+              ? `${selectedSectionBadge} — ${isUnifiedMode ? 'CR & GR Representatives' : repFull}`
               : selectedClass
               ? `${selectedClass.name} — Select Section`
+              : isUnifiedMode
+              ? 'CR & GR Representative Management'
               : `${repFull} (${repShort}) Management`}
           </h1>
 
@@ -563,21 +683,26 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                 <span className="font-semibold text-[#38271C]">{selectedSectionBadge}</span>
                 <span className="mx-1.5" aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums font-semibold text-[#38271C]">
-                  {currentSectionStudents.length}
+                  {currentSectionBoys.length}
                 </span>{' '}
-                Registered {currentSectionStudents.length === 1 ? genderStudentSingular : genderStudentsPlural}
+                Boys (CR)
                 <span className="mx-1.5" aria-hidden="true">·</span>
-                One active {repShort} permitted per section ({genderStudentLabel} students only)
+                <span className="font-mono tabular-nums font-semibold text-[#38271C]">
+                  {currentSectionGirls.length}
+                </span>{' '}
+                Girls (GR)
+                <span className="mx-1.5" aria-hidden="true">·</span>
+                1 CR (Boys) + 1 GR (Girls) per section
               </>
             ) : selectedClass ? (
               <>
                 Select a section inside{' '}
-                <span className="font-semibold text-[#38271C]">{selectedClass.name}</span> to view
-                its enrolled {genderStudentLabel.toLowerCase()} students and appoint or revoke a {repFull}.
+                <span className="font-semibold text-[#38271C]">{selectedClass.name}</span> to
+                assign or review both its Boys CR and Girls GR.
               </>
             ) : (
               <>
-                Select a class to inspect its sections and appoint verified section {repFullPlural} ({genderStudentLabel} students only)
+                Assign one Boys Class Representative (CR) and one Girls Representative (GR) for every section
                 <span className="mx-1.5" aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums font-semibold text-[#38271C]">
                   {classes.length}
@@ -585,22 +710,96 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                 {classes.length === 1 ? 'Class' : 'Classes'}
                 <span className="mx-1.5" aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums font-semibold text-[#38271C]">
-                  {sections.length}
+                  {coverageStats.totalSections}
                 </span>{' '}
-                {sections.length === 1 ? 'Section' : 'Sections'}
-                <span className="mx-1.5" aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums font-semibold text-[#668064]">
-                  {totalActiveCRs}
-                </span>{' '}
-                Active {totalActiveCRs === 1 ? repShort : repPlural}
+                {coverageStats.totalSections === 1 ? 'Section' : 'Sections'}
               </>
             )}
           </p>
         </div>
       </div>
 
+      {/* Unified Coverage Strip (Level 1 Overview) */}
+      {isUnifiedMode && !selectedClass && sections.length > 0 && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4">
+            <span className="text-[11px] font-bold text-[#806A56] uppercase tracking-wider block">
+              Total Sections
+            </span>
+            <div className="mt-1 flex items-baseline justify-between">
+              <span className="text-2xl font-bold text-[#38271C] tabular-nums">
+                {coverageStats.totalSections}
+              </span>
+              <span className="text-[11px] text-[#806A56]">
+                {coverageStats.activeCRs} CR · {coverageStats.activeGRs} GR
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-[#EAF2E9]/70 border border-[#C5DEC3] rounded-2xl p-4">
+            <span className="text-[11px] font-bold text-[#4E694C] uppercase tracking-wider block">
+              Both Assigned (CR + GR)
+            </span>
+            <div className="mt-1 flex items-baseline justify-between">
+              <span className="text-2xl font-bold text-[#2F4F2E] tabular-nums">
+                {coverageStats.fullCoverage} / {coverageStats.totalSections}
+              </span>
+              <span className="text-[11px] font-semibold text-[#4E694C]">Full coverage</span>
+            </div>
+          </div>
+
+          <div
+            className={`border rounded-2xl p-4 ${
+              coverageStats.missingCR > 0
+                ? 'bg-[#FFF3CD]/60 border-[#F0D597]'
+                : 'bg-[#FFF9F1] border-[#E6D8C7]'
+            }`}
+          >
+            <span
+              className={`text-[11px] font-bold uppercase tracking-wider block ${
+                coverageStats.missingCR > 0 ? 'text-[#856404]' : 'text-[#806A56]'
+              }`}
+            >
+              Missing CR (Boys)
+            </span>
+            <div className="mt-1 flex items-baseline justify-between">
+              <span className="text-2xl font-bold text-[#38271C] tabular-nums">
+                {coverageStats.missingCR}
+              </span>
+              <span className="text-[11px] font-semibold text-[#856404]">
+                {coverageStats.missingCR > 0 ? 'Needs CR' : 'All assigned'}
+              </span>
+            </div>
+          </div>
+
+          <div
+            className={`border rounded-2xl p-4 ${
+              coverageStats.missingGR > 0
+                ? 'bg-[#FFF3CD]/60 border-[#F0D597]'
+                : 'bg-[#FFF9F1] border-[#E6D8C7]'
+            }`}
+          >
+            <span
+              className={`text-[11px] font-bold uppercase tracking-wider block ${
+                coverageStats.missingGR > 0 ? 'text-[#856404]' : 'text-[#806A56]'
+              }`}
+            >
+              Missing GR (Girls)
+            </span>
+            <div className="mt-1 flex items-baseline justify-between">
+              <span className="text-2xl font-bold text-[#38271C] tabular-nums">
+                {coverageStats.missingGR}
+              </span>
+              <span className="text-[11px] font-semibold text-[#856404]">
+                {coverageStats.missingGR > 0 ? 'Needs GR' : 'All assigned'}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Backend-Confirmed CR/GR Appointment Summary Card */}
-      {lastConfirmedCRAppointment && (
+      {lastConfirmedAppointment && (
         <div
           role="status"
           className="bg-[#EAF2E9] border border-[#B9D5B7] rounded-2xl p-4 space-y-3 shadow-xs"
@@ -612,17 +811,18 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
               </div>
               <div>
                 <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#2F4F2E]">
-                  {repShort} Successfully Assigned
+                  {lastConfirmedAppointment.role.toUpperCase()} Successfully Assigned
                 </h3>
                 <p className="text-[11px] text-[#3D5C3B]">
-                  Committed to Firestore · Student Portal remains active alongside {repShort} Workspace.
+                  Committed to Firestore · Student Portal remains active alongside{' '}
+                  {lastConfirmedAppointment.role.toUpperCase()} Workspace.
                 </p>
               </div>
             </div>
             <button
               type="button"
-              onClick={() => setLastConfirmedCRAppointment(null)}
-              aria-label={`Dismiss ${repShort} confirmation`}
+              onClick={() => setLastConfirmedAppointment(null)}
+              aria-label="Dismiss representative confirmation"
               className="p-1 rounded-lg text-[#3D5C3B] hover:bg-black/5 cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
@@ -633,23 +833,27 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
             <div className="bg-white/90 border border-[#C5DEC3] rounded-xl px-3 py-2 col-span-2 sm:col-span-1">
               <span className="text-[10px] font-semibold text-[#668064] uppercase block">Student</span>
               <span className="font-bold text-[#38271C] truncate block">
-                {lastConfirmedCRAppointment.studentName}
+                {lastConfirmedAppointment.studentName}
               </span>
             </div>
             <div className="bg-white/90 border border-[#C5DEC3] rounded-xl px-3 py-2">
               <span className="text-[10px] font-semibold text-[#668064] uppercase block">Role</span>
-              <span className="font-bold text-[#38271C] block">{repFull}</span>
+              <span className="font-bold text-[#38271C] block">
+                {lastConfirmedAppointment.role === 'gr'
+                  ? 'Girl Representative (Girls)'
+                  : 'Class Representative (Boys)'}
+              </span>
             </div>
             <div className="bg-white/90 border border-[#C5DEC3] rounded-xl px-3 py-2">
               <span className="text-[10px] font-semibold text-[#668064] uppercase block">Class</span>
               <span className="font-bold text-[#38271C] truncate block">
-                {lastConfirmedCRAppointment.className}
+                {lastConfirmedAppointment.className}
               </span>
             </div>
             <div className="bg-white/90 border border-[#C5DEC3] rounded-xl px-3 py-2">
               <span className="text-[10px] font-semibold text-[#668064] uppercase block">Section</span>
               <span className="font-bold text-[#38271C] truncate block">
-                Section {lastConfirmedCRAppointment.sectionName.replace(/^section\s+/i, '')}
+                Section {lastConfirmedAppointment.sectionName.replace(/^section\s+/i, '')}
               </span>
             </div>
             <div className="bg-white/90 border border-[#C5DEC3] rounded-xl px-3 py-2">
@@ -688,98 +892,208 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
         </div>
       )}
 
-      {/* LEVEL 3 TOP ANCHOR: CURRENT SECTION CR BANNER */}
+      {/* LEVEL 3 TOP ANCHOR: PAIRED BOYS CR + GIRLS GR CARDS */}
       {selectedClass && selectedSection && (
-        <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 space-y-3">
-          {currentSectionActiveCR ? (
-            <>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="flex items-center gap-3.5 min-w-0">
-                  <UserAvatar
-                    name={currentSectionActiveCR.name}
-                    target={{
-                      uid: currentSectionActiveCR.uid,
-                      email: currentSectionActiveCR.email,
-                      assignedClass: currentSectionActiveCR.assignedClass || selectedSection.label,
-                      profileImage: currentSectionActiveCR.profileImage ?? null,
-                    }}
-                    viewer={effectiveViewer}
-                    portalContext="admin_portal"
-                    fallbackAvatarUrl={currentSectionActiveCR.avatarUrl}
-                    size="md"
-                    shape="circle"
-                    tone="dark"
-                  />
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-bold text-[#668064]">
-                      <span>Active Section {repFull}</span>
-                      <span aria-hidden="true" className="text-[#806A56]">·</span>
-                      <span className="text-[#493222] font-semibold">Student + {repShort} Access</span>
-                    </div>
-                    <h2 className="text-base font-bold text-[#38271C] truncate">
-                      {currentSectionActiveCR.name}
-                    </h2>
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#806A56]">
-                      {currentSectionActiveCR.studentId && (
-                        <>
-                          <span className="font-mono font-semibold text-[#38271C]">
-                            {currentSectionActiveCR.studentId}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                        </>
-                      )}
-                      <span className="font-mono truncate">{currentSectionActiveCR.email}</span>
+        <div className={`grid gap-4 ${isUnifiedMode ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'}`}>
+          {(isUnifiedMode || !isGRTab) && (
+            <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 flex flex-col justify-between gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="px-2.5 py-0.5 bg-[#493222] text-[#FFF9F1] text-[10px] font-bold rounded-md uppercase tracking-wider">
+                  Boys Rep · CR
+                </span>
+                {currentSectionActiveCR ? (
+                  <span className="px-2.5 py-0.5 bg-[#EAF2E9] text-[#4E694C] border border-[#C5DEC3] text-[10px] font-bold rounded-md">
+                    Active · Boys Track
+                  </span>
+                ) : (
+                  <span className="px-2.5 py-0.5 bg-[#FFF3CD] text-[#856404] border border-[#F0D597] text-[10px] font-bold rounded-md inline-flex items-center gap-1">
+                    <AlertTriangle className="w-3 h-3" /> Missing CR
+                  </span>
+                )}
+              </div>
+
+              {currentSectionActiveCR ? (
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <UserAvatar
+                      name={currentSectionActiveCR.name}
+                      target={{
+                        uid: currentSectionActiveCR.uid,
+                        email: currentSectionActiveCR.email,
+                        assignedClass: currentSectionActiveCR.assignedClass || selectedSection.label,
+                        profileImage: currentSectionActiveCR.profileImage ?? null,
+                      }}
+                      viewer={effectiveViewer}
+                      portalContext="admin_portal"
+                      fallbackAvatarUrl={currentSectionActiveCR.avatarUrl}
+                      size="md"
+                      shape="circle"
+                      tone="dark"
+                    />
+                    <div className="min-w-0">
+                      <h2 className="text-sm font-bold text-[#38271C] truncate">
+                        {currentSectionActiveCR.name}
+                      </h2>
+                      <div className="text-[11px] text-[#806A56] font-mono truncate">
+                        {currentSectionActiveCR.studentId ? `${currentSectionActiveCR.studentId} · ` : ''}
+                        {currentSectionActiveCR.email}
+                      </div>
                       {formatGrantedDate(currentSectionActiveCR.grantedAt) && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>Appointed {formatGrantedDate(currentSectionActiveCR.grantedAt)}</span>
-                        </>
+                        <div className="text-[10px] text-[#668064] font-semibold mt-0.5">
+                          Appointed {formatGrantedDate(currentSectionActiveCR.grantedAt)}
+                        </div>
                       )}
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRevocationReason('');
+                      setRevokeModalTarget('cr');
+                    }}
+                    className="min-h-[38px] px-3 py-1.5 bg-[#FDE8E4] hover:bg-[#C84B31] text-[#C84B31] hover:text-[#FFF9F1] border border-[#F2C0B6] hover:border-[#C84B31] text-xs font-bold rounded-xl transition-colors inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <UserX className="w-3.5 h-3.5" />
+                    <span>Revoke CR</span>
+                  </button>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRevocationReason('');
-                    setShowRevokeModal(true);
-                  }}
-                  className="min-h-[44px] px-4 py-2.5 bg-[#FDE8E4] hover:bg-[#C84B31] text-[#C84B31] hover:text-[#FFF9F1] border border-[#F2C0B6] hover:border-[#C84B31] text-xs font-bold rounded-xl transition-colors inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <UserX className="w-4 h-4" />
-                  <span>Revoke {repShort} Role</span>
-                </button>
-              </div>
-
-              <div className="bg-[#F8F0E5] border border-[#E6D8C7] rounded-xl px-3.5 py-2.5 text-xs text-[#493222] flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-[#493222] shrink-0" />
-                <span>
-                  One active {repShort} is permitted per section ({genderStudentLabel} students only). Revoke the active {repShort} role above before
-                  appointing another student.
-                </span>
-              </div>
-            </>
-          ) : (
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-start sm:items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-[#F8F0E5] border border-[#E6D8C7] text-[#806A56] flex items-center justify-center shrink-0">
-                  <UserCheck className="w-5 h-5" />
-                </div>
-                <div className="space-y-0.5">
-                  <h2 className="text-sm font-bold text-[#38271C]">
-                    No {repFull} Appointed
-                  </h2>
+              ) : (
+                <div className="flex items-center justify-between gap-3">
                   <p className="text-xs text-[#806A56]">
-                    Select a registered {genderStudentLabel.toLowerCase()} student in{' '}
-                    <span className="font-semibold text-[#38271C]">{selectedSectionBadge}</span>{' '}
-                    below to grant daily {trackLabel} authority while preserving their
-                    Student Portal access.
+                    No Boys Class Representative appointed yet. Select a male student below to mark Boys attendance.
                   </p>
+                  {isUnifiedMode && effectiveRepTab !== 'cr' && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveRepTab('cr')}
+                      className="px-3 py-1.5 bg-[#493222] text-[#FFF9F1] text-xs font-bold rounded-xl cursor-pointer shrink-0"
+                    >
+                      Select CR
+                    </button>
+                  )}
                 </div>
-              </div>
+              )}
             </div>
           )}
+
+          {(isUnifiedMode || isGRTab) && (
+            <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 flex flex-col justify-between gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="px-2.5 py-0.5 bg-[#668064] text-[#FFF9F1] text-[10px] font-bold rounded-md uppercase tracking-wider">
+                  Girls Rep · GR
+                </span>
+                {currentSectionActiveGR ? (
+                  <span className="px-2.5 py-0.5 bg-[#EAF2E9] text-[#4E694C] border border-[#C5DEC3] text-[10px] font-bold rounded-md">
+                    Active · Girls Track
+                  </span>
+                ) : (
+                  <span className="px-2.5 py-0.5 bg-[#FFF3CD] text-[#856404] border border-[#F0D597] text-[10px] font-bold rounded-md inline-flex items-center gap-1">
+                    <AlertTriangle className="w-3 h-3" /> Missing GR
+                  </span>
+                )}
+              </div>
+
+              {currentSectionActiveGR ? (
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <UserAvatar
+                      name={currentSectionActiveGR.name}
+                      target={{
+                        uid: currentSectionActiveGR.uid,
+                        email: currentSectionActiveGR.email,
+                        assignedClass: currentSectionActiveGR.assignedClass || selectedSection.label,
+                        profileImage: currentSectionActiveGR.profileImage ?? null,
+                      }}
+                      viewer={effectiveViewer}
+                      portalContext="admin_portal"
+                      fallbackAvatarUrl={currentSectionActiveGR.avatarUrl}
+                      size="md"
+                      shape="circle"
+                      tone="dark"
+                    />
+                    <div className="min-w-0">
+                      <h2 className="text-sm font-bold text-[#38271C] truncate">
+                        {currentSectionActiveGR.name}
+                      </h2>
+                      <div className="text-[11px] text-[#806A56] font-mono truncate">
+                        {currentSectionActiveGR.studentId ? `${currentSectionActiveGR.studentId} · ` : ''}
+                        {currentSectionActiveGR.email}
+                      </div>
+                      {formatGrantedDate(currentSectionActiveGR.grantedAt) && (
+                        <div className="text-[10px] text-[#668064] font-semibold mt-0.5">
+                          Appointed {formatGrantedDate(currentSectionActiveGR.grantedAt)}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRevocationReason('');
+                      setRevokeModalTarget('gr');
+                    }}
+                    className="min-h-[38px] px-3 py-1.5 bg-[#FDE8E4] hover:bg-[#C84B31] text-[#C84B31] hover:text-[#FFF9F1] border border-[#F2C0B6] hover:border-[#C84B31] text-xs font-bold rounded-xl transition-colors inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <UserX className="w-3.5 h-3.5" />
+                    <span>Revoke GR</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-xs text-[#806A56]">
+                    No Girl Representative appointed yet. Select a female student below to mark Girls attendance.
+                  </p>
+                  {isUnifiedMode && effectiveRepTab !== 'gr' && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveRepTab('gr')}
+                      className="px-3 py-1.5 bg-[#668064] text-[#FFF9F1] text-xs font-bold rounded-xl cursor-pointer shrink-0"
+                    >
+                      Select GR
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Level 3 Segmented Roster Switcher (Boys CR vs Girls GR) */}
+      {selectedClass && selectedSection && isUnifiedMode && (
+        <div className="flex flex-wrap items-center gap-2 bg-[#EFE3D3]/60 p-1.5 rounded-2xl border border-[#E6D8C7] w-fit">
+          <button
+            type="button"
+            onClick={() => setActiveRepTab('cr')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer flex items-center gap-2 ${
+              effectiveRepTab === 'cr'
+                ? 'bg-[#493222] text-[#FFF9F1] shadow-2xs'
+                : 'text-[#806A56] hover:text-[#38271C]'
+            }`}
+          >
+            <span>Boys Roster · CR ({currentSectionBoys.length})</span>
+            {!currentSectionActiveCR && (
+              <span className="px-1.5 py-0.5 text-[9px] rounded bg-[#FFF3CD] text-[#856404]">
+                Missing
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveRepTab('gr')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer flex items-center gap-2 ${
+              effectiveRepTab === 'gr'
+                ? 'bg-[#493222] text-[#FFF9F1] shadow-2xs'
+                : 'text-[#806A56] hover:text-[#38271C]'
+            }`}
+          >
+            <span>Girls Roster · GR ({currentSectionGirls.length})</span>
+            {!currentSectionActiveGR && (
+              <span className="px-1.5 py-0.5 text-[9px] rounded bg-[#FFF3CD] text-[#856404]">
+                Missing
+              </span>
+            )}
+          </button>
         </div>
       )}
 
@@ -792,7 +1106,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
           onChange={(e) => setSearchTerm(e.target.value)}
           placeholder={
             selectedSection
-              ? `Filter ${genderStudentLabel.toLowerCase()} students in ${selectedSectionBadge} by name, roll no., or email...`
+              ? `Filter ${genderStudentsPlural.toLowerCase()} in ${selectedSectionBadge} by name, roll no., or email...`
               : selectedClass
               ? `Search sections in ${selectedClass.name}...`
               : 'Search classes by name, code, or session...'
@@ -812,7 +1126,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
               </h2>
               <p className="text-xs text-[#806A56] max-w-md mx-auto">
                 {classes.length === 0
-                  ? `Create classes and sections in Classes & Sections first. They will appear here automatically so you can appoint ${repFullPlural} per section.`
+                  ? 'Create classes and sections in Classes & Sections first. They will appear here automatically so you can appoint Boys CRs and Girls GRs per section.'
                   : 'No class matched your search query.'}
               </p>
             </div>
@@ -832,13 +1146,22 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {filteredClasses.map((cls) => {
               const childSections = sectionsByClassId.get(cls.id) || [];
-              const classStudentsCount = childSections.reduce(
-                (sum, sec) => sum + (studentsBySectionId.get(sec.id)?.length || 0),
+              const classBoysCount = childSections.reduce(
+                (sum, sec) => sum + (maleStudentsBySectionId.get(sec.id)?.length || 0),
                 0
               );
-              const coveredSectionsCount = childSections.filter((sec) =>
+              const classGirlsCount = childSections.reduce(
+                (sum, sec) => sum + (femaleStudentsBySectionId.get(sec.id)?.length || 0),
+                0
+              );
+              const crCoveredCount = childSections.filter((sec) =>
                 activeCRBySectionId.has(sec.id)
               ).length;
+              const grCoveredCount = childSections.filter((sec) =>
+                activeGRBySectionId.has(sec.id)
+              ).length;
+              const missingCRInClass = Math.max(0, childSections.length - crCoveredCount);
+              const missingGRInClass = Math.max(0, childSections.length - grCoveredCount);
 
               return (
                 <button
@@ -851,7 +1174,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                   }}
                   className="group text-left bg-[#FFF9F1] border border-[#E6D8C7] hover:border-[#493222] rounded-2xl p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer"
                 >
-                  <div className="space-y-2">
+                  <div className="space-y-2.5">
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
                         <h2 className="text-base font-bold text-[#38271C] group-hover:text-[#493222] truncate">
@@ -871,24 +1194,34 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums font-semibold text-[#38271C]">
-                        {classStudentsCount}{' '}
-                        {classStudentsCount === 1 ? genderStudentSingular : genderStudentsPlural}
+                        {classBoysCount} Boys · {classGirlsCount} Girls
                       </span>
-                      <span aria-hidden="true">·</span>
-                      <span
-                        className={`font-mono tabular-nums font-semibold ${
-                          coveredSectionsCount > 0 ? 'text-[#668064]' : 'text-[#806A56]'
-                        }`}
-                      >
-                        {coveredSectionsCount}/{childSections.length} Active {repPlural}
-                      </span>
-                      {cls.academicSession && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>{cls.academicSession}</span>
-                        </>
-                      )}
                     </div>
+
+                    {childSections.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`px-2 py-0.5 text-[10px] font-bold rounded-md border ${
+                            missingCRInClass === 0
+                              ? 'bg-[#EAF2E9] text-[#4E694C] border-[#C5DEC3]'
+                              : 'bg-[#FFF3CD] text-[#856404] border-[#F0D597]'
+                          }`}
+                        >
+                          CR: {crCoveredCount}/{childSections.length}
+                          {missingCRInClass > 0 ? ` (${missingCRInClass} Missing)` : ''}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 text-[10px] font-bold rounded-md border ${
+                            missingGRInClass === 0
+                              ? 'bg-[#EAF2E9] text-[#4E694C] border-[#C5DEC3]'
+                              : 'bg-[#FFF3CD] text-[#856404] border-[#F0D597]'
+                          }`}
+                        >
+                          GR: {grCoveredCount}/{childSections.length}
+                          {missingGRInClass > 0 ? ` (${missingGRInClass} Missing)` : ''}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <div className="pt-3 border-t border-[#E6D8C7]/80 flex items-center justify-between text-xs font-bold text-[#493222]">
@@ -918,7 +1251,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
               </h2>
               <p className="text-xs text-[#806A56] max-w-md mx-auto">
                 Add sections to {selectedClass.name} in Classes &amp; Sections first, then return
-                here to manage section {repFullPlural}.
+                here to manage section CR and GR representatives.
               </p>
             </div>
             {onNavigateToClasses && (
@@ -936,8 +1269,14 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {currentClassSections.map((sec) => {
-              const secStudents = studentsBySectionId.get(sec.id) || [];
+              const boysCount = maleStudentsBySectionId.get(sec.id)?.length || 0;
+              const girlsCount = femaleStudentsBySectionId.get(sec.id)?.length || 0;
               const secCR = activeCRBySectionId.get(sec.id) || null;
+              const secGR = activeGRBySectionId.get(sec.id) || null;
+              const coverage = computeSectionRepresentativeCoverage({
+                hasCR: Boolean(secCR),
+                hasGR: Boolean(secGR),
+              });
               const badge = formatTeacherClassSectionBadge({
                 className: selectedClass.name,
                 sectionName: sec.name,
@@ -954,52 +1293,71 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                   }}
                   className="group text-left bg-[#FFF9F1] border border-[#E6D8C7] hover:border-[#493222] rounded-2xl p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer"
                 >
-                  <div className="space-y-2.5">
+                  <div className="space-y-3">
                     <div className="flex items-start justify-between gap-3">
                       <div>
                         <h2 className="text-base font-bold text-[#38271C] group-hover:text-[#493222]">
                           {badge}
                         </h2>
-                        <p className="text-xs text-[#806A56] mt-0.5">Section {sec.name}</p>
+                        <p className="text-xs text-[#806A56] mt-0.5 font-mono tabular-nums">
+                          {boysCount} Boys · {girlsCount} Girls
+                        </p>
                       </div>
                       <ChevronRight className="w-4 h-4 text-[#806A56] group-hover:text-[#493222] group-hover:translate-x-0.5 transition-transform shrink-0 mt-1" />
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#806A56]">
-                      <span className="font-mono tabular-nums font-semibold text-[#38271C]">
-                        {secStudents.length}{' '}
-                        {secStudents.length === 1 ? genderStudentSingular : genderStudentsPlural}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      {secCR ? (
-                        <span className="font-semibold text-[#668064]">{repShort} Appointed</span>
-                      ) : (
-                        <span className="text-[#806A56]">No {repShort} Appointed</span>
-                      )}
-                    </div>
-
-                    {secCR ? (
-                      <div className="pt-1 text-xs text-[#38271C] flex items-center gap-1.5 min-w-0">
-                        <UserCheck className="w-3.5 h-3.5 text-[#668064] shrink-0" />
-                        <span className="font-semibold truncate">{secCR.name}</span>
-                        {secCR.email && (
-                          <>
-                            <span className="text-[#806A56]" aria-hidden="true">·</span>
-                            <span className="font-mono text-[11px] text-[#806A56] truncate">
-                              {secCR.email}
-                            </span>
-                          </>
+                    {/* Missing Badges Highlight */}
+                    {(coverage.missingCR || coverage.missingGR) ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {coverage.missingCR && (
+                          <span className="px-2 py-0.5 bg-[#FFF3CD] text-[#856404] border border-[#F0D597] text-[10px] font-bold rounded-md inline-flex items-center gap-1">
+                            <AlertTriangle className="w-3 h-3" /> Missing CR
+                          </span>
+                        )}
+                        {coverage.missingGR && (
+                          <span className="px-2 py-0.5 bg-[#FFF3CD] text-[#856404] border border-[#F0D597] text-[10px] font-bold rounded-md inline-flex items-center gap-1">
+                            <AlertTriangle className="w-3 h-3" /> Missing GR
+                          </span>
                         )}
                       </div>
                     ) : (
-                      <div className="pt-1 text-xs text-[#806A56]">
-                        Open section to appoint a {genderStudentLabel.toLowerCase()} student as {repShort}
-                      </div>
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-[#EAF2E9] text-[#4E694C] border border-[#C5DEC3] text-[10px] font-bold rounded-md">
+                        <CheckCircle2 className="w-3 h-3" /> Both CR &amp; GR Assigned
+                      </span>
                     )}
+
+                    {/* Paired Representative Summaries */}
+                    <div className="space-y-1.5 text-xs">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="px-1.5 py-0.5 bg-[#493222] text-[#FFF9F1] text-[9px] font-bold rounded shrink-0">
+                          CR
+                        </span>
+                        {secCR ? (
+                          <span className="font-semibold text-[#38271C] truncate">
+                            {secCR.name}
+                          </span>
+                        ) : (
+                          <span className="text-[#856404] font-medium">Unassigned (Boys)</span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="px-1.5 py-0.5 bg-[#668064] text-[#FFF9F1] text-[9px] font-bold rounded shrink-0">
+                          GR
+                        </span>
+                        {secGR ? (
+                          <span className="font-semibold text-[#38271C] truncate">
+                            {secGR.name}
+                          </span>
+                        ) : (
+                          <span className="text-[#856404] font-medium">Unassigned (Girls)</span>
+                        )}
+                      </div>
+                    </div>
                   </div>
 
                   <div className="pt-3 border-t border-[#E6D8C7]/80 flex items-center justify-between text-xs font-bold text-[#493222]">
-                    <span>Manage Section {repShort}</span>
+                    <span>Manage CR &amp; GR</span>
                     <ShieldCheck className="w-4 h-4 text-[#806A56] group-hover:text-[#493222]" />
                   </div>
                 </button>
@@ -1035,7 +1393,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
           <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl overflow-hidden divide-y divide-[#E6D8C7]">
             <div className="px-5 py-3 bg-[#EFE3D3]/60 flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-bold text-[#38271C]">
-                Registered {genderStudentsPlural} in {selectedSectionBadge}
+                Registered {genderStudentsPlural} in {selectedSectionBadge} ({repShort} Candidates)
               </span>
               <span className="font-mono tabular-nums text-[#806A56]">
                 {filteredSectionStudents.length} of {currentSectionStudents.length} shown
@@ -1045,22 +1403,22 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
             {filteredSectionStudents.map((stu) => {
               const stuUid = String(stu.uid || stu.id || '').trim();
               const stuEmailKey = normalizeAcademicKey(stu.email);
-              const isThisStudentCR = Boolean(
-                currentSectionActiveCR &&
-                  ((currentSectionActiveCR.uid &&
-                    (currentSectionActiveCR.uid === stuUid || currentSectionActiveCR.uid === stu.id)) ||
-                    (currentSectionActiveCR.email &&
-                      normalizeAcademicKey(currentSectionActiveCR.email) === stuEmailKey))
+              const isThisStudentRep = Boolean(
+                currentTabActiveRep &&
+                  ((currentTabActiveRep.uid &&
+                    (currentTabActiveRep.uid === stuUid || currentTabActiveRep.uid === stu.id)) ||
+                    (currentTabActiveRep.email &&
+                      normalizeAcademicKey(currentTabActiveRep.email) === stuEmailKey))
               );
               const isSuspended = stu.status === 'suspended';
               const activeEnrollment = stuUid ? activeEnrollmentByUid.get(stuUid) : undefined;
-              const cannotAppoint = Boolean(currentSectionActiveCR) || isSuspended;
+              const cannotAppoint = Boolean(currentTabActiveRep) || isSuspended;
 
               return (
                 <div
                   key={stu.id}
                   className={`px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
-                    isThisStudentCR ? 'bg-[#EAF2E9]/50' : 'hover:bg-[#F8F0E5]/70'
+                    isThisStudentRep ? 'bg-[#EAF2E9]/50' : 'hover:bg-[#F8F0E5]/70'
                   }`}
                 >
                   <div className="flex items-center gap-3 min-w-0">
@@ -1085,7 +1443,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                         <span className="text-sm font-bold text-[#38271C] truncate">
                           {stu.name}
                         </span>
-                        {isThisStudentCR && (
+                        {isThisStudentRep && (
                           <span className="text-[11px] font-bold text-[#668064]">
                             · Active Section {repShort}
                           </span>
@@ -1111,12 +1469,12 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                   </div>
 
                   <div className="flex items-center justify-end gap-2 shrink-0">
-                    {isThisStudentCR ? (
+                    {isThisStudentRep ? (
                       <button
                         type="button"
                         onClick={() => {
                           setRevocationReason('');
-                          setShowRevokeModal(true);
+                          setRevokeModalTarget(effectiveRepTab);
                         }}
                         className="min-h-[40px] px-3.5 py-2 bg-[#FDE8E4] hover:bg-[#C84B31] text-[#C84B31] hover:text-[#FFF9F1] border border-[#F2C0B6] hover:border-[#C84B31] text-xs font-bold rounded-xl transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                       >
@@ -1127,7 +1485,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                       <span className="text-[11px] font-medium text-[#806A56]">
                         Suspended account ineligible
                       </span>
-                    ) : currentSectionActiveCR ? (
+                    ) : currentTabActiveRep ? (
                       <div className="flex items-center gap-2">
                         <span className="text-[11px] text-[#806A56]">
                           Revoke current {repShort} first
@@ -1144,7 +1502,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                       <button
                         type="button"
                         disabled={cannotAppoint}
-                        onClick={() => setCandidateForAppoint(stu)}
+                        onClick={() => setCandidateForAppoint({ user: stu, role: effectiveRepTab })}
                         className="min-h-[40px] px-4 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                       >
                         <UserCheck className="w-3.5 h-3.5" />
@@ -1179,7 +1537,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
               </div>
               <div>
                 <h2 className="text-base font-bold text-[#38271C]">
-                  Appoint Section {repFull}
+                  Appoint Section {candidateForAppoint.role === 'gr' ? 'Girl Representative' : 'Class Representative'}
                 </h2>
                 <p className="text-xs text-[#806A56] mt-0.5">
                   Target section: <strong className="text-[#38271C]">{selectedSectionBadge}</strong>
@@ -1190,38 +1548,42 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
             <div className="bg-white border border-[#E6D8C7] rounded-2xl p-4 space-y-2 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[#806A56]">Student Name</span>
-                <strong className="text-[#38271C]">{candidateForAppoint.name}</strong>
+                <strong className="text-[#38271C]">{candidateForAppoint.user.name}</strong>
               </div>
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[#806A56]">Gender Scope</span>
-                <strong className="text-[#38271C]">{genderStudentLabel} ({trackLabel})</strong>
+                <strong className="text-[#38271C]">
+                  {candidateForAppoint.role === 'gr'
+                    ? 'Female (Girls attendance)'
+                    : 'Male (Boys attendance)'}
+                </strong>
               </div>
-              {candidateForAppoint.studentId && (
+              {candidateForAppoint.user.studentId && (
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#806A56]">Roll Number</span>
                   <span className="font-mono font-semibold text-[#38271C]">
-                    {candidateForAppoint.studentId}
+                    {candidateForAppoint.user.studentId}
                   </span>
                 </div>
               )}
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[#806A56]">Email</span>
                 <span className="font-mono text-[#38271C] truncate max-w-[230px]">
-                  {candidateForAppoint.email}
+                  {candidateForAppoint.user.email}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#E6D8C7]/60">
                 <span className="text-[#806A56]">Account UID</span>
                 <span className="font-mono text-[11px] text-[#493222] truncate max-w-[230px]">
-                  {candidateForAppoint.uid || candidateForAppoint.id}
+                  {candidateForAppoint.user.uid || candidateForAppoint.user.id}
                 </span>
               </div>
             </div>
 
             <div className="p-3 bg-[#F8F0E5] border border-[#E6D8C7] rounded-xl text-xs text-[#493222] leading-relaxed">
-              This student will gain {repShort} Workspace authority to record daily {trackLabel}{' '}
-              for <strong>{selectedSectionBadge}</strong> while retaining full Student Portal
-              access.
+              This student will gain {candidateForAppoint.role.toUpperCase()} Workspace authority to record daily{' '}
+              {candidateForAppoint.role === 'gr' ? 'Girls attendance' : 'Boys attendance'}{' '}
+              for <strong>{selectedSectionBadge}</strong> while retaining full Student Portal access.
             </div>
 
             <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-[#E6D8C7]">
@@ -1235,7 +1597,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={handleConfirmAppointCR}
+                onClick={handleConfirmAppoint}
                 disabled={isSubmitting}
                 className="min-h-[42px] px-5 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
               >
@@ -1247,7 +1609,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                 ) : (
                   <>
                     <UserCheck className="w-3.5 h-3.5" />
-                    <span>Confirm &amp; Grant {repShort} Role</span>
+                    <span>Confirm &amp; Grant {candidateForAppoint.role.toUpperCase()} Role</span>
                   </>
                 )}
               </button>
@@ -1257,19 +1619,19 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
       )}
 
       {/* RED DANGER CONFIRMATION MODAL: REVOKE CR/GR ROLE */}
-      {showRevokeModal && selectedSection && currentSectionActiveCR && (
+      {revokeModalTarget && selectedSection && revokeModalRep && (
         <div
           className="fixed inset-0 z-50 bg-[#2E1F14]/70 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={(e) => {
             if (e.target === e.currentTarget && !isSubmitting) {
-              setShowRevokeModal(false);
+              setRevokeModalTarget(null);
             }
           }}
         >
           <div className="bg-[#FFF9F1] border-2 border-[#C84B31] rounded-3xl p-6 w-full max-w-md shadow-2xl relative space-y-4">
             <button
               type="button"
-              onClick={() => !isSubmitting && setShowRevokeModal(false)}
+              onClick={() => !isSubmitting && setRevokeModalTarget(null)}
               disabled={isSubmitting}
               aria-label="Close revocation confirmation"
               className="absolute right-4 top-4 p-1 text-[#806A56] hover:text-[#38271C] cursor-pointer"
@@ -1282,9 +1644,12 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                 <AlertTriangle className="w-5 h-5 text-[#C84B31]" />
               </div>
               <div>
-                <h3 className="font-bold text-base text-[#38271C]">Revoke {repShort} Privileges</h3>
+                <h3 className="font-bold text-base text-[#38271C]">
+                  Revoke {revokeModalTarget.toUpperCase()} Privileges
+                </h3>
                 <p className="text-xs text-[#806A56] mt-0.5">
-                  Terminate {repFull} authority for {selectedSectionBadge}
+                  Terminate {revokeModalTarget === 'gr' ? 'Girl Representative' : 'Class Representative'} authority for{' '}
+                  {selectedSectionBadge}
                 </p>
               </div>
             </div>
@@ -1292,12 +1657,14 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
             <div className="bg-white border border-[#E6D8C7] rounded-2xl p-3.5 space-y-2 text-xs">
               <div className="flex justify-between items-start gap-2">
                 <div className="min-w-0">
-                  <span className="text-[10px] text-[#806A56] block">Active {repShort} Account</span>
+                  <span className="text-[10px] text-[#806A56] block">
+                    Active {revokeModalTarget.toUpperCase()} Account
+                  </span>
                   <strong className="text-[#38271C] text-sm block truncate">
-                    {currentSectionActiveCR.name}
+                    {revokeModalRep.name}
                   </strong>
                   <span className="block text-[11px] font-mono text-[#806A56] truncate">
-                    {currentSectionActiveCR.email}
+                    {revokeModalRep.email}
                   </span>
                 </div>
                 <span className="font-mono text-[11px] font-bold text-[#493222] shrink-0">
@@ -1305,7 +1672,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                 </span>
               </div>
               <div className="pt-2 border-t border-[#E6D8C7]/50 text-[10px] font-mono text-[#806A56] flex items-center justify-between gap-2">
-                <span className="truncate">UID: {currentSectionActiveCR.uid}</span>
+                <span className="truncate">UID: {revokeModalRep.uid}</span>
                 <span className="text-[#C84B31] font-bold uppercase shrink-0">
                   Revocation Pending
                 </span>
@@ -1315,11 +1682,13 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
             <div className="p-3 bg-[#FDE8E4] border border-[#F2C0B6] rounded-xl text-xs text-[#7A2312] space-y-1">
               <div className="font-bold flex items-center gap-1.5 text-[#C84B31]">
                 <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>Immediate {repShort} Workspace Termination</span>
+                <span>Immediate {revokeModalTarget.toUpperCase()} Workspace Termination</span>
               </div>
               <p className="text-[11px] leading-relaxed">
-                Revoking ends {repShort} Workspace and daily {trackLabel} marking access immediately. The
-                student&apos;s enrolled courses and Student Portal access remain 100% intact.
+                Revoking ends {revokeModalTarget.toUpperCase()} Workspace and daily{' '}
+                {revokeModalTarget === 'gr' ? 'Girls attendance' : 'Boys attendance'} marking access
+                immediately. The student&apos;s enrolled courses and Student Portal access remain
+                100% intact.
               </p>
             </div>
 
@@ -1340,7 +1709,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
             <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-[#E6D8C7]">
               <button
                 type="button"
-                onClick={() => setShowRevokeModal(false)}
+                onClick={() => setRevokeModalTarget(null)}
                 disabled={isSubmitting}
                 className="min-h-[42px] px-4 py-2 border border-[#D8C7B4] rounded-xl text-xs font-bold text-[#806A56] hover:bg-white cursor-pointer"
               >
@@ -1348,7 +1717,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={handleConfirmRevokeCR}
+                onClick={handleConfirmRevoke}
                 disabled={isSubmitting}
                 className="min-h-[42px] px-5 py-2 bg-[#C84B31] hover:bg-[#a53b24] text-[#FFF9F1] text-xs font-bold rounded-xl inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
               >
@@ -1358,7 +1727,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                     <span>Revoking...</span>
                   </>
                 ) : (
-                  <span>Confirm &amp; Revoke {repShort} Role</span>
+                  <span>Confirm &amp; Revoke {revokeModalTarget.toUpperCase()} Role</span>
                 )}
               </button>
             </div>

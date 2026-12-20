@@ -14,6 +14,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { AdminUser, SubjectTeacherAssignment } from '../../data/adminData';
+import type { SubjectRevocationHistoryItem } from '../../lib/subjectService';
 import { formatTeacherClassSectionBadge } from '../../lib/multiSubjectTeachingPolicy';
 import { UserAvatar } from '../common/UserAvatar';
 
@@ -25,6 +26,8 @@ export interface TeacherProfileModalData {
   userRecord: AdminUser | null;
   activeAssignments: SubjectTeacherAssignment[];
   revokedAssignments: SubjectTeacherAssignment[];
+  revocationHistory?: SubjectRevocationHistoryItem[];
+  isLoadingHistory?: boolean;
 }
 
 interface TeacherProfileDrawerModalProps {
@@ -64,6 +67,8 @@ export const TeacherProfileDrawerModal: React.FC<TeacherProfileDrawerModalProps>
     userRecord,
     activeAssignments,
     revokedAssignments,
+    revocationHistory = [],
+    isLoadingHistory = false,
   } = profile;
 
   const resolvedPhone =
@@ -322,44 +327,55 @@ export const TeacherProfileDrawerModal: React.FC<TeacherProfileDrawerModalProps>
             )}
           </div>
 
-          {/* Historical Revoked Assignments */}
-          {revokedAssignments.length > 0 && (
+          {/* Historical Revoked Assignments & On-Demand Revocation History */}
+          {(isLoadingHistory || revokedAssignments.length > 0 || revocationHistory.length > 0) && (
             <div className="space-y-2.5">
               <h3 className="text-xs font-bold uppercase tracking-wider text-[#806A56] flex items-center gap-1.5">
                 <History className="w-3.5 h-3.5" />
-                Revoked Assignment History ({revokedAssignments.length})
+                Revoked Assignment History ({Math.max(revokedAssignments.length, revocationHistory.length)})
               </h3>
-              <div className="space-y-2">
-                {revokedAssignments.slice(0, 6).map((asg) => {
-                  const scopeLabel = formatTeacherClassSectionBadge({
-                    assignedClass: asg.assignedClass,
-                    className: asg.className,
-                    sectionName: asg.sectionName,
-                  });
-                  return (
-                    <div
-                      key={asg.id}
-                      className="p-3 bg-[#F8F0E5] border border-[#E6D8C7] rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-mono text-[10px] font-bold text-[#493222]">
-                            {asg.subjectCode}
-                          </span>
-                          <span className="text-xs font-semibold text-[#38271C]">{asg.subjectName}</span>
-                          <span className="px-2 py-0.5 bg-[#FDF0ED] text-[#B42318] border border-[#F5C2C1] rounded text-[10px] font-bold">
-                            Assignment Revoked
-                          </span>
+              {isLoadingHistory && revokedAssignments.length === 0 && revocationHistory.length === 0 ? (
+                <div className="p-3 bg-[#F8F0E5] border border-[#E6D8C7] rounded-xl text-xs text-[#806A56]">
+                  Loading revocation history...
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {(revocationHistory.length > 0 ? revocationHistory : revokedAssignments).slice(0, 8).map((item: any) => {
+                    const scopeLabel = item.subjectName
+                      ? formatTeacherClassSectionBadge({
+                          assignedClass: item.assignedClass,
+                          className: item.className,
+                          sectionName: item.sectionName,
+                        })
+                      : item.assignedClass || '';
+                    const reasonText = item.revocationReason || item.reason || '';
+                    return (
+                      <div
+                        key={item.id}
+                        className="p-3 bg-[#F8F0E5] border border-[#E6D8C7] rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {item.subjectCode && (
+                              <span className="font-mono text-[10px] font-bold text-[#493222]">
+                                {item.subjectCode}
+                              </span>
+                            )}
+                            <span className="text-xs font-semibold text-[#38271C]">{item.subjectName}</span>
+                            <span className="text-[11px] font-bold text-[#C84B31]">
+                              · Assignment Revoked
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#806A56] mt-0.5">
+                            {scopeLabel ? `${scopeLabel} · ` : ''}Revoked {formatDateReadable(item.revokedAt)}
+                            {reasonText ? ` · ${reasonText}` : ''}
+                          </p>
                         </div>
-                        <p className="text-[11px] text-[#806A56] mt-0.5">
-                          {scopeLabel} · Revoked {formatDateReadable(asg.revokedAt)}
-                          {asg.revocationReason ? ` · ${asg.revocationReason}` : ''}
-                        </p>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>

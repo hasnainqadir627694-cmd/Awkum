@@ -23,7 +23,6 @@ import {
   validateStaffBroadcastScope,
 } from './pushNotificationHandler';
 import {
-  authorizeAndResolveAnnouncementRecipients,
   isAccountEligible,
   isUserTeacherStatusActive,
   listAllDocsPaginated,
@@ -58,7 +57,8 @@ import { type AcademicCalendarTargetScope } from '../lib/academicCalendarPolicy'
 import { loadAcademicCalendarBundle } from './academicCalendarHandler';
 import { PwaNotificationCategory } from '../lib/pwaNotificationService';
 import { isMasterAdminEmailPolicy } from '../lib/systemResetPolicy';
-import { type AnnouncementGenderTarget } from '../data/adminData';
+import { evaluateMasterAdminAuthorization, sendSanitizedApiError } from './masterAdminAuth';
+import { type BroadcastGenderTarget } from '../data/adminData';
 import {
   DEFAULT_SPARK_DAILY_READ_QUOTA,
   DailyReadBudgetTracker,
@@ -79,6 +79,7 @@ import {
   computePlanNextActionState,
   computeSectionDailyPlan,
   computeTeacherDailyPlan,
+  createPushSectionIndexMaintainer,
   enumerateHorizonDates,
   evaluateDuePlanAction,
   filterHorizonDatesAffectedByCalendarChange,
@@ -183,6 +184,8 @@ export interface ScheduleNotificationHandlerOptions {
   runtimeDiagnostics?: SchedulerRuntimeDiagnostics;
   onLog?: (entry: Record<string, any>) => void;
   sendNotificationFn?: PushSendFn;
+  pushIndexSyncRetryBaseDelayMs?: number;
+  pushIndexSyncMaxRetries?: number;
 }
 
 function cleanStr(val: unknown): string {
@@ -764,6 +767,38 @@ export function createScheduleNotificationController(options: ScheduleNotificati
     cachedSectionDocs = null;
     cachedCalendarBundle = null;
     cachedPlanMeta = null;
+  }
+
+  async function loadCachedOrFreshSectionDocsRoute(idToken?: string) {
+    const nowWall = Date.now();
+    if (
+      metadataCacheTtlMs > 0 &&
+      cachedSectionDocs &&
+      nowWall - cachedSectionDocs.fetchedAtMs < metadataCacheTtlMs
+    ) {
+      return cachedSectionDocs.docs;
+    }
+    const docs = await listAllDocsPaginated(db, 'sections', idToken || '');
+    if (metadataCacheTtlMs > 0) {
+      cachedSectionDocs = { fetchedAtMs: nowWall, docs };
+    }
+    return docs;
+  }
+
+  async function loadCachedOrFreshCalendarBundleRoute(idToken?: string) {
+    const nowWall = Date.now();
+    if (
+      metadataCacheTtlMs > 0 &&
+      cachedCalendarBundle &&
+      nowWall - cachedCalendarBundle.fetchedAtMs < metadataCacheTtlMs
+    ) {
+      return cachedCalendarBundle.bundle;
+    }
+    const bundle = await loadAcademicCalendarBundle(db, idToken);
+    if (metadataCacheTtlMs > 0) {
+      cachedCalendarBundle = { fetchedAtMs: nowWall, bundle };
+    }
+    return bundle;
   }
 
   let healthSnapshot: SchedulerHealthSnapshot = {
@@ -2698,6 +2733,27 @@ export function createScheduleNotificationController(options: ScheduleNotificati
     });
   }
 
+  const pushIndexMaintainer = createPushSectionIndexMaintainer({
+    db,
+    hasAdminDb: () => options.hasAdminDb !== false,
+    now: getNow,
+    onLog: options.onLog,
+    retryBaseDelayMs: options.pushIndexSyncRetryBaseDelayMs,
+    maxAttempts: options.pushIndexSyncMaxRetries,
+  });
+
+  function enqueueUserPushIndexSync(uid: string, idToken = ''): void {
+    pushIndexMaintainer.enqueue(uid, idToken);
+  }
+
+  async function flushPendingPushIndexSyncs(timeoutMs = 1500) {
+    return pushIndexMaintainer.flush(timeoutMs);
+  }
+
+  async function drainPendingPushIndexSyncs(idToken = '', maxBatch = 10) {
+    return pushIndexMaintainer.drainDurablePending(idToken, maxBatch);
+  }
+
   function recordBudgetAndEmitWarnings(
     dateString: string,
     metrics: SchedulerTickReadMetrics,
@@ -3009,6 +3065,10 @@ export function createScheduleNotificationController(options: ScheduleNotificati
             idToken,
           })
         );
+
+        if (duePlans.length > 0 && options.hasAdminDb !== false) {
+          await pushIndexMaintainer.drainDurablePending(idToken, 10).catch(() => {});
+        }
 
         let morningAlertsTriggered = 0;
         let pre30AlertsTriggered = 0;
@@ -3376,11 +3436,18 @@ export function createScheduleNotificationController(options: ScheduleNotificati
                     }
                   }
                 }
-                // Fallback direct doc lookup for any indexed member whose `users` doc didn't store `uid` field
-                for (const uid of eligibleUids) {
-                  if (!liveUsersByUid.has(uid)) {
-                    const uDoc = await tickDb.getDoc('users', uid, idToken).catch(() => null);
-                    if (uDoc) liveUsersByUid.set(uid, { ...uDoc, uid });
+                // Fallback direct doc lookup in bounded parallel batches for indexed members whose `users` doc lacked `uid` field
+                const missingMemberUids = eligibleUids.filter((uid) => !liveUsersByUid.has(uid));
+                for (let i = 0; i < missingMemberUids.length; i += 15) {
+                  const batch = missingMemberUids.slice(i, i + 15);
+                  const fetched = await Promise.all(
+                    batch.map(async (uid) => ({
+                      uid,
+                      uDoc: await tickDb.getDoc('users', uid, idToken).catch(() => null),
+                    }))
+                  );
+                  for (const item of fetched) {
+                    if (item.uDoc) liveUsersByUid.set(item.uid, { ...item.uDoc, uid: item.uid });
                   }
                 }
               });
@@ -5108,7 +5175,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
     try {
       const userDoc = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
       const roles = normalizeRoleList(userDoc);
-      const isAdmin = isMasterAdminEmailPolicy(caller.email) || roles.includes('admin') || roles.includes('master_admin');
+      const isAdmin = await isCallerMasterAdmin(caller);
       const isCR = (Boolean(userDoc?.isCR) || cleanStr(userDoc?.crStatus).toLowerCase() === 'active' || roles.includes('cr')) &&
         cleanStr(userDoc?.crStatus).toLowerCase() !== 'revoked';
       const isGR = (Boolean(userDoc?.isGR) || cleanStr(userDoc?.grStatus).toLowerCase() === 'active' || roles.includes('gr')) &&
@@ -5133,8 +5200,26 @@ export function createScheduleNotificationController(options: ScheduleNotificati
       // Enforce strict section scope for CR/GR callers (Teachers & Master Admin may sync published schedules)
       if (!isAdmin && !isTeacher) {
         const [crAssignments, grAssignments] = await Promise.all([
-          db.listDocs('crAssignments', caller.idToken, 300).catch(() => []),
-          db.listDocs('grAssignments', caller.idToken, 300).catch(() => []),
+          typeof db.queryDocs === 'function'
+            ? db
+                .queryDocs(
+                  'crAssignments',
+                  [{ field: 'uid', op: 'EQUAL', value: caller.uid }],
+                  caller.idToken,
+                  50
+                )
+                .catch(() => [])
+            : db.listDocs('crAssignments', caller.idToken, 300).catch(() => []),
+          typeof db.queryDocs === 'function'
+            ? db
+                .queryDocs(
+                  'grAssignments',
+                  [{ field: 'uid', op: 'EQUAL', value: caller.uid }],
+                  caller.idToken,
+                  50
+                )
+                .catch(() => [])
+            : db.listDocs('grAssignments', caller.idToken, 300).catch(() => []),
         ]);
         const callerContexts: Array<{
           assignedClass?: string;
@@ -5229,7 +5314,14 @@ export function createScheduleNotificationController(options: ScheduleNotificati
 
       res.json({ success: true, classKey, plansUpdated });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to sync schedule alert config.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'scheduleNotifications.syncSchedule',
+        fallbackStatus: 500,
+        fallbackCode: 'SYNC_SCHEDULE_FAILED',
+        fallbackMessage: 'Failed to sync schedule alert config.',
+      });
     }
   });
 
@@ -5245,8 +5337,83 @@ export function createScheduleNotificationController(options: ScheduleNotificati
     try {
       const nowMs = getNow();
       const userDoc = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
-      const assignedClass = cleanStr(req.body?.classId || req.body?.assignedClass || userDoc?.assignedClass);
-      const sectionId = cleanStr(req.body?.sectionId || userDoc?.sectionId);
+      const userStatus = cleanStr(userDoc?.status || 'active').toLowerCase();
+      if (userDoc && (userStatus === 'suspended' || userStatus === 'deleted' || userDoc.isDeleted === true)) {
+        res.status(403).json({
+          error: 'Suspended or inactive accounts cannot query class schedule alerts.',
+          code: 'ACCOUNT_SUSPENDED',
+        });
+        return;
+      }
+
+      const roles = normalizeRoleList(userDoc);
+      const isAdmin = await isCallerMasterAdmin(caller);
+      const isActiveTeacher =
+        roles.includes('teacher') && cleanStr(userDoc?.teacherStatus).toLowerCase() !== 'revoked';
+
+      const requestedAssignedClass = cleanStr(req.body?.classId || req.body?.assignedClass);
+      const requestedSectionId = cleanStr(req.body?.sectionId);
+
+      // Authoritatively prevent cross-section schedule metadata leakage for non-admin/non-teacher callers
+      if (!isAdmin && !isActiveTeacher && (requestedAssignedClass || requestedSectionId)) {
+        const callerSectionContexts: Array<{
+          assignedClass?: string;
+          className?: string;
+          sectionName?: string;
+          sectionId?: string;
+        }> = [];
+        if (cleanStr(userDoc?.assignedClass) || cleanStr(userDoc?.sectionId)) {
+          callerSectionContexts.push({
+            assignedClass: cleanStr(userDoc?.assignedClass),
+            className: cleanStr(userDoc?.className),
+            sectionName: cleanStr(userDoc?.sectionName),
+            sectionId: cleanStr(userDoc?.sectionId),
+          });
+        }
+        if (callerSectionContexts.length === 0 && typeof db.queryDocs === 'function') {
+          const enrollments = await db
+            .queryDocs(
+              'studentEnrollments',
+              [{ field: 'studentUid', op: 'EQUAL', value: caller.uid }],
+              caller.idToken,
+              20
+            )
+            .catch(() => []);
+          for (const enr of enrollments) {
+            const d = enr.data || {};
+            if (cleanStr(d.status || 'active').toLowerCase() !== 'active') continue;
+            if (cleanStr(d.assignedClass) || cleanStr(d.sectionId)) {
+              callerSectionContexts.push({
+                assignedClass: cleanStr(d.assignedClass),
+                className: cleanStr(d.className),
+                sectionName: cleanStr(d.sectionName),
+                sectionId: cleanStr(d.sectionId),
+              });
+            }
+          }
+        }
+        if (callerSectionContexts.length > 0) {
+          const classMatches =
+            !requestedAssignedClass ||
+            callerSectionContexts.some((ctx) => doClassSectionLabelsMatch(requestedAssignedClass, ctx));
+          const sectionMatches =
+            !requestedSectionId ||
+            callerSectionContexts.every((ctx) => !ctx.sectionId) ||
+            callerSectionContexts.some(
+              (ctx) => ctx.sectionId && ctx.sectionId.toLowerCase() === requestedSectionId.toLowerCase()
+            );
+          if (!classMatches || !sectionMatches) {
+            res.status(403).json({
+              error: 'You can only check schedule alerts for your own assigned class section.',
+              code: 'SECTION_SCOPE_MISMATCH',
+            });
+            return;
+          }
+        }
+      }
+
+      const assignedClass = cleanStr(requestedAssignedClass || userDoc?.assignedClass);
+      const sectionId = cleanStr(requestedSectionId || userDoc?.sectionId);
 
       if (!assignedClass) {
         const k = getKarachiDateTime(new Date(nowMs));
@@ -5292,10 +5459,28 @@ export function createScheduleNotificationController(options: ScheduleNotificati
 
       const karachi = getKarachiDateTime(new Date(nowMs));
       const [overrideDocs, exceptionDocs, sectionDocs, calendarBundle] = await Promise.all([
-        listAllDocsPaginated(db, 'scheduleOverrides', caller.idToken),
-        listAllDocsPaginated(db, 'classScheduleExceptions', caller.idToken),
-        listAllDocsPaginated(db, 'sections', caller.idToken),
-        loadAcademicCalendarBundle(db, caller.idToken),
+        typeof db.queryDocs === 'function'
+          ? db
+              .queryDocs(
+                'scheduleOverrides',
+                [{ field: 'date', op: 'EQUAL', value: karachi.dateString }],
+                caller.idToken,
+                200
+              )
+              .catch(() => listAllDocsPaginated(db, 'scheduleOverrides', caller.idToken))
+          : listAllDocsPaginated(db, 'scheduleOverrides', caller.idToken),
+        typeof db.queryDocs === 'function'
+          ? db
+              .queryDocs(
+                'classScheduleExceptions',
+                [{ field: 'occurrenceDate', op: 'EQUAL', value: karachi.dateString }],
+                caller.idToken,
+                200
+              )
+              .catch(() => listAllDocsPaginated(db, 'classScheduleExceptions', caller.idToken))
+          : listAllDocsPaginated(db, 'classScheduleExceptions', caller.idToken),
+        loadCachedOrFreshSectionDocsRoute(caller.idToken),
+        loadCachedOrFreshCalendarBundleRoute(caller.idToken),
       ]);
       const sectionScopeByClassKey = buildSectionScopeByClassKey(sectionDocs);
       const matchedSectionScope = sectionScopeByClassKey.get(classKey);
@@ -5391,7 +5576,14 @@ export function createScheduleNotificationController(options: ScheduleNotificati
         },
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Schedule alert status check failed.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'scheduleNotifications.studentSync',
+        fallbackStatus: 500,
+        fallbackCode: 'STUDENT_SYNC_FAILED',
+        fallbackMessage: 'Schedule alert status check failed.',
+      });
     }
   });
 
@@ -5408,8 +5600,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
       const nowMs = getNow();
       const userDoc = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
       const roles = normalizeRoleList(userDoc);
-      const isAdmin =
-        isMasterAdminEmailPolicy(caller.email) || roles.includes('admin') || roles.includes('master_admin');
+      const isAdmin = await isCallerMasterAdmin(caller);
       const isTeacher =
         roles.includes('teacher') && cleanStr(userDoc?.teacherStatus).toLowerCase() !== 'revoked';
 
@@ -5425,11 +5616,38 @@ export function createScheduleNotificationController(options: ScheduleNotificati
       const [schedules, overrideDocs, exceptionDocs, teacherAssignmentDocs, sectionDocs, calendarBundle] =
         await Promise.all([
           resolveAllPublishedSchedules(caller.idToken),
-          listAllDocsPaginated(db, 'scheduleOverrides', caller.idToken),
-          listAllDocsPaginated(db, 'classScheduleExceptions', caller.idToken),
-          listAllDocsPaginated(db, 'subjectTeacherAssignments', caller.idToken),
-          listAllDocsPaginated(db, 'sections', caller.idToken),
-          loadAcademicCalendarBundle(db, caller.idToken),
+          typeof db.queryDocs === 'function'
+            ? db
+                .queryDocs(
+                  'scheduleOverrides',
+                  [{ field: 'date', op: 'EQUAL', value: karachi.dateString }],
+                  caller.idToken,
+                  200
+                )
+                .catch(() => listAllDocsPaginated(db, 'scheduleOverrides', caller.idToken))
+            : listAllDocsPaginated(db, 'scheduleOverrides', caller.idToken),
+          typeof db.queryDocs === 'function'
+            ? db
+                .queryDocs(
+                  'classScheduleExceptions',
+                  [{ field: 'occurrenceDate', op: 'EQUAL', value: karachi.dateString }],
+                  caller.idToken,
+                  200
+                )
+                .catch(() => listAllDocsPaginated(db, 'classScheduleExceptions', caller.idToken))
+            : listAllDocsPaginated(db, 'classScheduleExceptions', caller.idToken),
+          typeof db.queryDocs === 'function'
+            ? db
+                .queryDocs(
+                  'subjectTeacherAssignments',
+                  [{ field: 'teacherUid', op: 'EQUAL', value: caller.uid }],
+                  caller.idToken,
+                  200
+                )
+                .catch(() => listAllDocsPaginated(db, 'subjectTeacherAssignments', caller.idToken))
+            : listAllDocsPaginated(db, 'subjectTeacherAssignments', caller.idToken),
+          loadCachedOrFreshSectionDocsRoute(caller.idToken),
+          loadCachedOrFreshCalendarBundleRoute(caller.idToken),
         ]);
 
       const sectionScopeByClassKey = buildSectionScopeByClassKey(sectionDocs);
@@ -5500,14 +5718,16 @@ export function createScheduleNotificationController(options: ScheduleNotificati
             : 'not_due';
 
       let pre30AlreadySentCount = 0;
-      for (const dueClass of evalRes.duePre30Classes) {
-        const pre30DocId = `teacher_sched_pre30_${safeUid}_${dueClass.classKey}_${evalRes.dateString}_${safeIdSegment(dueClass.occurrence.entryId)}_${safeUid}`;
-        const existingPre30 =
-          existingCombined ||
-          (await db.getDoc('notifications', pre30DocId, caller.idToken).catch(() => null));
-        if (existingPre30) {
-          pre30AlreadySentCount += 1;
-        }
+      if (existingCombined) {
+        pre30AlreadySentCount = evalRes.duePre30Classes.length;
+      } else if (evalRes.duePre30Classes.length > 0) {
+        const pre30Docs = await Promise.all(
+          evalRes.duePre30Classes.map((dueClass) => {
+            const pre30DocId = `teacher_sched_pre30_${safeUid}_${dueClass.classKey}_${evalRes.dateString}_${safeIdSegment(dueClass.occurrence.entryId)}_${safeUid}`;
+            return db.getDoc('notifications', pre30DocId, caller.idToken).catch(() => null);
+          })
+        );
+        pre30AlreadySentCount = pre30Docs.filter(Boolean).length;
       }
 
       res.json({
@@ -5532,7 +5752,14 @@ export function createScheduleNotificationController(options: ScheduleNotificati
         })),
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Teacher schedule alert status check failed.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'scheduleNotifications.teacherSync',
+        fallbackStatus: 500,
+        fallbackCode: 'TEACHER_SYNC_FAILED',
+        fallbackMessage: 'Teacher schedule alert status check failed.',
+      });
     }
   });
 
@@ -5549,13 +5776,30 @@ export function createScheduleNotificationController(options: ScheduleNotificati
       const karachi = getKarachiDateTime(new Date(nowMs));
       const [userDoc, crAssignments, grAssignments] = await Promise.all([
         db.getDoc('users', caller.uid, caller.idToken).catch(() => null),
-        db.listDocs('crAssignments', caller.idToken, 300).catch(() => []),
-        db.listDocs('grAssignments', caller.idToken, 300).catch(() => []),
+        typeof db.queryDocs === 'function'
+          ? db
+              .queryDocs(
+                'crAssignments',
+                [{ field: 'uid', op: 'EQUAL', value: caller.uid }],
+                caller.idToken,
+                50
+              )
+              .catch(() => [])
+          : db.listDocs('crAssignments', caller.idToken, 300).catch(() => []),
+        typeof db.queryDocs === 'function'
+          ? db
+              .queryDocs(
+                'grAssignments',
+                [{ field: 'uid', op: 'EQUAL', value: caller.uid }],
+                caller.idToken,
+                50
+              )
+              .catch(() => [])
+          : db.listDocs('grAssignments', caller.idToken, 300).catch(() => []),
       ]);
 
       const roles = normalizeRoleList(userDoc);
-      const isAdmin =
-        isMasterAdminEmailPolicy(caller.email) || roles.includes('admin') || roles.includes('master_admin');
+      const isAdmin = await isCallerMasterAdmin(caller);
 
       const callerActiveCR = crAssignments.find((a) => {
         const d = a.data || {};
@@ -5658,30 +5902,46 @@ export function createScheduleNotificationController(options: ScheduleNotificati
       }
 
       const classKey = cleanScheduleClassKey(requestedClass);
-      const [schedDocDirect, allSchedDocs, allConfigDocs, teacherAssignmentDocs, subjectDocs, userDocs] =
-        await Promise.all([
-          db.getDoc('schedules', `schedule_${classKey}`, caller.idToken).catch(() => null),
+      const [schedDocDirect, configDocDirect, directAssignmentDocs] = await Promise.all([
+        db.getDoc('schedules', `schedule_${classKey}`, caller.idToken).catch(() => null),
+        db.getDoc('scheduleNotificationConfigs', classKey, caller.idToken).catch(() => null),
+        typeof db.queryDocs === 'function'
+          ? db
+              .queryDocs(
+                'subjectTeacherAssignments',
+                [{ field: 'assignedClass', op: 'EQUAL', value: requestedClass }],
+                caller.idToken,
+                100
+              )
+              .catch(() => [])
+          : Promise.resolve([]),
+      ]);
+
+      let matchedSchedFromList: Record<string, any> | null =
+        configDocDirect && configDocDirect.status !== 'draft' && Array.isArray(configDocDirect.items)
+          ? configDocDirect
+          : null;
+
+      if ((!schedDocDirect || !Array.isArray(schedDocDirect.items)) && !matchedSchedFromList && !mirroredSchedulesByClassKey.has(classKey)) {
+        const [allSchedDocs, allConfigDocs] = await Promise.all([
           db.listDocs('schedules', caller.idToken, 200).catch(() => []),
           db.listDocs('scheduleNotificationConfigs', caller.idToken, 200).catch(() => []),
-          db.listDocs('subjectTeacherAssignments', caller.idToken, 500).catch(() => []),
-          db.listDocs('subjects', caller.idToken, 500).catch(() => []),
-          db.listDocs('users', caller.idToken, 1000).catch(() => []),
         ]);
-
-      const matchedSchedFromList =
-        allSchedDocs.find(
-          (doc) =>
-            doc.data?.status !== 'draft' &&
-            Array.isArray(doc.data?.items) &&
-            doClassSectionLabelsMatch(cleanStr(doc.data?.classId), { assignedClass: requestedClass })
-        )?.data ||
-        allConfigDocs.find(
-          (doc) =>
-            doc.data?.status !== 'draft' &&
-            Array.isArray(doc.data?.items) &&
-            doClassSectionLabelsMatch(cleanStr(doc.data?.classId), { assignedClass: requestedClass })
-        )?.data ||
-        null;
+        matchedSchedFromList =
+          allSchedDocs.find(
+            (doc) =>
+              doc.data?.status !== 'draft' &&
+              Array.isArray(doc.data?.items) &&
+              doClassSectionLabelsMatch(cleanStr(doc.data?.classId), { assignedClass: requestedClass })
+          )?.data ||
+          allConfigDocs.find(
+            (doc) =>
+              doc.data?.status !== 'draft' &&
+              Array.isArray(doc.data?.items) &&
+              doClassSectionLabelsMatch(cleanStr(doc.data?.classId), { assignedClass: requestedClass })
+          )?.data ||
+          null;
+      }
 
       const schedDoc = schedDocDirect || matchedSchedFromList;
       const scheduleItems: any[] = Array.isArray(schedDoc?.items)
@@ -5714,22 +5974,17 @@ export function createScheduleNotificationController(options: ScheduleNotificati
       const resolvedRoom = cleanStr(matchedEntry?.room || roomInput || 'Classroom');
 
       // Authoritatively resolve the real teacher UID, email & name (NEVER guess emails!)
-      const activeAssignments = normalizeActiveTeacherAssignmentDocs(teacherAssignmentDocs);
-      const usersByUid = new Map<string, Record<string, any>>();
-      const usersByEmail = new Map<string, Record<string, any>>();
-      for (const u of userDocs) {
-        const d = u.data || {};
-        const uid = cleanStr(d.uid || u.id);
-        const em = cleanStr(d.email).toLowerCase();
-        if (uid) usersByUid.set(uid, { ...d, uid });
-        if (em) usersByEmail.set(em, { ...d, uid });
-      }
-
       let resolvedTeacherUid = cleanStr(matchedEntry?.teacherUid || hintedTeacherUid);
       let resolvedTeacherEmail = cleanStr(matchedEntry?.teacherEmail || hintedTeacherEmail).toLowerCase();
       let resolvedTeacherName = cleanStr(matchedEntry?.teacherName || hintedTeacherName);
 
-      // Lookup active subjectTeacherAssignment for this exact section + subject
+      // Lookup active subjectTeacherAssignment (avoid full listDocs when direct query or schedule slot already provides assignment)
+      let teacherAssignmentDocs = directAssignmentDocs;
+      if (teacherAssignmentDocs.length === 0 && (!resolvedTeacherUid || !resolvedTeacherEmail)) {
+        teacherAssignmentDocs = await db.listDocs('subjectTeacherAssignments', caller.idToken, 500).catch(() => []);
+      }
+      const activeAssignments = normalizeActiveTeacherAssignmentDocs(teacherAssignmentDocs);
+
       const matchedAssignment = activeAssignments.find((a) => {
         if (matchedEntry) {
           return doesScheduleEntryBelongToTeacherAssignment({
@@ -5774,40 +6029,80 @@ export function createScheduleNotificationController(options: ScheduleNotificati
         }
       }
 
-      // Fallback to subjects collection record if still unresolved
+      // Fallback to direct subject doc (then listDocs only if unresolved)
       if (!resolvedTeacherUid || !resolvedTeacherEmail) {
-        const matchedSubjectDoc = subjectDocs.find((s) => {
-          const d = s.data || {};
-          if (resolvedSubjectId && (s.id === resolvedSubjectId || cleanStr(d.id) === resolvedSubjectId)) {
-            return true;
-          }
-          if (
-            resolvedSubjectName &&
-            cleanStr(d.name || d.subjectName).toLowerCase() === resolvedSubjectName.toLowerCase() &&
-            (!d.assignedClass || doClassSectionLabelsMatch(requestedClass, { assignedClass: cleanStr(d.assignedClass) }))
-          ) {
-            return true;
-          }
-          return false;
-        });
-        if (matchedSubjectDoc?.data) {
-          if (!resolvedTeacherUid) resolvedTeacherUid = cleanStr(matchedSubjectDoc.data.teacherUid);
+        let matchedSubjectData: Record<string, any> | null = null;
+        if (resolvedSubjectId) {
+          const [directSub, directPublicOffering] = await Promise.all([
+            db.getDoc('subjects', resolvedSubjectId, caller.idToken).catch(() => null),
+            db.getDoc('publicSubjectOfferings', resolvedSubjectId, caller.idToken).catch(() => null),
+          ]);
+          matchedSubjectData = directSub || directPublicOffering;
+        }
+        if (!matchedSubjectData) {
+          const [privateSubjectDocs, publicOfferingDocs] = await Promise.all([
+            db.listDocs('subjects', caller.idToken, 500).catch(() => []),
+            db.listDocs('publicSubjectOfferings', caller.idToken, 500).catch(() => []),
+          ]);
+          const subjectDocs = privateSubjectDocs.length > 0 ? privateSubjectDocs : publicOfferingDocs;
+          const matchedSubjectDoc = subjectDocs.find((s) => {
+            const d = s.data || {};
+            if (resolvedSubjectId && (s.id === resolvedSubjectId || cleanStr(d.id) === resolvedSubjectId)) {
+              return true;
+            }
+            if (
+              resolvedSubjectName &&
+              cleanStr(d.name || d.subjectName).toLowerCase() === resolvedSubjectName.toLowerCase() &&
+              (!d.assignedClass || doClassSectionLabelsMatch(requestedClass, { assignedClass: cleanStr(d.assignedClass) }))
+            ) {
+              return true;
+            }
+            return false;
+          });
+          matchedSubjectData = matchedSubjectDoc?.data || null;
+        }
+        if (matchedSubjectData) {
+          if (!resolvedTeacherUid) resolvedTeacherUid = cleanStr(matchedSubjectData.teacherUid);
           if (!resolvedTeacherEmail) {
-            resolvedTeacherEmail = cleanStr(matchedSubjectDoc.data.teacherEmail).toLowerCase();
+            resolvedTeacherEmail = cleanStr(matchedSubjectData.teacherEmail).toLowerCase();
           }
           if (!resolvedTeacherName) {
-            resolvedTeacherName = cleanStr(matchedSubjectDoc.data.teacherName || matchedSubjectDoc.data.teacher);
+            resolvedTeacherName = cleanStr(
+              matchedSubjectData.teacherName || matchedSubjectData.teacher || matchedSubjectData.assignedTeacher
+            );
           }
         }
       }
 
-      // Hydrate missing UID/email/name from authoritative users collection
+      // Targeted hydration from users collection (getDoc / queryDocs first; avoid scanning all 1000 users!)
       if (!resolvedTeacherUid && resolvedTeacherEmail) {
-        const u = usersByEmail.get(resolvedTeacherEmail);
-        if (u?.uid) resolvedTeacherUid = cleanStr(u.uid);
+        let userByEmail: Record<string, any> | null = null;
+        if (typeof db.queryDocs === 'function') {
+          const qUsers = await db
+            .queryDocs('users', [{ field: 'email', op: 'EQUAL', value: resolvedTeacherEmail }], caller.idToken, 5)
+            .catch(() => []);
+          userByEmail = qUsers[0]?.data || null;
+          if (userByEmail && !userByEmail.uid && qUsers[0]?.id) {
+            userByEmail = { ...userByEmail, uid: qUsers[0].id };
+          }
+        } else {
+          const userDocs = await db.listDocs('users', caller.idToken, 1000).catch(() => []);
+          const found = userDocs.find(
+            (u) => cleanStr(u.data?.email).toLowerCase() === resolvedTeacherEmail
+          );
+          if (found) {
+            userByEmail = { ...found.data, uid: cleanStr(found.data?.uid || found.id) };
+          }
+        }
+        if (userByEmail?.uid) {
+          resolvedTeacherUid = cleanStr(userByEmail.uid);
+          if (!resolvedTeacherName && userByEmail.name) {
+            resolvedTeacherName = cleanStr(userByEmail.name);
+          }
+        }
       }
-      if (resolvedTeacherUid) {
-        const u = usersByUid.get(resolvedTeacherUid);
+      if (resolvedTeacherUid && (!resolvedTeacherEmail || !resolvedTeacherName)) {
+        const u = await db.getDoc('users', resolvedTeacherUid, caller.idToken).catch(() => null);
         if (u) {
           if (!resolvedTeacherEmail && u.email) {
             resolvedTeacherEmail = cleanStr(u.email).toLowerCase();
@@ -5992,7 +6287,14 @@ export function createScheduleNotificationController(options: ScheduleNotificati
         pushConfigured: isPushVapidConfigured(),
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to notify teacher.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'scheduleNotifications.notifyTeacher',
+        fallbackStatus: 500,
+        fallbackCode: 'NOTIFY_TEACHER_FAILED',
+        fallbackMessage: 'Failed to notify teacher.',
+      });
     }
   });
 
@@ -6008,7 +6310,6 @@ export function createScheduleNotificationController(options: ScheduleNotificati
       const category = cleanStr(req.body?.category) as PwaNotificationCategory;
       if (
         ![
-          'announcements',
           'cancellations',
           'assignments',
           'marks',
@@ -6050,91 +6351,49 @@ export function createScheduleNotificationController(options: ScheduleNotificati
       const eventType = cleanStr(req.body?.eventType) || category;
       const eventId = cleanStr(req.body?.eventId) || `${eventType}_${getNow()}`;
       const rawGender = cleanStr(req.body?.targetGender).toLowerCase();
-      const targetGender: AnnouncementGenderTarget =
+      const targetGender: BroadcastGenderTarget =
         rawGender === 'male' || rawGender === 'female' ? rawGender : 'all';
 
-      const isAnnouncement =
-        category === 'announcements' || eventType === 'announcement_published';
+      const scopeVerdict = await validateStaffBroadcastScope({
+        db,
+        caller,
+        userDoc,
+        sectionId: cleanStr(req.body?.sectionId) || null,
+        classId: cleanStr(req.body?.classId) || null,
+        targetClass: cleanStr(req.body?.targetClass) || null,
+        subjectId: cleanStr(req.body?.subjectId) || null,
+        recipientUids: explicitRecipientUids,
+        audienceRoles,
+      });
 
-      let recipients: Array<{ uid: string; email?: string; role?: string }> = [];
-      let classId: string | null = null;
-      let sectionId: string | null = null;
-      let targetClass: string | null = null;
-      let senderRole: string | undefined;
-
-      if (isAnnouncement) {
-        const resolution = await authorizeAndResolveAnnouncementRecipients({
-          db,
-          caller,
-          userDoc,
-          requestedAudienceRoles: audienceRoles,
-          requestedTeacherAudienceMode: cleanStr(req.body?.teacherAudienceMode) || null,
-          requestedClassId: cleanStr(req.body?.classId) || null,
-          requestedSectionId: cleanStr(req.body?.sectionId) || null,
-          requestedTargetClass: cleanStr(req.body?.targetClass) || null,
-          requestedSubjectId: cleanStr(req.body?.subjectId) || null,
-          requestedRecipientUids: explicitRecipientUids,
-          targetGender,
-          excludeAuthor: true,
+      if (!scopeVerdict.allowed) {
+        res.status(scopeVerdict.statusCode || 403).json({
+          error:
+            scopeVerdict.error ||
+            'Only Master Admin, active Teachers, CRs, or GRs can broadcast portal notifications.',
+          code: scopeVerdict.code || 'FORBIDDEN',
         });
-
-        if (!resolution.ok) {
-          res.status(resolution.statusCode).json({
-            error: resolution.error,
-            code: resolution.code,
-          });
-          return;
-        }
-
-        senderRole = resolution.senderRole;
-        recipients = resolution.recipients;
-        classId = resolution.effectiveScope.classId;
-        sectionId = resolution.effectiveScope.sectionId;
-        targetClass = resolution.effectiveScope.targetClass;
-      } else {
-        const scopeVerdict = await validateStaffBroadcastScope({
-          db,
-          caller,
-          userDoc,
-          sectionId: cleanStr(req.body?.sectionId) || null,
-          classId: cleanStr(req.body?.classId) || null,
-          targetClass: cleanStr(req.body?.targetClass) || null,
-          subjectId: cleanStr(req.body?.subjectId) || null,
-          recipientUids: explicitRecipientUids,
-          audienceRoles,
-        });
-
-        if (!scopeVerdict.allowed) {
-          res.status(scopeVerdict.statusCode || 403).json({
-            error:
-              scopeVerdict.error ||
-              'Only Master Admin, active Teachers, CRs, or GRs can broadcast portal notifications.',
-            code: scopeVerdict.code || 'FORBIDDEN',
-          });
-          return;
-        }
-
-        classId = scopeVerdict.effectiveClassId;
-        sectionId = scopeVerdict.effectiveSectionId;
-        targetClass = scopeVerdict.effectiveTargetClass;
-
-        recipients = await resolveAuthoritativeSystemEventRecipients({
-          db,
-          caller,
-          idToken: caller.idToken,
-          isAdmin: Boolean(scopeVerdict.roleSummary?.isAdmin),
-          category,
-          classId,
-          sectionId,
-          targetClass,
-          audienceRoles,
-          targetGender,
-          explicitRecipientUids,
-          excludeUid: caller.uid,
-        });
+        return;
       }
 
-      const announcementId = cleanStr(req.body?.announcementId) || (isAnnouncement ? eventId : null);
+      const classId = scopeVerdict.effectiveClassId;
+      const sectionId = scopeVerdict.effectiveSectionId;
+      const targetClass = scopeVerdict.effectiveTargetClass;
+
+      const recipients = await resolveAuthoritativeSystemEventRecipients({
+        db,
+        caller,
+        idToken: caller.idToken,
+        isAdmin: Boolean(scopeVerdict.roleSummary?.isAdmin),
+        category,
+        classId,
+        sectionId,
+        targetClass,
+        audienceRoles,
+        targetGender,
+        explicitRecipientUids,
+        excludeUid: caller.uid,
+      });
 
       const result = await fanOutNotificationsAndPush({
         db,
@@ -6147,7 +6406,6 @@ export function createScheduleNotificationController(options: ScheduleNotificati
         body,
         url: sanitizeNotificationTargetUrl(rawUrl || '/home'),
         eventId,
-        announcementId,
         senderUid: caller.uid,
         nowMs: getNow(),
         actionTab: cleanStr(req.body?.actionTab) || undefined,
@@ -6163,11 +6421,17 @@ export function createScheduleNotificationController(options: ScheduleNotificati
 
       res.json({
         success: true,
-        ...(senderRole ? { senderRole } : {}),
         ...result,
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Broadcast notification failed.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'scheduleNotifications.broadcastEvent',
+        fallbackStatus: 500,
+        fallbackCode: 'BROADCAST_FAILED',
+        fallbackMessage: 'Broadcast notification failed.',
+      });
     }
   });
 
@@ -6324,19 +6588,11 @@ export function createScheduleNotificationController(options: ScheduleNotificati
   async function isCallerMasterAdmin(
     caller: InvitationVerifiedCaller | null
   ): Promise<boolean> {
-    if (!caller) return false;
-    if (isMasterAdminEmailPolicy(caller.email)) return true;
-    const [userDoc, adminDoc] = await Promise.all([
-      db.getDoc('users', caller.uid, caller.idToken).catch(() => null),
-      db.getDoc('admins', caller.uid, caller.idToken).catch(() => null),
-    ]);
-    const status = cleanStr(userDoc?.status || 'active').toLowerCase();
-    if (status === 'suspended' || status === 'deleted' || status === 'inactive') {
-      return false;
-    }
-    if (adminDoc) return true;
-    const roles = normalizeRoleList(userDoc);
-    return roles.includes('master_admin') || roles.includes('admin');
+    const verdict = await evaluateMasterAdminAuthorization({
+      caller,
+      getDoc: (collection, docId, token) => db.getDoc(collection, docId, token),
+    });
+    return verdict.allowed;
   }
 
   function parseSimulatedNowMs(input?: {
@@ -7210,8 +7466,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
     try {
       const userDoc = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
       const roles = normalizeRoleList(userDoc);
-      const isAdmin =
-        isMasterAdminEmailPolicy(caller.email) || roles.includes('admin') || roles.includes('master_admin');
+      const isAdmin = await isCallerMasterAdmin(caller);
       const isTeacher =
         roles.includes('teacher') && cleanStr(userDoc?.teacherStatus).toLowerCase() !== 'revoked';
       const isRep =
@@ -7235,7 +7490,160 @@ export function createScheduleNotificationController(options: ScheduleNotificati
         updatedAt: indexDoc.updatedAt,
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to sync section notification index.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'scheduleNotifications.syncRecipientIndex',
+        fallbackStatus: 500,
+        fallbackCode: 'SYNC_RECIPIENT_INDEX_FAILED',
+        fallbackMessage: 'Failed to sync section notification index.',
+      });
+    }
+  });
+
+  // 9. Unread 24-Hour Catch-Up Endpoint for Offline-to-Online Reconnect OS Alert Replay
+  router.get('/missed-unread', async (req: Request, res: Response) => {
+    const caller = await authenticate(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      return;
+    }
+
+    try {
+      const userDoc = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
+      const userStatus = cleanStr(userDoc?.status || 'active').toLowerCase();
+      if (userDoc && (userStatus === 'suspended' || userStatus === 'deleted' || userDoc.isDeleted === true)) {
+        res.status(403).json({
+          error: 'Suspended or inactive accounts cannot fetch missed notifications.',
+          code: 'ACCOUNT_SUSPENDED',
+        });
+        return;
+      }
+
+      const nowMs = getNow();
+      const lookbackHours = 24;
+      const defaultCutoffMs = nowMs - lookbackHours * 60 * 60 * 1000;
+      const rawSinceMs = Number(req.query?.sinceMs);
+      const effectiveCutoffMs =
+        Number.isFinite(rawSinceMs) && rawSinceMs > defaultCutoffMs && rawSinceMs <= nowMs
+          ? Math.floor(rawSinceMs)
+          : defaultCutoffMs;
+
+      let rawNotifications: Array<{ id: string; data: Record<string, any> }> = [];
+      if (typeof db.queryDocs === 'function') {
+        try {
+          rawNotifications = await db.queryDocs(
+            'notifications',
+            [{ field: 'recipientUid', op: 'EQUAL', value: caller.uid }],
+            caller.idToken,
+            60,
+            { orderBy: { field: 'timestamp', direction: 'desc' } }
+          );
+        } catch {
+          rawNotifications = await db.queryDocs(
+            'notifications',
+            [{ field: 'recipientUid', op: 'EQUAL', value: caller.uid }],
+            caller.idToken,
+            100
+          );
+        }
+      } else {
+        rawNotifications = (await db.listDocs('notifications', caller.idToken, 200)).filter(
+          (doc) => cleanStr(doc.data?.recipientUid) === caller.uid
+        );
+      }
+
+      const mapDocCategoryToPwa = (
+        rawCategory: unknown,
+        rawEventType: unknown
+      ): PwaNotificationCategory => {
+        const cat = cleanStr(rawCategory).toLowerCase();
+        const evt = cleanStr(rawEventType).toLowerCase();
+        if (cat === 'assignment' || cat === 'assignments') return 'assignments';
+        if (cat === 'marks') return 'marks';
+        if (cat === 'attendance') return 'attendance';
+        if (
+          cat === 'cancellations' ||
+          evt.includes('cancel') ||
+          evt.includes('restore')
+        ) {
+          return 'cancellations';
+        }
+        return 'scheduleReminders';
+      };
+
+      const resolveActionUrl = (data: Record<string, any>): string => {
+        const tab = cleanStr(data?.actionTarget?.tab).toLowerCase();
+        if (tab === 'assignments') return sanitizeNotificationTargetUrl('/assignments');
+        if (tab === 'progress' || tab === 'marks') return sanitizeNotificationTargetUrl('/progress');
+        if (tab === 'schedule') return sanitizeNotificationTargetUrl('/schedule');
+        if (tab === 'home') return sanitizeNotificationTargetUrl('/home');
+        if (typeof data?.url === 'string' && data.url.trim()) {
+          return sanitizeNotificationTargetUrl(data.url);
+        }
+        return '/home';
+      };
+
+      const items: Array<{
+        notificationId: string;
+        eventId: string;
+        category: PwaNotificationCategory;
+        eventType: string;
+        title: string;
+        body: string;
+        url: string;
+        timestamp: string;
+        timestampMs: number;
+      }> = [];
+
+      for (const row of rawNotifications) {
+        const data = row?.data;
+        if (!row?.id || !data) continue;
+        if (cleanStr(data.recipientUid) !== caller.uid) continue;
+        if (data.read === true) continue;
+
+        const tsStr = cleanStr(data.timestamp || data.createdAt);
+        if (!tsStr) continue;
+        const tsMs = Date.parse(tsStr);
+        if (Number.isNaN(tsMs) || tsMs < effectiveCutoffMs || tsMs > nowMs + 60_000) {
+          continue;
+        }
+
+        const eventType = cleanStr(data.eventType || data.sourceType || 'update');
+        const eventId = cleanStr(data.sourceId || data.exceptionId || row.id) || row.id;
+        items.push({
+          notificationId: row.id,
+          eventId,
+          category: mapDocCategoryToPwa(data.category, eventType),
+          eventType,
+          title: cleanStr(data.title || 'AWKUM ClassHub').slice(0, 120),
+          body: cleanStr(data.message || data.body || 'You have a new class update.').slice(0, 260),
+          url: resolveActionUrl(data),
+          timestamp: tsStr,
+          timestampMs: tsMs,
+        });
+      }
+
+      // Deliver chronologically oldest-missed -> newest-missed, capped safely to 25 items
+      items.sort((a, b) => a.timestampMs - b.timestampMs);
+      const bounded = items.slice(-25);
+
+      res.json({
+        success: true,
+        lookbackHours,
+        windowStartIso: new Date(effectiveCutoffMs).toISOString(),
+        count: bounded.length,
+        notifications: bounded,
+      });
+    } catch (err: any) {
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'scheduleNotifications.missedUnread',
+        fallbackStatus: 500,
+        fallbackCode: 'MISSED_NOTIFICATIONS_FETCH_FAILED',
+        fallbackMessage: 'Failed to load unread notifications from the last 24 hours.',
+      });
     }
   });
 
@@ -7265,6 +7673,10 @@ export function createScheduleNotificationController(options: ScheduleNotificati
     purgePlansForDeletedScope,
     syncSectionRecipientIndex,
     syncUserPushStateInSectionIndex,
+    enqueueUserPushIndexSync,
+    flushPendingPushIndexSyncs,
+    drainPendingPushIndexSyncs,
+    getPushIndexMaintainerStats: () => pushIndexMaintainer.getStats(),
     getReadBudgetSnapshot: (dateString?: string) =>
       readBudgetTracker.getSnapshot(dateString || getKarachiDateTime(new Date(getNow())).dateString),
     getLastTickReadMetrics: () => lastTickReadMetrics,

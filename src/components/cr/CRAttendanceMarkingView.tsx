@@ -22,10 +22,11 @@ import {
   getDailyAttendanceSession,
   saveDailyAttendanceSession,
   formatDateKey,
-  formatDisplayDate,
   StudentAttendanceRecord,
   getSubjectSessionKey,
 } from '../../lib/attendanceService';
+import { formatDisplayDateFromIso } from '../../lib/smartAttendancePolicy';
+import { getWeekdayForDateString, WEEKDAY_FULL_NAMES } from '../../lib/scheduleEngine';
 import { downloadAttendancePDF, markReportGenerated } from '../../lib/pdfReportService';
 import { shareAttendanceOnWhatsApp } from '../../lib/attendanceImageService';
 import { CRAttendanceCorrectionModal } from './CRAttendanceCorrectionModal';
@@ -33,7 +34,16 @@ import { CRPdfModal } from './CRPdfModal';
 
 interface CRAttendanceMarkingViewProps {
   assignedClass: string;
-  crUser: { id: string; name: string; email: string };
+  crUser: {
+    id: string;
+    uid?: string;
+    name: string;
+    email: string;
+    classId?: string;
+    className?: string;
+    sectionId?: string;
+    sectionName?: string;
+  };
   viewer?: AdminUser;
   roster: ClassStudentItem[];
   todaySubjectSessions?: AttendanceSession[];
@@ -89,15 +99,17 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
     }
   }, [preselectedSession, todaySubjectSessions]);
 
-  // Student status map: rollNumber -> 'present' | 'absent'
+  // Student status map: rollNumber -> 'present' | 'absent' (absence of key = 'unmarked')
   const [attendanceMap, setAttendanceMap] = useState<Record<string, 'present' | 'absent'>>({});
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterMode, setFilterMode] = useState<'all' | 'present' | 'absent'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'unmarked' | 'present' | 'absent'>('all');
 
   // Review & Confirmation Modal
   const [showReviewModal, setShowReviewModal] = useState(false);
+  const [acknowledgeUnmarked, setAcknowledgeUnmarked] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [whatsappFeedback, setWhatsappFeedback] = useState<string | null>(null);
 
   // Success Modal & PDF Modal
   const [savedSession, setSavedSession] = useState<AttendanceSession | null>(null);
@@ -123,17 +135,20 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
       setIsLoadingSession(false);
       setExistingSession(sess);
 
-      if (sess && isTrackFinalized(sess)) {
-        // Populate from existing finalized session for this gender track
+      if (sess) {
+        // Hydrate explicit present/absent marks for this gender track (unmarked rows remain unselected)
         const map: Record<string, 'present' | 'absent'> = {};
         Object.values(sess.records || {}).forEach((r) => {
-          if (normalizeStudentGender(r.gender, 'male') === resolvedGenderScope) {
+          if (
+            normalizeStudentGender(r.gender, 'male') === resolvedGenderScope &&
+            (r.status === 'present' || r.status === 'absent')
+          ) {
             map[r.rollNumber] = r.status;
           }
         });
         setAttendanceMap(map);
       } else {
-        // Unselected initial state as requested: neither present nor absent
+        // Default all records to Unmarked until explicitly checked
         setAttendanceMap({});
       }
     });
@@ -145,40 +160,52 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
 
   const currentTrackFinalized = isTrackFinalized(existingSession);
 
-  // Derived counts
+  // Derived counts — preserve 3 distinct states: Present, Absent, Unmarked
   const totalEnrolled = roster.length;
   const presentCount = roster.filter((st) => attendanceMap[st.rollNumber] === 'present').length;
-  const explicitAbsentCount = roster.filter((st) => attendanceMap[st.rollNumber] === 'absent').length;
-  const unmarkedCount = totalEnrolled - presentCount - explicitAbsentCount;
-  const absentCount = explicitAbsentCount + unmarkedCount; // Upon save confirmation, unmarked become absent
-  const attendanceRate = totalEnrolled > 0 ? Math.round((presentCount / totalEnrolled) * 100) : 0;
+  const absentCount = roster.filter((st) => attendanceMap[st.rollNumber] === 'absent').length;
+  const unmarkedCount = Math.max(0, totalEnrolled - presentCount - absentCount);
+  const markedCount = presentCount + absentCount;
+  const attendanceRate = markedCount > 0 ? Math.round((presentCount / markedCount) * 100) : 0;
 
-  // Filtered roster for search
+  // Filtered roster for search & status filter
   const filteredRoster = roster.filter((st) => {
-    if (filterMode === 'present' && attendanceMap[st.rollNumber] !== 'present') return false;
-    if (filterMode === 'absent' && attendanceMap[st.rollNumber] !== 'absent') return false;
+    const status = attendanceMap[st.rollNumber];
+    if (filterMode === 'present' && status !== 'present') return false;
+    if (filterMode === 'absent' && status !== 'absent') return false;
+    if (filterMode === 'unmarked' && (status === 'present' || status === 'absent')) return false;
 
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       return (
         st.name.toLowerCase().includes(q) ||
         st.rollNumber.toLowerCase().includes(q) ||
-        st.fatherName.toLowerCase().includes(q)
+        (st.fatherName || '').toLowerCase().includes(q)
       );
     }
     return true;
   });
 
   const toggleStatus = (rollNumber: string, status: 'present' | 'absent') => {
-    if (currentTrackFinalized) return; // Prevent silent modification of finalized records
-    setAttendanceMap((prev) => ({
-      ...prev,
-      [rollNumber]: status,
-    }));
+    if (currentTrackFinalized || isSubmitting) return;
+    setAttendanceMap((prev) => {
+      const next = { ...prev };
+      if (next[rollNumber] === status) {
+        // Clicking the active state again resets this student back to Unmarked
+        delete next[rollNumber];
+      } else {
+        next[rollNumber] = status;
+      }
+      return next;
+    });
   };
 
-  const handleMarkAll = (status: 'present' | 'absent') => {
-    if (currentTrackFinalized) return;
+  const handleMarkAll = (status: 'present' | 'absent' | 'unmarked') => {
+    if (currentTrackFinalized || isSubmitting) return;
+    if (status === 'unmarked') {
+      setAttendanceMap({});
+      return;
+    }
     const newMap: Record<string, 'present' | 'absent'> = {};
     roster.forEach((st) => {
       newMap[st.rollNumber] = status;
@@ -188,17 +215,30 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
 
   // Finalize attendance session
   const handleFinalizeAttendance = async () => {
+    if (isSubmitting || currentTrackFinalized) return;
+    if (markedCount === 0) {
+      setSaveError('Please mark at least one student as Present or Absent before finalizing.');
+      return;
+    }
+    if (unmarkedCount > 0 && !acknowledgeUnmarked) {
+      setSaveError(`Please confirm keeping ${unmarkedCount} student(s) as Unmarked, or go back and mark them first.`);
+      return;
+    }
+
     setIsSubmitting(true);
     setSaveError(null);
 
     try {
-      const dateObj = new Date(selectedDate);
-      const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-      const dayOfWeek = days[dateObj.getDay()];
+      const weekdayCode = getWeekdayForDateString(selectedDate);
+      const dayOfWeek = WEEKDAY_FULL_NAMES[weekdayCode]
+        ? WEEKDAY_FULL_NAMES[weekdayCode].slice(0, 3)
+        : 'Day';
 
       const records: Record<string, StudentAttendanceRecord> = {};
       roster.forEach((st) => {
-        const status = attendanceMap[st.rollNumber] === 'present' ? 'present' : 'absent';
+        const mark = attendanceMap[st.rollNumber];
+        const status: StudentAttendanceRecord['status'] =
+          mark === 'present' ? 'present' : mark === 'absent' ? 'absent' : 'unmarked';
         records[st.rollNumber] = {
           studentId: st.id,
           ...(st.uid ? { studentUid: st.uid } : {}),
@@ -207,7 +247,12 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
           rollNumber: st.rollNumber,
           gender: st.gender || resolvedGenderScope,
           status,
-          notes: status === 'present' ? 'Attended' : (attendanceMap[st.rollNumber] === 'absent' ? 'Absent' : 'Unmarked (Absent)'),
+          notes:
+            status === 'present'
+              ? 'Attended'
+              : status === 'absent'
+                ? 'Absent'
+                : 'Unmarked',
         };
       });
 
@@ -215,28 +260,41 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         ? getSubjectSessionKey(assignedClass, selectedDate, activeSession.subjectId, activeSession.startTime)
         : `${assignedClass.replace(/\s+/g, '_')}_${selectedDate}`;
 
+      const resolvedSectionId = viewer?.sectionId || crUser.sectionId || existingSession?.sectionId;
+      const resolvedClassName = viewer?.className || crUser.className || existingSession?.className;
+      const resolvedSectionName = viewer?.sectionName || crUser.sectionName || existingSession?.sectionName;
+      const resolvedAssignedClass = viewer?.assignedClass || assignedClass;
+      const resolvedRecordedByUid = viewer?.uid || crUser.uid || crUser.id;
+
       const newSession: AttendanceSession = {
         id: sessionKey,
         classId: assignedClass,
-        subjectId: activeSession?.subjectId,
-        subjectName: activeSession?.subjectName,
-        subjectCode: activeSession?.subjectCode,
-        startTime: activeSession?.startTime,
-        endTime: activeSession?.endTime,
-        displayTime: activeSession?.displayTime || (activeSession?.startTime ? `${activeSession.startTime} - ${activeSession.endTime}` : undefined),
-        teacherName: activeSession?.teacherName,
-        teacherEmail: activeSession?.teacherEmail,
-        room: activeSession?.room,
-        occurrenceId: activeSession?.occurrenceId,
+        assignedClass: resolvedAssignedClass,
+        ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
+        ...(resolvedClassName ? { className: resolvedClassName } : {}),
+        ...(resolvedSectionName ? { sectionName: resolvedSectionName } : {}),
+        ...(activeSession?.subjectId ? { subjectId: activeSession.subjectId } : {}),
+        ...(activeSession?.subjectName ? { subjectName: activeSession.subjectName } : {}),
+        ...(activeSession?.subjectCode ? { subjectCode: activeSession.subjectCode } : {}),
+        ...(activeSession?.startTime ? { startTime: activeSession.startTime } : {}),
+        ...(activeSession?.endTime ? { endTime: activeSession.endTime } : {}),
+        ...((activeSession?.displayTime || activeSession?.startTime)
+          ? { displayTime: activeSession?.displayTime || `${activeSession?.startTime} - ${activeSession?.endTime}` }
+          : {}),
+        ...(activeSession?.teacherName ? { teacherName: activeSession.teacherName } : {}),
+        ...(activeSession?.teacherEmail ? { teacherEmail: activeSession.teacherEmail } : {}),
+        ...(activeSession?.room ? { room: activeSession.room } : {}),
+        ...(activeSession?.occurrenceId ? { occurrenceId: activeSession.occurrenceId } : {}),
         date: selectedDate,
-        displayDate: formatDisplayDate(dateObj),
+        displayDate: formatDisplayDateFromIso(selectedDate),
         dayOfWeek,
-        recordedByUid: crUser.id,
+        recordedByUid: resolvedRecordedByUid,
         recordedByName: crUser.name,
         recordedByEmail: crUser.email,
         totalEnrolled,
         presentCount,
         absentCount,
+        unmarkedCount,
         attendancePercentage: attendanceRate,
         status: 'done',
         finalized: true,
@@ -260,6 +318,8 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
       setSavedSession(result.session);
       setExistingSession(result.session);
       setShowReviewModal(false);
+      setAcknowledgeUnmarked(false);
+      setWhatsappFeedback(null);
       setShowSuccessModal(true);
       onAttendanceFinalized(result.session);
       markReportGenerated(result.session);
@@ -271,7 +331,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
   };
 
   return (
-    <div className="space-y-4 pb-20">
+    <div className="space-y-4 pb-20 md:pb-4">
       {/* 1. Header with back navigation */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -436,7 +496,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
               </button>
               <button
                 type="button"
-                onClick={() => downloadAttendancePDF(existingSession)}
+                onClick={() => downloadAttendancePDF(existingSession, { representativeMode, genderScope: resolvedGenderScope })}
                 className="px-2.5 py-1 bg-[#493222] text-[#FFF9F1] rounded-lg font-bold text-[11px] hover:bg-[#38271C] flex items-center gap-1 cursor-pointer"
               >
                 <FileDown className="w-3.5 h-3.5" />
@@ -448,7 +508,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
       </div>
 
       {/* 3. Live Metrics Row */}
-      <div className="grid grid-cols-4 gap-2">
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
         <div className="p-3 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl text-center">
           <span className="text-[10px] font-bold text-[#806A56] uppercase block">Total</span>
           <span className="text-lg font-bold text-[#38271C]">{totalEnrolled}</span>
@@ -461,48 +521,90 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
           <span className="text-[10px] font-bold text-[#C84B31] uppercase block">Absent</span>
           <span className="text-lg font-bold text-[#C84B31]">{absentCount}</span>
         </div>
-        <div className="p-3 bg-[#EFE3D3] border border-[#D8C7B4] rounded-2xl text-center">
-          <span className="text-[10px] font-bold text-[#493222] uppercase block">Rate</span>
-          <span className="text-lg font-bold text-[#493222]">{attendanceRate}%</span>
+        <div className="p-3 bg-[#FFF3CD]/60 border border-[#F0D597] rounded-2xl text-center">
+          <span className="text-[10px] font-bold text-[#856404] uppercase block">Unmarked</span>
+          <span className="text-lg font-bold text-[#856404]">{unmarkedCount}</span>
+        </div>
+        <div className="col-span-2 sm:col-span-1 p-3 bg-[#EFE3D3] border border-[#D8C7B4] rounded-2xl text-center">
+          <span className="text-[10px] font-bold text-[#493222] uppercase block">Rate (Marked)</span>
+          <span className="text-lg font-bold text-[#493222]">{markedCount > 0 ? `${attendanceRate}%` : '—'}</span>
         </div>
       </div>
 
-      {/* 4. Search & Fast Actions Bar */}
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-[#FFF9F1] p-3 rounded-2xl border border-[#E6D8C7]">
-        <div className="relative w-full sm:w-72">
-          <Search className="w-4 h-4 text-[#806A56] absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search student or roll number..."
-            className="w-full pl-9 pr-3 py-1.5 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
-          />
+      {/* 4. Search, Filter & Fast Actions Bar */}
+      <div className="flex flex-col gap-3 bg-[#FFF9F1] p-3 rounded-2xl border border-[#E6D8C7]">
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+          <div className="relative w-full sm:w-72">
+            <Search className="w-4 h-4 text-[#806A56] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search student or roll number..."
+              className="w-full pl-9 pr-3 py-1.5 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
+            />
+          </div>
+
+          {/* Quick Marking Buttons */}
+          {!currentTrackFinalized && (
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => handleMarkAll('present')}
+                className="px-3 py-1.5 bg-[#EAF2E9] hover:bg-[#D9EADB] text-[#668064] text-xs font-bold rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Mark All Present
+              </button>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => handleMarkAll('absent')}
+                className="px-3 py-1.5 bg-[#FDE8E4] hover:bg-[#FCD3CB] text-[#C84B31] text-xs font-bold rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Mark All Absent
+              </button>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => handleMarkAll('unmarked')}
+                className="px-3 py-1.5 bg-white hover:bg-[#F3E9DD] border border-[#E6D8C7] text-[#806A56] text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1 disabled:opacity-50"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Clear All</span>
+              </button>
+            </div>
+          )}
         </div>
 
-        {/* Quick Marking Buttons */}
-        {!currentTrackFinalized && (
-          <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+        {/* 3-State Filter Tabs */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              { id: 'all', label: `All (${totalEnrolled})` },
+              { id: 'unmarked', label: `Unmarked (${unmarkedCount})` },
+              { id: 'present', label: `Present (${presentCount})` },
+              { id: 'absent', label: `Absent (${absentCount})` },
+            ] as const
+          ).map((f) => (
             <button
+              key={f.id}
               type="button"
-              onClick={() => handleMarkAll('present')}
-              className="px-3 py-1.5 bg-[#EAF2E9] hover:bg-[#D9EADB] text-[#668064] text-xs font-bold rounded-xl transition-colors cursor-pointer"
+              onClick={() => setFilterMode(f.id)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                filterMode === f.id
+                  ? 'bg-[#493222] text-[#FFF9F1]'
+                  : 'bg-white border border-[#E6D8C7] text-[#806A56] hover:bg-[#F8F0E5]'
+              }`}
             >
-              Mark All Present
+              {f.label}
             </button>
-            <button
-              type="button"
-              onClick={() => handleMarkAll('absent')}
-              className="px-3 py-1.5 bg-[#FDE8E4] hover:bg-[#FCD3CB] text-[#C84B31] text-xs font-bold rounded-xl transition-colors cursor-pointer"
-            >
-              Mark All Absent
-            </button>
-          </div>
-        )}
+          ))}
+        </div>
       </div>
 
       {/* 5. Student Roster Table */}
-      <div className="bg-white border border-[#E6D8C7] rounded-3xl overflow-hidden shadow-2xs divide-y divide-[#E6D8C7]">
+      <div className="bg-white border border-[#E6D8C7] rounded-3xl overflow-hidden shadow-2xs">
         {roster.length === 0 ? (
           <div className="p-8 text-center text-xs text-[#806A56] space-y-1.5">
             <p className="font-bold text-sm text-[#38271C]">
@@ -517,13 +619,14 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
             No enrolled students match your search filter.
           </div>
         ) : (
-          filteredRoster.map((st, index) => {
+          <div className="grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 xl:gap-px xl:bg-[#E6D8C7]">
+          {filteredRoster.map((st, index) => {
             const isPresent = attendanceMap[st.rollNumber] === 'present';
             const isAbsent = attendanceMap[st.rollNumber] === 'absent';
             return (
               <div
                 key={st.id}
-                className="p-3.5 flex items-center justify-between gap-3 hover:bg-[#F8F0E5]/50 transition-colors"
+                className="p-3.5 bg-white flex items-center justify-between gap-3 hover:bg-[#F8F0E5]/50 transition-colors"
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   <span className="w-5 text-[11px] font-bold text-[#806A56] text-center shrink-0">
@@ -560,9 +663,15 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
 
                 {/* Touch-Friendly Present/Absent Toggle */}
                 <div className="flex items-center gap-1.5 shrink-0">
+                  {!isPresent && !isAbsent && (
+                    <span className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#FFF3CD]/70 text-[#856404] text-[10px] font-bold">
+                      <HelpCircle className="w-3 h-3" />
+                      Unmarked
+                    </span>
+                  )}
                   <button
                     type="button"
-                    disabled={currentTrackFinalized}
+                    disabled={currentTrackFinalized || isSubmitting}
                     onClick={() => toggleStatus(st.rollNumber, 'present')}
                     className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer disabled:opacity-80 ${
                       isPresent
@@ -576,7 +685,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
 
                   <button
                     type="button"
-                    disabled={currentTrackFinalized}
+                    disabled={currentTrackFinalized || isSubmitting}
                     onClick={() => toggleStatus(st.rollNumber, 'absent')}
                     className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer disabled:opacity-80 ${
                       isAbsent
@@ -590,7 +699,8 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
                 </div>
               </div>
             );
-          })
+          })}
+          </div>
         )}
       </div>
 
@@ -599,17 +709,22 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         <div className="sticky bottom-4 z-20 p-4 bg-[#FFF9F1]/95 backdrop-blur-md border border-[#E6D8C7] rounded-2xl shadow-xl flex items-center justify-between gap-3">
           <div>
             <span className="text-xs font-bold text-[#38271C] block">
-              {presentCount} Present · {absentCount} Absent ({groupLabel})
+              {presentCount} Present · {absentCount} Absent{unmarkedCount > 0 ? ` · ${unmarkedCount} Unmarked` : ''} ({groupLabel})
             </span>
             <span className="text-[11px] text-[#806A56]">
-              {attendanceRate}% {groupLabel} Attendance Rate
+              {markedCount > 0 ? `${attendanceRate}% ${groupLabel} Rate (${markedCount}/${totalEnrolled} marked)` : 'No students marked yet'}
             </span>
           </div>
 
           <button
             type="button"
-            onClick={() => setShowReviewModal(true)}
-            className="px-5 py-2.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer active:scale-95"
+            disabled={markedCount === 0 || isSubmitting}
+            onClick={() => {
+              setSaveError(null);
+              setAcknowledgeUnmarked(false);
+              setShowReviewModal(true);
+            }}
+            className="px-5 py-2.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <CalendarCheck className="w-4 h-4" />
             <span>Review &amp; Save</span>
@@ -626,7 +741,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
             </h3>
             <p className="text-xs text-[#806A56] leading-relaxed">
               You are finalizing attendance for <strong className="text-[#38271C]">{activeSession?.subjectName || assignedClass}</strong> ({activeSession?.displayTime || 'Scheduled Session'}) on{' '}
-              <strong className="text-[#38271C]">{formatDisplayDate(new Date(selectedDate))}</strong>.
+              <strong className="text-[#38271C]">{formatDisplayDateFromIso(selectedDate)}</strong>.
             </p>
 
             <div className="p-3.5 bg-white border border-[#E6D8C7] rounded-2xl space-y-2 text-xs">
@@ -639,25 +754,36 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
                 <span className="font-bold text-[#668064]">{presentCount}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#C84B31] font-semibold">Explicitly Absent:</span>
-                <span className="font-bold text-[#C84B31]">{explicitAbsentCount}</span>
-              </div>
-              {unmarkedCount > 0 && (
-                <div className="flex justify-between text-amber-800">
-                  <span>Unmarked (Will be Absent):</span>
-                  <span className="font-bold">{unmarkedCount}</span>
-                </div>
-              )}
-              <div className="flex justify-between pt-1 border-t border-[#E6D8C7]">
-                <span className="font-bold text-[#493222]">Final Absent Count:</span>
+                <span className="text-[#C84B31] font-semibold">Absent:</span>
                 <span className="font-bold text-[#C84B31]">{absentCount}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#856404] font-semibold">Unmarked (Pending / Excluded):</span>
+                <span className="font-bold text-[#856404]">{unmarkedCount}</span>
+              </div>
+              <div className="flex justify-between pt-1 border-t border-[#E6D8C7]">
+                <span className="font-bold text-[#493222]">Attendance Rate ({markedCount} marked):</span>
+                <span className="font-bold text-[#493222]">{markedCount > 0 ? `${attendanceRate}%` : '—'}</span>
               </div>
             </div>
 
             {unmarkedCount > 0 && (
-              <div className="p-3 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl text-xs flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{unmarkedCount} students have not been marked. If you continue, these students will be recorded as Absent.</span>
+              <div className="p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+                  <span>{unmarkedCount} student(s) remain Unmarked and will stay Unmarked (NOT counted as Absent).</span>
+                </div>
+                <label className="flex items-start gap-2 cursor-pointer select-none pt-1 border-t border-amber-200/70">
+                  <input
+                    type="checkbox"
+                    checked={acknowledgeUnmarked}
+                    onChange={(e) => setAcknowledgeUnmarked(e.target.checked)}
+                    className="mt-0.5 w-3.5 h-3.5 accent-[#493222]"
+                  />
+                  <span className="text-[11px] font-semibold">
+                    Confirm finalizing with {unmarkedCount} student(s) left Unmarked.
+                  </span>
+                </label>
               </div>
             )}
 
@@ -671,23 +797,24 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
             <div className="flex items-center gap-2 pt-2">
               <button
                 type="button"
+                disabled={isSubmitting}
                 onClick={() => setShowReviewModal(false)}
-                className="flex-1 py-2.5 bg-white border border-[#E6D8C7] text-xs font-semibold text-[#806A56] rounded-xl cursor-pointer"
+                className="flex-1 py-2.5 bg-white border border-[#E6D8C7] text-xs font-semibold text-[#806A56] rounded-xl cursor-pointer disabled:opacity-50"
               >
                 Back to Edit
               </button>
               <button
                 type="button"
-                disabled={isSubmitting}
+                disabled={isSubmitting || markedCount === 0 || (unmarkedCount > 0 && !acknowledgeUnmarked)}
                 onClick={handleFinalizeAttendance}
-                className="flex-1 py-2.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                className="flex-1 py-2.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {isSubmitting ? (
                   <span>Saving...</span>
                 ) : (
                   <>
                     <Check className="w-4 h-4" />
-                    <span>Confirm & Save</span>
+                    <span>Confirm &amp; Save</span>
                   </>
                 )}
               </button>
@@ -734,11 +861,17 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
               </div>
             </div>
 
+            {whatsappFeedback && (
+              <div className="p-2.5 bg-[#EAF2E9] border border-[#C5DEC3] rounded-xl text-[11px] font-medium text-[#3E5B3C]">
+                {whatsappFeedback}
+              </div>
+            )}
+
             {/* Action Buttons */}
             <div className="space-y-2 pt-1">
               <button
                 type="button"
-                onClick={() => downloadAttendancePDF(savedSession)}
+                onClick={() => downloadAttendancePDF(savedSession, { representativeMode, genderScope: resolvedGenderScope })}
                 className="w-full py-2.5 px-4 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
               >
                 <FileDown className="w-4 h-4" />
@@ -748,8 +881,12 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
               <button
                 type="button"
                 onClick={async () => {
-                  const res = await shareAttendanceOnWhatsApp(savedSession, savedSession.teacherWhatsappNumber);
-                  alert(res.message);
+                  const res = await shareAttendanceOnWhatsApp(
+                    savedSession,
+                    savedSession.teacherWhatsappNumber,
+                    { representativeMode, genderScope: resolvedGenderScope }
+                  );
+                  setWhatsappFeedback(res.message);
                 }}
                 className="w-full py-2.5 px-4 bg-[#EAF2E9] hover:bg-[#D5E8D3] text-[#1E6F3B] border border-[#C5DEC3] text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
               >
@@ -800,6 +937,8 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
       <CRPdfModal
         isOpen={!!previewingPdfSession}
         session={previewingPdfSession}
+        representativeMode={representativeMode}
+        genderScope={resolvedGenderScope}
         onClose={() => setPreviewingPdfSession(null)}
       />
 
@@ -809,6 +948,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
           session={existingSession}
           roster={roster}
           crName={crUser.name}
+          viewer={viewer}
           representativeMode={representativeMode}
           genderScope={resolvedGenderScope}
           onClose={() => setShowCorrectionModal(false)}

@@ -456,98 +456,6 @@
       },
       "required": ["uid", "name", "teacherStatus"]
     },
-    "Quiz": {
-      "title": "Quiz",
-      "description": "Teacher-owned section-subject quiz record with roster snapshot status, progress counts, optional temporary assistant pointer, and revisioned finalization metadata",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "institutionId": { "type": "string" },
-        "createdByTeacherUid": { "type": "string" },
-        "teacherAssignmentId": { "type": "string" },
-        "sectionSubjectId": { "type": "string" },
-        "classId": { "type": "string" },
-        "sectionId": { "type": "string" },
-        "subjectId": { "type": "string" },
-        "quizName": { "type": "string", "minLength": 2, "maxLength": 120 },
-        "quizNumber": { "type": "number" },
-        "questionCount": { "type": "number" },
-        "totalMarks": { "type": "number" },
-        "quizDate": { "type": "string" },
-        "status": { "type": "string", "enum": ["draft", "in_progress", "awaiting_review", "finalizing", "finalized"] },
-        "rosterStatus": { "type": "string", "enum": ["initializing", "ready", "failed"] },
-        "rosterCount": { "type": "number" },
-        "enteredCount": { "type": "number" },
-        "blankCount": { "type": "number" },
-        "autoZeroCount": { "type": "number" },
-        "resultRevision": { "type": "number" },
-        "currentMarkEntryTaskId": { "type": "string" },
-        "currentAssistantUid": { "type": "string" },
-        "currentAssistantStatus": { "type": "string", "enum": ["assigned", "in_progress", "submitted", "revoked", "expired"] },
-        "currentAssistantExpiresAtMs": { "type": "number" }
-      },
-      "required": ["id", "createdByTeacherUid", "teacherAssignmentId", "sectionSubjectId", "quizName", "totalMarks", "status"]
-    },
-    "QuizStudentResult": {
-      "title": "QuizStudentResult",
-      "description": "Canonical per-student quiz result snapshot keyed by Firebase UID with optimistic concurrency version and explicit vs auto-zero tracking",
-      "type": "object",
-      "properties": {
-        "studentUid": { "type": "string" },
-        "enrollmentId": { "type": "string" },
-        "studentNameSnapshot": { "type": "string" },
-        "rollNumberSnapshot": { "type": "string" },
-        "classId": { "type": "string" },
-        "sectionId": { "type": "string" },
-        "obtainedMarks": { "type": "number" },
-        "entryStatus": { "type": "string", "enum": ["blank", "entered", "auto_zero"] },
-        "entrySource": { "type": "string", "enum": ["none", "teacher", "assistant", "system_finalization"] },
-        "enteredByUid": { "type": "string" },
-        "version": { "type": "number" },
-        "automaticallyZeroed": { "type": "boolean" },
-        "zeroReason": { "type": "string" },
-        "finalizationRevision": { "type": "number" }
-      },
-      "required": ["studentUid", "studentNameSnapshot", "rollNumberSnapshot", "entryStatus", "entrySource", "version"]
-    },
-    "QuizMarkEntryTask": {
-      "title": "QuizMarkEntryTask",
-      "description": "Temporary, quiz-specific mark-entry delegation record for one eligible student without granting permanent roles",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "quizId": { "type": "string" },
-        "teacherUid": { "type": "string" },
-        "helperUid": { "type": "string" },
-        "sectionSubjectId": { "type": "string" },
-        "classId": { "type": "string" },
-        "sectionId": { "type": "string" },
-        "status": { "type": "string", "enum": ["assigned", "in_progress", "submitted", "revoked", "expired"] },
-        "assignedAt": { "type": "string" },
-        "expiresAt": { "type": "string" },
-        "expiresAtMs": { "type": "number" },
-        "submittedAt": { "type": "string" },
-        "revokedAt": { "type": "string" }
-      },
-      "required": ["id", "quizId", "teacherUid", "helperUid", "status", "assignedAt", "expiresAtMs"]
-    },
-    "QuizAuditEvent": {
-      "title": "QuizAuditEvent",
-      "description": "Immutable quiz assessment audit log event readable only by owning teacher or Master Admin",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "quizId": { "type": "string" },
-        "eventType": { "type": "string" },
-        "actorUid": { "type": "string" },
-        "actorType": { "type": "string", "enum": ["teacher", "assistant", "system", "admin"] },
-        "affectedStudentUid": { "type": "string" },
-        "taskId": { "type": "string" },
-        "revision": { "type": "number" },
-        "createdAt": { "type": "string" }
-      },
-      "required": ["id", "quizId", "eventType", "actorUid", "actorType", "createdAt"]
-    },
     "ClassScheduleException": {
       "title": "ClassScheduleException",
       "description": "Single-occurrence class cancellation and controlled restoration record bound to an exact recurring timetable entry and date",
@@ -689,6 +597,73 @@
         "firedAt": { "type": "string" }
       },
       "required": ["id", "jobType", "classId", "dateString"]
+    },
+    "DeveloperProfile": {
+      "title": "DeveloperProfile",
+      "description": "Centralized developer portfolio document at appConfig/developerProfile managed by Master Admin and rendered across portals via shared DeveloperProfileView",
+      "type": "object",
+      "properties": {
+        "fullName": { "type": "string" },
+        "professionalTitle": { "type": "string" },
+        "education": { "type": "string" },
+        "semester": { "type": "string" },
+        "academicBackground": { "type": "string" },
+        "biography": { "type": "string" },
+        "philosophy": { "type": "string" },
+        "personalityTraits": { "type": "array" },
+        "interests": { "type": "array" },
+        "institution": { "type": "string" },
+        "location": { "type": "string" },
+        "customQuote": { "type": "string" },
+        "achievements": { "type": "array" },
+        "profileImage": { "type": "string" },
+        "profileImagePublicId": { "type": "string" },
+        "socialLinks": { "type": "object" },
+        "teamMembers": { "type": "array", "description": "Explicit allowlisted public projection of published team members only (id, name, role, bio, photoUrl, altText, displayOrder, socialUrl)" },
+        "published": { "type": "boolean" },
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["fullName", "professionalTitle", "published"]
+    },
+    "DeveloperTeamMember": {
+      "title": "DeveloperTeamMember",
+      "description": "Private Master-Admin-only team member source record with draft/published/archived workflow and audit metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "role": { "type": "string" },
+        "bio": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "altText": { "type": "string" },
+        "socialUrl": { "type": "string" },
+        "displayOrder": { "type": "number" },
+        "status": { "type": "string", "enum": ["draft", "published", "archived"] },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "archivedAt": { "type": "string" },
+        "archivedBy": { "type": "string" }
+      },
+      "required": ["id", "name", "role", "bio", "photoUrl", "displayOrder", "status", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "SectionContentSync": {
+      "title": "SectionContentSync",
+      "description": "Lightweight per-section change signal timestamps for cache-first student coursework and archived attendance sync",
+      "type": "object",
+      "properties": {
+        "sectionKey": { "type": "string" },
+        "sectionId": { "type": "string" },
+        "classId": { "type": "string" },
+        "assignmentsUpdatedAtMs": { "type": "number" },
+        "documentsUpdatedAtMs": { "type": "number" },
+        "attendanceHistoryRevisedAtMs": { "type": "number" },
+        "updatedAtMs": { "type": "number" },
+        "updatedByUid": { "type": "string" }
+      },
+      "required": ["sectionKey", "updatedAtMs", "updatedByUid"]
     }
   },
   "firestore": {
@@ -735,6 +710,10 @@
     "/sections/{sectionId}": {
       "schema": "AcademicSection",
       "description": "Unlimited child sections strictly nested under parent academicClasses"
+    },
+    "/sectionContentSync/{sectionId}": {
+      "schema": "SectionContentSync",
+      "description": "Lightweight section-scoped version timestamps signaling coursework updates and older attendance revisions"
     },
     "/subjectCatalog/{catalogId}": {
       "schema": "SubjectCatalogItem",
@@ -784,22 +763,6 @@
       "schema": "AuditLog",
       "description": "Security audit trail logs"
     },
-    "/quizzes/{quizId}": {
-      "schema": "Quiz",
-      "description": "Teacher-owned quizzes scoped to exact section-subject offerings"
-    },
-    "/quizzes/{quizId}/students/{studentUid}": {
-      "schema": "QuizStudentResult",
-      "description": "Canonical student roster snapshots and versioned quiz mark rows keyed by Firebase UID"
-    },
-    "/quizzes/{quizId}/auditEvents/{eventId}": {
-      "schema": "QuizAuditEvent",
-      "description": "Immutable audit trail for quiz creation, mark edits, delegation, finalization, reopening, and exports"
-    },
-    "/quizMarkEntryTasks/{taskId}": {
-      "schema": "QuizMarkEntryTask",
-      "description": "Temporary, expiring, quiz-scoped mark-entry tasks assigned to eligible section students"
-    },
     "/classScheduleExceptions/{exceptionId}": {
       "schema": "ClassScheduleException",
       "description": "Authoritative single-occurrence class cancellation and restoration audit records"
@@ -827,6 +790,14 @@
     "/notificationSchedulerLog/{logId}": {
       "schema": "NotificationSchedulerLog",
       "description": "Idempotency log preventing duplicate daily morning or 30m pre-class schedule notifications"
+    },
+    "/appConfig/{docId}": {
+      "schema": "DeveloperProfile",
+      "description": "Protected application configuration documents including appConfig/developerProfile (published read-only for signed-in users, Master Admin write-only)"
+    },
+    "/developerTeamMembers/{memberId}": {
+      "schema": "DeveloperTeamMember",
+      "description": "Private Master-Admin-only team member source collection (draft/published/archived); public projection synced to appConfig/developerProfile.teamMembers"
     }
   }
 }

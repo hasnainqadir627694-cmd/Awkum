@@ -582,8 +582,17 @@ export const PhysicalAssignmentGradingView: React.FC<PhysicalAssignmentGradingVi
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search roll no. or name..."
-                className="w-full pl-8 pr-3 py-1.5 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
+                className="w-full pl-8 pr-14 py-1.5 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-[#806A56] hover:text-[#38271C] cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -646,12 +655,26 @@ export const PhysicalAssignmentGradingView: React.FC<PhysicalAssignmentGradingVi
           </div>
         </div>
       ) : visibleRows.length === 0 ? (
-        <div className="p-8 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl text-center space-y-2">
+        <div className="p-8 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl text-center space-y-2.5">
           <FileSpreadsheet className="w-7 h-7 text-[#806A56] mx-auto" />
           <h3 className="text-sm font-bold text-[#38271C]">No Matching Students</h3>
           <p className="text-xs text-[#806A56]">
-            No students match your current filter or search query.
+            {searchQuery.trim()
+              ? `No ${activeGenderLabel.toLowerCase()} matching "${searchQuery.trim()}" were found.`
+              : `No ${activeGenderLabel.toLowerCase()} match the "${filterTab}" filter.`}
           </p>
+          {(searchQuery.trim() || filterTab !== 'All') && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setFilterTab('All');
+              }}
+              className="mt-1 px-4 py-2 bg-white hover:bg-[#EFE3D3] border border-[#D8C7B4] text-[#493222] text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <span>Reset Search &amp; Filter</span>
+            </button>
+          )}
         </div>
       ) : (
         <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl overflow-hidden shadow-2xs">

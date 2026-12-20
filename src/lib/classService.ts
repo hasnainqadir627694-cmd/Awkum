@@ -1,4 +1,5 @@
 import { auth, db } from './firebase';
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   collection,
   doc,
@@ -6,9 +7,13 @@ import {
   getDocs,
   query,
   where,
+  limit,
   onSnapshot,
   serverTimestamp,
+  writeBatch,
 } from 'firebase/firestore';
+import { createSharedSubscription, waitForFirebaseAuthReady } from './firestoreSharedCache';
+import { isSnapshotFromCache, recordListenerStart } from './clientFirestoreMetrics';
 import { ClassSection } from '../data/adminData';
 import { MASTER_ADMIN_EMAIL, recordAuditLog } from './authService';
 import {
@@ -50,53 +55,169 @@ export function removeClassFromCache(classId: string): void {
 export function subscribeToClasses(
   onUpdate: (classes: ClassSection[]) => void
 ): () => void {
-  onUpdate(getCachedClasses());
+  const initialCached = getCachedClasses();
+  if (initialCached.length > 0 || !db) {
+    onUpdate(initialCached);
+  }
 
   if (!db) {
     return () => {};
   }
 
-  try {
-    const classesCol = collection(db, 'classes');
-    const unsubscribe = onSnapshot(
-      classesCol,
-      (snapshot) => {
+  return createSharedSubscription<ClassSection[]>(
+    'classes:all_bounded150',
+    (emit) => {
+      let disposed = false;
+      let unsub: (() => void) | null = null;
+      let unsubAuthRetry: (() => void) | null = null;
+      let hasRetriedAfterAuth = false;
+      try {
+        const tracker = recordListenerStart({
+          collection: 'classes',
+          label: 'classes_all_bounded_150',
+          source: 'classService.subscribeToClasses',
+        });
+        let attachedWithUid: string | null = null;
+        const attachListener = () => {
+          if (disposed) return;
+          attachedWithUid = auth?.currentUser?.uid || null;
+          if (unsub) {
+            try {
+              unsub();
+            } catch {
+              // ignore
+            }
+            unsub = null;
+          }
+          unsub = onSnapshot(
+            query(collection(db, 'classes'), limit(150)),
+            (snapshot) => {
+              tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+              const list: ClassSection[] = [];
+              snapshot.forEach((d) => {
+                if (d.exists()) {
+                  const data = d.data();
+                  if (isArchivedClassRecord(data)) {
+                    return;
+                  }
+                  list.push({
+                    id: d.id,
+                    class: data.class || '',
+                    section: data.section || '',
+                    classId: data.classId || undefined,
+                    sectionId: data.sectionId || undefined,
+                    academicSession: data.academicSession || undefined,
+                    registrationStatus:
+                      data.registrationStatus === 'closed'
+                        ? 'closed'
+                        : data.registrationStatus === 'open'
+                          ? 'open'
+                          : undefined,
+                    totalStudents: Number(data.totalStudents) || 0,
+                    assignedCR: data.assignedCR || null,
+                    assignedCREmail: data.assignedCREmail || undefined,
+                    assignedCRUid: data.assignedCRUid || null,
+                    assignedGR: data.assignedGR || null,
+                    assignedGREmail: data.assignedGREmail || undefined,
+                    assignedGRUid: data.assignedGRUid || null,
+                    status: data.status === 'Inactive' ? 'Inactive' : 'Active',
+                    isArchived: false,
+                  });
+                }
+              });
+              list.sort((a, b) => `${a.class} ${a.section}`.localeCompare(`${b.class} ${b.section}`));
+              classesCache = list;
+              emit(list);
+            },
+            (error) => {
+              console.info('[Class Service] Classes listener notice:', error.message);
+              const cached = getCachedClasses();
+              if (cached.length > 0) emit(cached);
+              if (!hasRetriedAfterAuth && auth) {
+                if (!attachedWithUid && auth.currentUser) {
+                  hasRetriedAfterAuth = true;
+                  attachListener();
+                } else if (!auth.currentUser && !unsubAuthRetry) {
+                  unsubAuthRetry = onAuthStateChanged(auth, (user) => {
+                    if (user && !disposed && !hasRetriedAfterAuth) {
+                      hasRetriedAfterAuth = true;
+                      unsubAuthRetry?.();
+                      unsubAuthRetry = null;
+                      attachListener();
+                    }
+                  });
+                }
+              }
+            }
+          );
+        };
+        if (auth && !auth.currentUser) {
+          void waitForFirebaseAuthReady(auth).then(() => {
+            if (!disposed) attachListener();
+          });
+        } else {
+          attachListener();
+        }
+        return () => {
+          disposed = true;
+          unsubAuthRetry?.();
+          unsub?.();
+          tracker.recordEnd();
+        };
+      } catch (err) {
+        console.info('[Class Service] Subscribe notice:', err);
+        return () => {};
+      }
+    },
+    (list) => {
+      classesCache = list;
+      onUpdate([...list]);
+    },
+    {
+      fetchOnce: async () => {
+        await waitForFirebaseAuthReady(auth);
+        const snap = await getDocs(query(collection(db, 'classes'), limit(150)));
         const list: ClassSection[] = [];
-        snapshot.forEach((d) => {
+        snap.forEach((d) => {
           if (d.exists()) {
             const data = d.data();
-            if (isArchivedClassRecord(data)) {
-              return;
-            }
+            if (isArchivedClassRecord(data)) return;
             list.push({
               id: d.id,
               class: data.class || '',
               section: data.section || '',
+              classId: data.classId || undefined,
+              sectionId: data.sectionId || undefined,
+              academicSession: data.academicSession || undefined,
+              registrationStatus:
+                data.registrationStatus === 'closed'
+                  ? 'closed'
+                  : data.registrationStatus === 'open'
+                    ? 'open'
+                    : undefined,
               totalStudents: Number(data.totalStudents) || 0,
               assignedCR: data.assignedCR || null,
               assignedCREmail: data.assignedCREmail || undefined,
+              assignedCRUid: data.assignedCRUid || null,
+              assignedGR: data.assignedGR || null,
+              assignedGREmail: data.assignedGREmail || undefined,
+              assignedGRUid: data.assignedGRUid || null,
               status: data.status === 'Inactive' ? 'Inactive' : 'Active',
               isArchived: false,
             });
           }
         });
-
-        // Sort by class name, then section
         list.sort((a, b) => `${a.class} ${a.section}`.localeCompare(`${b.class} ${b.section}`));
         classesCache = list;
-        onUpdate(list);
+        return list;
       },
-      (error) => {
-        console.info('[Class Service] Classes listener notice:', error.message);
-        onUpdate(getCachedClasses());
-      }
-    );
-
-    return unsubscribe;
-  } catch (err) {
-    console.info('[Class Service] Subscribe notice:', err);
-    return () => {};
-  }
+      metrics: {
+        collection: 'classes',
+        label: 'classes_all_bounded_150',
+        source: 'classService.subscribeToClasses',
+      },
+    }
+  );
 }
 
 /**
@@ -162,7 +283,23 @@ export async function saveClassSection(
         updatedAt: serverTimestamp(),
       });
 
-      await setDoc(doc(db, 'classes', docId), firestorePayload, { merge: true });
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'classes', docId), firestorePayload, { merge: true });
+      batch.set(
+        doc(db, 'publicSections', docId),
+        cleanPayloadForFirestore({
+          id: docId,
+          className: cleanClass,
+          name: cleanSection,
+          sectionCode: cleanSection,
+          label: `${cleanClass} ${cleanSection}`.trim(),
+          status: itemToSave.status,
+          registrationStatus: itemToSave.status === 'Active' ? 'open' : 'closed',
+          updatedAt: serverTimestamp(),
+        }),
+        { merge: true }
+      );
+      await batch.commit();
 
       await recordAuditLog({
         action: 'Academic Class Configured',

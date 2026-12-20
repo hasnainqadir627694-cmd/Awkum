@@ -43,6 +43,7 @@ import {
 import {
   canSwitchAssignmentSubmissionMode,
   isPhysicalAssignment,
+  resolveAssignmentDeadlineEpoch,
 } from '../../lib/assignmentSubmissionPolicy';
 import { PhysicalAssignmentGradingView } from './PhysicalAssignmentGradingView';
 import { UserAvatar } from '../common/UserAvatar';
@@ -96,10 +97,11 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
   const [pngFilename, setPngFilename] = useState<string>('AWKUM_Assignment_Results.png');
   const [isGeneratingPng, setIsGeneratingPng] = useState(false);
 
-  // Mode switching state
+  // Mode switching & export feedback state
   const [isSwitchingMode, setIsSwitchingMode] = useState(false);
   const [modeSwitchError, setModeSwitchError] = useState('');
   const [modeSwitchSuccess, setModeSwitchSuccess] = useState('');
+  const [exportError, setExportError] = useState('');
 
   const physicalMode = isPhysicalAssignment(assignment);
   const modeSwitchGuard = useMemo(
@@ -110,18 +112,23 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
   // 1. Subscribe strictly to real submissions for this specific assignment
   useEffect(() => {
     setIsLoading(true);
-    const unsubscribe = subscribeToAssignmentSubmissions(assignment.id, (subs) => {
-      // Sort newest submission first
-      const sorted = [...subs].sort((a, b) => {
-        const timeA = new Date(a.submittedAt || a.timestamp || 0).getTime();
-        const timeB = new Date(b.submittedAt || b.timestamp || 0).getTime();
-        return timeB - timeA;
-      });
-      setSubmissions(sorted);
-      setIsLoading(false);
-    });
+    const subjectScopeId = selectedSubject.id || assignment.subjectId || '';
+    const unsubscribe = subscribeToAssignmentSubmissions(
+      assignment.id,
+      (subs) => {
+        // Sort newest submission first
+        const sorted = [...subs].sort((a, b) => {
+          const timeA = new Date(a.submittedAt || a.timestamp || 0).getTime();
+          const timeB = new Date(b.submittedAt || b.timestamp || 0).getTime();
+          return timeB - timeA;
+        });
+        setSubmissions(sorted);
+        setIsLoading(false);
+      },
+      subjectScopeId
+    );
     return () => unsubscribe();
-  }, [assignment.id]);
+  }, [assignment.id, assignment.subjectId, selectedSubject.id]);
 
   // 2. Fetch authoritative eligible roster strictly scoped to this offering's section
   useEffect(() => {
@@ -152,6 +159,10 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
         classId: selectedSubject.classId || undefined,
         className: selectedSubject.className || undefined,
         sectionName: selectedSubject.sectionName || undefined,
+        mode: 'cached_ttl',
+        ttlMs: 12 * 60 * 1000,
+        gracePeriodMs: 90_000,
+        teacherScoped: true,
       }
     );
 
@@ -166,12 +177,13 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
     initialRoster,
   ]);
 
-  // 3. Set of student roll numbers/emails that have submitted
+  // 3. Set of student roll numbers/emails/UIDs that have submitted
   const submittedKeys = useMemo(() => {
     const set = new Set<string>();
     submissions.forEach((s) => {
       if (s.studentId) set.add(s.studentId.trim().toLowerCase());
       if (s.studentEmail) set.add(s.studentEmail.trim().toLowerCase());
+      if (s.studentUid) set.add(s.studentUid.trim().toLowerCase());
     });
     return set;
   }, [submissions]);
@@ -265,9 +277,12 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
   // 4. Eligible students in the ACTIVE gender tab who have NOT submitted
   const notSubmittedList = useMemo(() => {
     return activeGenderEligible.filter((st) => {
-      const matchRoll = submittedKeys.has(st.rollNumber.trim().toLowerCase());
+      const matchRoll = st.rollNumber ? submittedKeys.has(st.rollNumber.trim().toLowerCase()) : false;
       const matchEmail = st.email ? submittedKeys.has(st.email.trim().toLowerCase()) : false;
-      return !matchRoll && !matchEmail;
+      const matchUid = (st.uid || st.id)
+        ? submittedKeys.has((st.uid || st.id).trim().toLowerCase())
+        : false;
+      return !matchRoll && !matchEmail && !matchUid;
     });
   }, [activeGenderEligible, submittedKeys]);
 
@@ -290,12 +305,7 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
 
   // 6. Deadline status check
   const nowEpoch = Date.now();
-  let deadlineEpoch = 0;
-  if (assignment.deadlineAt) {
-    deadlineEpoch = new Date(assignment.deadlineAt).getTime();
-  } else if (assignment.dueDate) {
-    deadlineEpoch = new Date(`${assignment.dueDate}T23:59:59`).getTime();
-  }
+  const deadlineEpoch = resolveAssignmentDeadlineEpoch(assignment);
 
   const isPastDeadline = deadlineEpoch > 0 && nowEpoch > deadlineEpoch;
   const isClosed =
@@ -362,12 +372,14 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
     setGradeError('');
     setGradeSuccess('');
 
-    const numGrade = Number(inputGrade);
+    const trimmedGrade = inputGrade.trim();
+    const numGrade = Number(trimmedGrade);
 
-    if (isNaN(numGrade) || numGrade < 0 || numGrade > maxMarks) {
+    if (!trimmedGrade || !Number.isFinite(numGrade) || numGrade < 0 || numGrade > maxMarks) {
       setGradeError(`Please enter a valid mark between 0 and ${maxMarks}.`);
       return;
     }
+    const roundedGrade = Math.round(numGrade * 100) / 100;
 
     setIsSavingGrade(true);
 
@@ -375,7 +387,7 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
       const res = await saveStudentGrade({
         submissionId: gradingSubmission.id,
         assignmentId: assignment.id,
-        grade: numGrade,
+        grade: roundedGrade,
         maxMarks,
         feedback: inputFeedback.trim(),
         teacherEmail: teacher.email,
@@ -390,7 +402,7 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
       }
 
       setGradeSuccess(
-        `Grade (${numGrade}/${maxMarks}) saved successfully for ${gradingSubmission.studentName}!`
+        `Grade (${roundedGrade}/${maxMarks}) saved successfully for ${gradingSubmission.studentName}!`
       );
       setTimeout(() => {
         setGradingSubmission(null);
@@ -402,6 +414,7 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
   };
 
   const handlePreviewPdfReport = () => {
+    setExportError('');
     setIsGeneratingPdf(true);
     try {
       const res = generateAssignmentReportPDF({
@@ -413,24 +426,30 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
       });
       setPdfDataUri(res.dataUri);
       setShowPdfPreview(true);
-    } catch (err) {
-      console.error('Failed to generate PDF preview:', err);
+    } catch (err: any) {
+      setExportError(err?.message || 'Failed to generate PDF preview.');
     } finally {
       setIsGeneratingPdf(false);
     }
   };
 
   const handleExportPdfReport = () => {
-    downloadAssignmentReportPDF({
-      assignment,
-      subject: selectedSubject,
-      teacher,
-      eligibleRoster: eligibleStudents,
-      submissions,
-    });
+    setExportError('');
+    try {
+      downloadAssignmentReportPDF({
+        assignment,
+        subject: selectedSubject,
+        teacher,
+        eligibleRoster: eligibleStudents,
+        submissions,
+      });
+    } catch (err: any) {
+      setExportError(err?.message || 'Failed to export PDF marks sheet.');
+    }
   };
 
   const handlePreviewPngReport = () => {
+    setExportError('');
     setIsGeneratingPng(true);
     try {
       const res = generateAssignmentReportPNG({
@@ -443,21 +462,26 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
       setPngDataUrl(res.dataUrl);
       setPngFilename(res.filename);
       setShowPngPreview(true);
-    } catch (err) {
-      console.error('Failed to generate PNG preview:', err);
+    } catch (err: any) {
+      setExportError(err?.message || 'Failed to generate PNG preview.');
     } finally {
       setIsGeneratingPng(false);
     }
   };
 
   const handleExportPngReport = () => {
-    downloadAssignmentReportPNG({
-      assignment,
-      subject: selectedSubject,
-      teacher,
-      eligibleRoster: eligibleStudents,
-      submissions,
-    });
+    setExportError('');
+    try {
+      downloadAssignmentReportPNG({
+        assignment,
+        subject: selectedSubject,
+        teacher,
+        eligibleRoster: eligibleStudents,
+        submissions,
+      });
+    } catch (err: any) {
+      setExportError(err?.message || 'Failed to export PNG marks image.');
+    }
   };
 
   const handleSwitchSubmissionMode = async () => {
@@ -473,6 +497,10 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
     try {
       const res = await updateAssignmentSubmissionMode({
         assignmentId: assignment.id,
+        subjectId: selectedSubject.id || assignment.subjectId || undefined,
+        sectionId: (assignment as any).sectionId || selectedSubject.sectionId || null,
+        classId: (assignment as any).classId || selectedSubject.classId || null,
+        targetClass: assignment.targetClass || selectedSubject.assignedClass || null,
         targetMode,
       });
       if (!res.success) {
@@ -657,6 +685,21 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
           <div className="p-2.5 bg-[#EAF2E9] border border-[#C5DCC3] text-[#446342] text-xs font-semibold rounded-xl flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
             <span>{modeSwitchSuccess}</span>
+          </div>
+        )}
+        {exportError && (
+          <div className="p-2.5 bg-[#FDE8E4] border border-[#F5C2B8] text-[#C84B31] text-xs rounded-xl flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{exportError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setExportError('')}
+              className="text-xs font-bold underline cursor-pointer shrink-0"
+            >
+              Dismiss
+            </button>
           </div>
         )}
 
@@ -882,6 +925,18 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
                 : `When ${activeGenderTab === 'female' ? 'female' : 'male'} students submit their solutions for this shared class assignment, their records will appear here separately in real time.`}
             </p>
           </div>
+          {(searchQuery.trim() || activeTab !== 'All') && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setActiveTab('All');
+              }}
+              className="px-4 py-2 bg-white hover:bg-[#EFE3D3] border border-[#D8C7B4] text-[#493222] text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <span>Reset Search &amp; Filter</span>
+            </button>
+          )}
         </div>
       ) : (
         <div className="space-y-3">

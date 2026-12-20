@@ -143,68 +143,9 @@ export function saveCachedBranding(config: BrandingConfig): void {
 export function subscribeToBranding(
   onUpdate: (branding: BrandingConfig) => void
 ): () => void {
-  // Immediately dispatch cached branding synchronously
-  const cached = getCachedBranding();
-  onUpdate(cached);
-
-  if (!db) {
-    return () => {};
-  }
-
-  const brandingDocRef = doc(db, 'config', 'branding');
-
-  const unsubscribe = onSnapshot(
-    brandingDocRef,
-    (snapshot) => {
-      if (snapshot.exists()) {
-        const data = snapshot.data();
-        const updatedConfig: BrandingConfig = {
-          logoUrl: data.logoUrl || data.logoDataUrl || '',
-          pwaIconUrl: data.pwaIconUrl || data.pwaIconDataUrl || data.logoUrl || data.logoDataUrl || '',
-          pwaIcon192Url: data.pwaIcon192Url || '',
-          pwaIcon512Url: data.pwaIcon512Url || '',
-          pwaIconMaskable512Url: data.pwaIconMaskable512Url || '',
-          pwaAppleTouchIconUrl: data.pwaAppleTouchIconUrl || '',
-          pwaIconBackground: data.pwaIconBackground || 'auto',
-          pwaIconSafeScale:
-            typeof data.pwaIconSafeScale === 'number' ? data.pwaIconSafeScale : DEFAULT_BRANDING.pwaIconSafeScale,
-          bottomImageUrl: data.bottomImageUrl || DEFAULT_BRANDING.bottomImageUrl,
-          bottomImageEnabled: data.bottomImageEnabled !== undefined ? data.bottomImageEnabled : true,
-          bottomImageScale: data.bottomImageScale !== undefined ? data.bottomImageScale : 100,
-          bgImageUrl: data.bgImageUrl || '',
-          bgImageEnabled: data.bgImageEnabled !== undefined ? data.bgImageEnabled : false,
-          bgImageScale: data.bgImageScale !== undefined ? data.bgImageScale : 100,
-          lastUpdated: data.lastUpdated || 'Recently',
-          updatedBy: data.updatedBy || 'Master Admin',
-          version: data.version || 1,
-          previousLogoUrl: data.previousLogoUrl,
-          previousPwaIconUrl: data.previousPwaIconUrl,
-          previousPwaIcon192Url: data.previousPwaIcon192Url,
-          previousPwaIcon512Url: data.previousPwaIcon512Url,
-          previousPwaIconMaskable512Url: data.previousPwaIconMaskable512Url,
-          previousPwaAppleTouchIconUrl: data.previousPwaAppleTouchIconUrl,
-          previousPwaIconBackground: data.previousPwaIconBackground,
-          previousPwaIconSafeScale: data.previousPwaIconSafeScale,
-          previousBottomImageUrl: data.previousBottomImageUrl,
-          previousBottomImageEnabled: data.previousBottomImageEnabled,
-          previousBottomImageScale: data.previousBottomImageScale,
-          previousBgImageUrl: data.previousBgImageUrl,
-          previousBgImageEnabled: data.previousBgImageEnabled,
-          previousBgImageScale: data.previousBgImageScale,
-        };
-        saveCachedBranding(updatedConfig);
-        onUpdate(updatedConfig);
-      } else {
-        onUpdate(cached);
-      }
-    },
-    (error) => {
-      console.info('[Branding Service] Realtime subscription notice:', error.message);
-      onUpdate(cached);
-    }
-  );
-
-  return unsubscribe;
+  // Reuse BrandService singleton's single canonical config/branding listener (0 extra listeners)
+  brandService.init();
+  return brandService.subscribe(onUpdate);
 }
 
 /**

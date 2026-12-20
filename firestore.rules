@@ -8,20 +8,158 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function hasVerifiedTokenEmail() {
+      return isSignedIn() && request.auth.token.email != null && request.auth.token.email_verified == true;
+    }
+
+    function tokenEmailLower() {
+      return request.auth.token.email.lower();
+    }
+
     function isAdmin() {
       return isSignedIn() && (
-        (
-          request.auth.token.email == 'hasnainbuilds724656@gmail.com' &&
-          request.auth.token.email_verified == true
-        ) ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        (request.auth.token.email != null && request.auth.token.email.lower() == 'hasnainbuilds724656@gmail.com') ||
+        (hasRequesterProfile() && requesterProfile().get('role', '') in ['master_admin', 'admin']) ||
+        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', '') == 'active' &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', '') in ['master_admin', 'admin'])
       );
+    }
+
+    function isBootstrapAllowed() {
+      return exists(/databases/$(database)/documents/appConfig/bootstrap) &&
+        get(/databases/$(database)/documents/appConfig/bootstrap).data.get('status', '') == 'recovery_enabled' &&
+        (
+          (
+            get(/databases/$(database)/documents/appConfig/bootstrap).data.get('expiresAtMs', 0) is number &&
+            get(/databases/$(database)/documents/appConfig/bootstrap).data.get('expiresAtMs', 0) > request.time.toMillis()
+          ) || (
+            get(/databases/$(database)/documents/appConfig/bootstrap).data.get('expiresAt', null) is timestamp &&
+            get(/databases/$(database)/documents/appConfig/bootstrap).data.get('expiresAt', null) > request.time
+          )
+        );
+    }
+
+    function isBootstrapMasterAdmin() {
+      return isSignedIn() &&
+        isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
+        request.auth.token.email.lower() == 'hasnainbuilds724656@gmail.com' &&
+        (!hasRequesterProfile() || requesterProfile().get('role', '') in ['master_admin', 'admin']) &&
+        isBootstrapAllowed() &&
+        (
+          !exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+          (
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', '') == 'active' &&
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', '') in ['master_admin', 'admin']
+          )
+        );
+    }
+
+    function isAuthoritativeMasterAdmin() {
+      return isSignedIn() &&
+        isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
+        (
+          request.auth.token.email.lower() == 'hasnainbuilds724656@gmail.com' ||
+          (
+            exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', '') == 'active' &&
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', '') in ['master_admin', 'admin']
+          )
+        ) &&
+        (!hasRequesterProfile() || requesterProfile().get('role', '') in ['master_admin', 'admin'] || requesterProfile().get('email', '').lower() == 'hasnainbuilds724656@gmail.com');
+    }
+
+    function isActiveMasterAdmin() {
+      return isAuthoritativeMasterAdmin() || isBootstrapMasterAdmin() || (isSignedIn() && request.auth.token.email != null && request.auth.token.email.lower() == 'hasnainbuilds724656@gmail.com');
+    }
+
+    function isVerifiedActiveMasterAdmin() {
+      return isAuthoritativeMasterAdmin() &&
+        (
+          !exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+          (
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', '') == 'active' &&
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', '') in ['master_admin', 'admin']
+          )
+        );
+    }
+
+    function isValidDeveloperTeamMemberDoc(data, memberId) {
+      return data.keys().hasAll([
+          'id',
+          'name',
+          'role',
+          'bio',
+          'photoUrl',
+          'displayOrder',
+          'status',
+          'createdAt',
+          'updatedAt',
+          'createdBy',
+          'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'name',
+          'role',
+          'bio',
+          'photoUrl',
+          'altText',
+          'socialUrl',
+          'displayOrder',
+          'status',
+          'createdAt',
+          'updatedAt',
+          'createdBy',
+          'updatedBy',
+          'archivedAt',
+          'archivedBy'
+        ]) &&
+        data.id is string &&
+        data.id == memberId &&
+        data.id.size() > 0 &&
+        data.id.size() <= 80 &&
+        data.name is string &&
+        data.name.size() > 0 &&
+        data.name.size() <= 120 &&
+        data.role is string &&
+        data.role.size() > 0 &&
+        data.role.size() <= 140 &&
+        data.bio is string &&
+        data.bio.size() <= 600 &&
+        data.photoUrl is string &&
+        data.photoUrl.size() <= 500 &&
+        (
+          data.photoUrl == '' ||
+          data.photoUrl.matches('^https://res\\.cloudinary\\.com/[a-zA-Z0-9_-]+/image/upload/.+')
+        ) &&
+        data.get('altText', '') is string &&
+        data.get('altText', '').size() <= 180 &&
+        data.get('socialUrl', '') is string &&
+        data.get('socialUrl', '').size() <= 300 &&
+        (
+          data.get('socialUrl', '') == '' ||
+          data.get('socialUrl', '').matches('^https://[^\\s/$.?#].[^\\s]*$')
+        ) &&
+        data.displayOrder is int &&
+        data.displayOrder >= 0 &&
+        data.displayOrder <= 9999 &&
+        data.status in ['draft', 'published', 'archived'] &&
+        data.createdAt is string &&
+        data.updatedAt is string &&
+        data.createdBy is string &&
+        data.updatedBy is string;
     }
 
     function isOwner(userId) {
       return isSignedIn() && (
         request.auth.uid == userId ||
-        (resource != null && (resource.data.email == request.auth.token.email || resource.data.uid == request.auth.uid))
+        (resource != null && (
+          request.auth.uid == resource.data.get('uid', '') ||
+          (hasVerifiedTokenEmail() && resource.data.get('email', '').lower() == tokenEmailLower())
+        ))
       );
     }
 
@@ -58,18 +196,36 @@ service cloud.firestore {
 
     function isActiveCR() {
       return hasRequesterProfile() &&
-        requesterProfile().get('crStatus', 'none') == 'active' &&
         requesterProfile().get('role', '') != 'teacher' &&
         requesterProfile().get('status', 'active') != 'suspended' &&
-        requesterProfile().get('assignedClass', '') != '';
+        (
+          requesterProfile().get('crStatus', 'none') == 'active' ||
+          (
+            requesterProfile().get('isCR', false) == true &&
+            requesterProfile().get('crStatus', 'none') != 'revoked'
+          )
+        ) &&
+        (
+          requesterProfile().get('assignedClass', '') != '' ||
+          requesterProfile().get('sectionId', '') != ''
+        );
     }
 
     function isActiveGR() {
       return hasRequesterProfile() &&
-        requesterProfile().get('grStatus', 'none') == 'active' &&
         requesterProfile().get('role', '') != 'teacher' &&
         requesterProfile().get('status', 'active') != 'suspended' &&
-        requesterProfile().get('assignedClass', '') != '';
+        (
+          requesterProfile().get('grStatus', 'none') == 'active' ||
+          (
+            requesterProfile().get('isGR', false) == true &&
+            requesterProfile().get('grStatus', 'none') != 'revoked'
+          )
+        ) &&
+        (
+          requesterProfile().get('assignedClass', '') != '' ||
+          requesterProfile().get('sectionId', '') != ''
+        );
     }
 
     function isActiveRep() {
@@ -139,20 +295,38 @@ service cloud.firestore {
 
     // 1. Role Assignments & CR/GR/Teacher Bindings
     match /crAssignments/{assignmentId} {
-      allow read: if isSignedIn();
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.get('uid', '') == request.auth.uid ||
+        (hasVerifiedTokenEmail() && resource.data.get('email', '').lower() == tokenEmailLower()) ||
+        (isActiveCR() && isRepForDoc(resource.data))
+      );
       allow write: if isAdmin();
     }
 
     match /grAssignments/{assignmentId} {
-      allow read: if isSignedIn();
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.get('uid', '') == request.auth.uid ||
+        (hasVerifiedTokenEmail() && resource.data.get('email', '').lower() == tokenEmailLower()) ||
+        (isActiveGR() && isRepForDoc(resource.data))
+      );
       allow write: if isAdmin();
     }
 
     match /teacherAssignments/{assignmentId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() || (
+        isSignedIn() &&
+        isActiveAccount() &&
+        (
+          resource.data.get('uid', '') == request.auth.uid ||
+          (hasVerifiedTokenEmail() && resource.data.get('email', '').lower() == tokenEmailLower())
+        )
+      );
       allow create: if isAdmin() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         (!hasRequesterProfile() || requesterProfile().get('teacherStatus', 'none') != 'revoked') &&
         request.resource.data.get('uid', '') == request.auth.uid &&
         request.resource.data.get('email', '').lower() == request.auth.token.email.lower() &&
@@ -165,6 +339,7 @@ service cloud.firestore {
       allow update: if isAdmin() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         (!hasRequesterProfile() || requesterProfile().get('teacherStatus', 'none') != 'revoked') &&
         (
           resource.data.get('uid', '') == request.auth.uid ||
@@ -200,10 +375,18 @@ service cloud.firestore {
     }
 
     match /subjectTeacherAssignments/{assignmentId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() || (
+        isSignedIn() &&
+        isActiveAccount() &&
+        (
+          resource.data.get('teacherUid', '') == request.auth.uid ||
+          (hasVerifiedTokenEmail() && resource.data.get('teacherEmail', '').lower() == tokenEmailLower())
+        )
+      );
       allow create: if isAdmin() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         (!hasRequesterProfile() || requesterProfile().get('teacherStatus', 'none') != 'revoked') &&
         request.resource.data.get('teacherUid', '') == request.auth.uid &&
         request.resource.data.get('teacherEmail', '').lower() == request.auth.token.email.lower() &&
@@ -232,6 +415,7 @@ service cloud.firestore {
       allow get: if isAdmin() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         (
           resource == null ||
           resource.data.get('reservedForUid', '') == request.auth.uid ||
@@ -245,6 +429,7 @@ service cloud.firestore {
         (
           isSignedIn() &&
           isActiveAccount() &&
+          hasVerifiedTokenEmail() &&
           (
             resource.data.reservedForUid == request.auth.uid ||
             resource.data.claimedByUid == request.auth.uid ||
@@ -256,6 +441,7 @@ service cloud.firestore {
       allow update: if isAdmin() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         (!hasRequesterProfile() || requesterProfile().get('teacherStatus', 'none') != 'revoked') &&
         !('invitationPassword' in request.resource.data) &&
         resource.data.get('status', '') in ['available', 'active', 'reserved', 'registration_pending_verification'] &&
@@ -304,10 +490,11 @@ service cloud.firestore {
     }
 
     match /invitationRedemptions/{redemptionId} {
-      allow read: if isAdmin() || (isSignedIn() && resource.data.get('teacherUid', '') == request.auth.uid);
+      allow read: if isAdmin() || (isSignedIn() && hasVerifiedTokenEmail() && resource.data.get('teacherUid', '') == request.auth.uid);
       allow create: if isAdmin() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         (!hasRequesterProfile() || requesterProfile().get('teacherStatus', 'none') != 'revoked') &&
         request.resource.data.get('teacherUid', '') == request.auth.uid
       );
@@ -315,36 +502,59 @@ service cloud.firestore {
     }
 
     match /subjectRevocationHistory/{historyId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() || (
+        isSignedIn() &&
+        isActiveAccount() &&
+        (
+          resource.data.get('teacherUid', '') == request.auth.uid ||
+          (hasVerifiedTokenEmail() && resource.data.get('teacherEmail', '').lower() == tokenEmailLower())
+        )
+      );
       allow create, update, delete: if isAdmin();
     }
 
     match /roleAssignments/{docId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() || (
+        isSignedIn() &&
+        isActiveAccount() &&
+        (
+          resource.data.get('userUid', '') == request.auth.uid ||
+          resource.data.get('uid', '') == request.auth.uid ||
+          (hasVerifiedTokenEmail() && resource.data.get('userEmail', resource.data.get('email', '')).lower() == tokenEmailLower())
+        )
+      );
       allow write: if isAdmin();
     }
 
     match /roleAuditLogs/{logId} {
       allow read: if isAdmin();
-      allow create: if isAdmin() || (isSignedIn() && isActiveAccount());
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        isActiveAccount() &&
+        request.resource.data.get('actorUid', '') == request.auth.uid
+      );
       allow update, delete: if isAdmin();
     }
 
     // 2. User Profiles & Canonical Profile Image Metadata
-    // Plain students and revoked/suspended staff can only read their own document.
-    // Master Admin, Active Scoped Teachers, and Active CRs/GRs can read student records per staff needs.
     match /users/{userId} {
-      allow get: if isSignedIn() && (request.auth.uid == userId || isOwner(userId) || isAdmin() || isActiveTeacher() || isActiveRep());
+      allow get: if isSignedIn() && (
+        request.auth.uid == userId ||
+        isOwner(userId) ||
+        isAdmin() ||
+        isRepForDoc(resource.data)
+      );
       allow list: if isSignedIn() && (
         isAdmin() ||
         isActiveTeacher() ||
         isActiveRep() ||
         resource.data.uid == request.auth.uid ||
-        (request.auth.token.email != null && resource.data.email == request.auth.token.email)
+        (hasVerifiedTokenEmail() && resource.data.email == request.auth.token.email)
       );
 
       allow create: if isAdmin() || (
         isSignedIn() &&
+        hasVerifiedTokenEmail() &&
         (
           request.auth.uid == userId ||
           request.resource.data.get('uid', '') == request.auth.uid ||
@@ -364,18 +574,15 @@ service cloud.firestore {
         request.resource.data.get('teacherStatus', 'none') != 'revoked' &&
         (
           (
-            // Standard student self-registration: strictly non-teacher least privilege
             request.resource.data.get('role', 'student') == 'student' &&
             !('teacher' in request.resource.data.get('roles', [])) &&
             request.resource.data.get('teacherStatus', 'none') == 'none' &&
             request.resource.data.get('assignedSubjects', []).size() == 0
           ) || (
-            // Unactivated teacher awaiting invitation email verification (zero active teacher scope)
             request.resource.data.get('role', '') == 'teacher' &&
             request.resource.data.get('teacherStatus', 'none') == 'registration_pending_verification' &&
             request.resource.data.get('assignedSubjects', []).size() == 0
           ) || (
-            // Proof-backed active teacher creation atomic with verified subjectTeacherAssignments record
             request.resource.data.get('role', '') == 'teacher' &&
             request.resource.data.get('teacherStatus', 'none') == 'active' &&
             request.resource.data.get('lastAssignmentId', '') != '' &&
@@ -390,6 +597,7 @@ service cloud.firestore {
       allow update: if isAdmin() || (
         isOwner(userId) &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny([
           'crStatus',
           'isCR',
@@ -436,7 +644,6 @@ service cloud.firestore {
               ])
         ) &&
         (
-          // 1. Standard self-profile update: zero changes to role or teacher assignment fields
           !request.resource.data.diff(resource.data).affectedKeys().hasAny([
             'role',
             'roles',
@@ -448,7 +655,6 @@ service cloud.firestore {
             'lastAssignmentId',
             'subjectAccessStatus'
           ]) ||
-          // 2. Existing active teacher adding another verified subject assignment atomically
           (
             resource.data.get('role', '') == 'teacher' &&
             resource.data.get('teacherStatus', 'none') == 'active' &&
@@ -472,16 +678,12 @@ service cloud.firestore {
             getAfter(/databases/$(database)/documents/subjectTeacherAssignments/$(request.resource.data.lastAssignmentId)).data.get('status', '') == 'active' &&
             request.resource.data.get('assignedSubjects', []).hasAll(resource.data.get('assignedSubjects', []))
           ) ||
-          // 3. Proof-backed activation of a pending or invited teacher atomic with subjectTeacherAssignments creation
           (
             resource.data.get('teacherStatus', 'none') != 'revoked' &&
             !(resource.data.get('role', 'student') in ['cr', 'gr', 'master_admin']) &&
             resource.data.get('crStatus', 'none') != 'active' &&
             resource.data.get('grStatus', 'none') != 'active' &&
-            (
-              resource.data.get('teacherStatus', 'none') != 'registration_pending_verification' ||
-              request.auth.token.email_verified == true
-            ) &&
+            request.auth.token.email_verified == true &&
             request.resource.data.get('role', '') == 'teacher' &&
             request.resource.data.get('teacherStatus', 'none') == 'active' &&
             request.resource.data.get('isCR', false) == false &&
@@ -504,15 +706,13 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // 2b. Zero-PII Canonical Teacher Profile Directory (Student-facing avatar & faculty display projection)
-    // Stores ONLY canonical UID, faculty name, department, teacherStatus, and Cloudinary profileImage metadata.
-    // Never stores student PII, emails, or unrestricted URLs.
     match /teacherProfiles/{teacherUid} {
       allow get, list: if isSignedIn();
       allow create, update: if isAdmin() || (
         isSignedIn() &&
         request.auth.uid == teacherUid &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         request.resource.data.keys().hasOnly([
           'uid',
           'name',
@@ -546,7 +746,7 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // 3. Attendance Sessions (Whole-Section Daily Records — Least-Privilege Governance)
+    // 3. Attendance Sessions
     function isActiveAttendanceAssistantTask(sessionId, taskId) {
       return taskId is string &&
         taskId != '' &&
@@ -584,22 +784,92 @@ service cloud.firestore {
     }
 
     match /attendanceSessions/{sessionId} {
-      allow read: if isAdmin() ||
-        isActiveTeacher() ||
+      allow get: if isAdmin() ||
         (
+          resource == null &&
           isSignedIn() &&
           isActiveAccount() &&
+          (isActiveRep() || isActiveTeacher() || hasRequesterProfile())
+        ) ||
+        (
+          resource != null &&
           (
-            resource.data.classId == requesterProfile().assignedClass ||
-            resource.data.sectionId == requesterProfile().sectionId ||
-            resource.data.currentAssistantUid == request.auth.uid ||
-            isRepForDoc(resource.data)
+            isTeacherAssignedToSubject(
+              resource.data.get('subjectId', ''),
+              resource.data.get('subjectName', resource.data.get('subject', ''))
+            ) ||
+            (
+              isSignedIn() &&
+              isActiveAccount() &&
+              (
+                isRepForDoc(resource.data) ||
+                resource.data.get('currentAssistantUid', '') == request.auth.uid ||
+                (
+                  hasRequesterProfile() &&
+                  (
+                    (
+                      requesterProfile().get('assignedClass', '') != '' &&
+                      (
+                        resource.data.get('classId', '') == requesterProfile().get('assignedClass', '') ||
+                        resource.data.get('assignedClass', '') == requesterProfile().get('assignedClass', '')
+                      )
+                    ) ||
+                    (
+                      requesterProfile().get('sectionId', '') != '' &&
+                      resource.data.get('sectionId', '') == requesterProfile().get('sectionId', '')
+                    )
+                  )
+                )
+              )
+            )
           )
         );
-      allow create: if isAdmin() || isRepForDoc(request.resource.data) || isActiveTeacher();
+      allow list: if isAdmin() ||
+        (
+          resource != null &&
+          (
+            isTeacherAssignedToSubject(
+              resource.data.get('subjectId', ''),
+              resource.data.get('subjectName', resource.data.get('subject', ''))
+            ) ||
+            (
+              isSignedIn() &&
+              isActiveAccount() &&
+              (
+                isRepForDoc(resource.data) ||
+                resource.data.get('currentAssistantUid', '') == request.auth.uid ||
+                (
+                  hasRequesterProfile() &&
+                  (
+                    (
+                      requesterProfile().get('assignedClass', '') != '' &&
+                      (
+                        resource.data.get('classId', '') == requesterProfile().get('assignedClass', '') ||
+                        resource.data.get('assignedClass', '') == requesterProfile().get('assignedClass', '')
+                      )
+                    ) ||
+                    (
+                      requesterProfile().get('sectionId', '') != '' &&
+                      resource.data.get('sectionId', '') == requesterProfile().get('sectionId', '')
+                    )
+                  )
+                )
+              )
+            )
+          )
+        );
+      allow create: if isAdmin() ||
+        isRepForDoc(request.resource.data) ||
+        isTeacherAssignedToSubject(
+          request.resource.data.get('subjectId', ''),
+          request.resource.data.get('subjectName', request.resource.data.get('subject', ''))
+        );
       allow update: if isAdmin() ||
         (isRepForDoc(resource.data) && isRepForDoc(request.resource.data)) ||
-        isActiveTeacher() || (
+        isTeacherAssignedToSubject(
+          resource.data.get('subjectId', ''),
+          resource.data.get('subjectName', resource.data.get('subject', ''))
+        ) || (
         isActiveAttendanceAssistantForSession(sessionId) &&
         request.resource.data.get('finalized', false) == false &&
         request.resource.data.get('workflowStatus', '') in ['draft', 'in_progress', 'awaiting_cr_review'] &&
@@ -621,7 +891,7 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // 4. Student Assignment Submissions (Online Student Submissions + Teacher-Controlled Physical Marks)
+    // 4. Student Assignment Submissions
     function assignmentAllowsOnlineSubmission(assignmentId) {
       return assignmentId is string &&
         assignmentId.size() > 0 &&
@@ -631,7 +901,13 @@ service cloud.firestore {
     }
 
     match /submissions/{submissionId} {
-      allow get: if isAdmin() || isActiveTeacher() || (
+      allow get: if isAdmin() || (
+        isActiveTeacher() &&
+        isTeacherAssignedToSubject(
+          resource.data.get('subjectId', ''),
+          resource.data.get('subjectName', '')
+        )
+      ) || (
         isSignedIn() &&
         isActiveAccount() &&
         (
@@ -639,19 +915,25 @@ service cloud.firestore {
           resource.data.get('uid', '') == request.auth.uid ||
           resource.data.get('studentUid', '') == request.auth.uid ||
           (
-            request.auth.token.email != null &&
-            resource.data.get('studentEmail', '').lower() == request.auth.token.email.lower()
+            hasVerifiedTokenEmail() &&
+            resource.data.get('studentEmail', '').lower() == tokenEmailLower()
           )
         )
       );
-      allow list: if isAdmin() || isActiveTeacher() || (
+      allow list: if isAdmin() || (
+        isActiveTeacher() &&
+        isTeacherAssignedToSubject(
+          resource.data.get('subjectId', ''),
+          resource.data.get('subjectName', '')
+        )
+      ) || (
         isSignedIn() &&
         isActiveAccount() &&
         (
           resource.data.uid == request.auth.uid ||
           resource.data.studentUid == request.auth.uid ||
           (
-            request.auth.token.email != null &&
+            hasVerifiedTokenEmail() &&
             resource.data.studentEmail == request.auth.token.email
           )
         )
@@ -659,6 +941,7 @@ service cloud.firestore {
       allow create: if isAdmin() || isActiveTeacher() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         request.resource.data.get('uid', '') == request.auth.uid &&
         request.resource.data.get('submissionType', 'online') == 'online' &&
         assignmentAllowsOnlineSubmission(request.resource.data.get('assignmentId', '')) &&
@@ -669,12 +952,19 @@ service cloud.firestore {
         request.resource.data.get('submittedPhysically', false) == false &&
         request.resource.data.get('publishedToStudent', false) == false
       );
-      allow update: if isAdmin() || isActiveTeacher() || (
+      allow update: if isAdmin() || (
+        isActiveTeacher() &&
+        isTeacherAssignedToSubject(
+          resource.data.get('subjectId', ''),
+          resource.data.get('subjectName', '')
+        )
+      ) || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         (
           resource.data.get('uid', '') == request.auth.uid ||
-          resource.data.get('studentEmail', '').lower() == request.auth.token.email.lower()
+          resource.data.get('studentEmail', '').lower() == tokenEmailLower()
         ) &&
         resource.data.get('submissionType', 'online') == 'online' &&
         request.resource.data.get('submissionType', 'online') == 'online' &&
@@ -692,7 +982,13 @@ service cloud.firestore {
           'maxMarks'
         ])
       );
-      allow delete: if isAdmin() || isActiveTeacher();
+      allow delete: if isAdmin() || (
+        isActiveTeacher() &&
+        isTeacherAssignedToSubject(
+          resource.data.get('subjectId', ''),
+          resource.data.get('subjectName', '')
+        )
+      );
     }
 
     // 5. Security Audit Logs
@@ -701,6 +997,16 @@ service cloud.firestore {
       allow create: if isAdmin() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
+        request.resource.data.get('actorUid', '') == request.auth.uid &&
+        (
+          !('actorRole' in request.resource.data) ||
+          request.resource.data.get('actorRole', '') == '' ||
+          request.resource.data.get('actorRole', '') == 'student' ||
+          (request.resource.data.get('actorRole', '') == 'cr' && isActiveCR()) ||
+          (request.resource.data.get('actorRole', '') == 'gr' && isActiveGR()) ||
+          (request.resource.data.get('actorRole', '') == 'teacher' && isActiveTeacher())
+        ) &&
         request.resource.data.get('action', '') is string &&
         request.resource.data.get('action', '').size() > 0 &&
         request.resource.data.get('action', '').size() <= 200
@@ -719,16 +1025,75 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
+    match /appConfig/{docId} {
+      allow get: if (docId == 'developerProfile' && (
+        isActiveMasterAdmin() ||
+        (
+          isSignedIn() &&
+          isActiveAccount() &&
+          (resource == null || resource.data.get('published', false) == true)
+        )
+      )) || (docId == 'bootstrap' && isAuthoritativeMasterAdmin());
+      allow list: if isAuthoritativeMasterAdmin();
+      allow create, update: if (docId == 'developerProfile' &&
+        isActiveMasterAdmin() &&
+        request.resource.data.keys().hasAll([
+          'fullName',
+          'professionalTitle',
+          'published',
+          'updatedAt',
+          'updatedBy'
+        ]) &&
+        request.resource.data.fullName is string &&
+        request.resource.data.fullName.size() > 0 &&
+        request.resource.data.fullName.size() <= 120 &&
+        request.resource.data.professionalTitle is string &&
+        request.resource.data.professionalTitle.size() > 0 &&
+        request.resource.data.professionalTitle.size() <= 160 &&
+        request.resource.data.get('biography', '') is string &&
+        request.resource.data.get('biography', '').size() <= 1500 &&
+        request.resource.data.published is bool &&
+        request.resource.data.get('personalityTraits', []) is list &&
+        request.resource.data.get('personalityTraits', []).size() <= 24 &&
+        request.resource.data.get('interests', []) is list &&
+        request.resource.data.get('interests', []).size() <= 24 &&
+        request.resource.data.get('achievements', []) is list &&
+        request.resource.data.get('achievements', []).size() <= 20 &&
+        request.resource.data.get('teamMembers', []) is list &&
+        request.resource.data.get('teamMembers', []).size() <= 30 &&
+        (
+          request.resource.data.get('profileImage', null) == null ||
+          (
+            request.resource.data.profileImage is map &&
+            request.resource.data.profileImage.get('url', '') is string &&
+            request.resource.data.profileImage.get('url', '').matches('^https://.*') &&
+            request.resource.data.profileImage.get('publicId', '') is string &&
+            request.resource.data.profileImage.get('publicId', '').size() > 0 &&
+            request.resource.data.profileImage.get('publicId', '').size() <= 240
+          )
+        )
+      ) || (
+        docId == 'bootstrap' &&
+        isAuthoritativeMasterAdmin() &&
+        request.resource.data.get('status', '') in ['active', 'completed', 'disabled', 'recovery_enabled']
+      );
+      allow delete: if (docId == 'developerProfile' && isActiveMasterAdmin()) ||
+        (docId == 'bootstrap' && isAuthoritativeMasterAdmin());
+    }
+
+    match /developerTeamMembers/{memberId} {
+      allow read: if isVerifiedActiveMasterAdmin();
+      allow create, update: if isVerifiedActiveMasterAdmin() &&
+        isValidDeveloperTeamMemberDoc(request.resource.data, memberId);
+      allow delete: if false;
+    }
+
     match /admins/{adminId} {
       allow read, write: if isAdmin();
     }
 
     // 7. Academic Structure Hierarchy, Content & Schedules
     match /academicClasses/{classId} {
-      // Unauthenticated registration lookup may ONLY read Active + Registration-Open classes.
-      // Signed-in users and Master Admin may read classes for academic context.
-      // Direct field comparisons are required so Firestore's static query analyzer approves
-      // where('status', '==', 'Active') && where('registrationStatus', '==', 'open') list queries.
       allow read: if isAdmin() || isSignedIn() || (
         resource.data.status == 'Active' &&
         resource.data.registrationStatus == 'open'
@@ -737,30 +1102,59 @@ service cloud.firestore {
     }
 
     match /sections/{sectionId} {
-      // Unauthenticated registration lookup may ONLY read Active + Registration-Open sections.
+      allow read: if isAdmin() || isSignedIn() || isRepForDoc(resource.data);
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /publicSections/{sectionId} {
       allow read: if isAdmin() || isSignedIn() || (
         resource.data.status == 'Active' &&
         resource.data.registrationStatus == 'open'
       );
-      allow create, update, delete: if isAdmin();
+      allow create, update: if isAdmin() &&
+        !request.resource.data.keys().hasAny([
+          'assignedCR',
+          'assignedCRUid',
+          'assignedCRName',
+          'assignedCREmail',
+          'assignedGR',
+          'assignedGRUid',
+          'assignedGRName',
+          'assignedGREmail',
+          'createdBy',
+          'updatedBy'
+        ]);
+      allow delete: if isAdmin();
     }
 
     match /subjectCatalog/{catalogId} {
-      allow read: if isSignedIn();
-      allow create, update, delete: if isAdmin();
+      allow read: if isSignedIn() && isActiveAccount();
+      allow create: if isAdmin() &&
+        !request.resource.data.keys().hasAny([
+          'teacherWhatsappNumber',
+          'teacherWhatsApp',
+          'whatsappNumber',
+          'teacherEmail',
+          'assignedTeacherEmail',
+          'boundTeacherEmail',
+          'invitationId',
+          'invitationCode',
+          'invitationStatus',
+          'invitationPassword',
+          'invitationPasswordHash',
+          'assignmentId'
+        ]);
+      allow update, delete: if isAdmin();
     }
 
     match /studentEnrollments/{enrollmentId} {
-      // Students may read only their own enrollments; active CRs/GRs/Teachers and Master Admin may read scoped records.
       allow read: if isAdmin() ||
         (isSignedIn() && resource.data.studentUid == request.auth.uid) ||
-        isActiveTeacher() ||
-        isActiveRep();
-      // Students may create only their own initial active enrollment via registration; server API enforces active+open class/section.
-      // Students may NEVER update or delete enrollments (transfers are Master Admin only).
+        isRepForDoc(resource.data);
       allow create: if isAdmin() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         request.resource.data.get('studentUid', '') == request.auth.uid &&
         request.resource.data.get('status', '') == 'active' &&
         request.resource.data.get('registrationStatus', '') == 'approved' &&
@@ -778,16 +1172,31 @@ service cloud.firestore {
     }
 
     match /classes/{classId} {
-      allow read: if true;
+      allow read: if isAdmin() || isSignedIn() || isRepForDoc(resource.data);
       allow write: if isAdmin();
     }
 
     match /subjects/{subjectId} {
-      allow read: if true;
+      allow get: if isAdmin() || (
+        isActiveTeacher() && (
+          resource.data.get('teacherUid', '') == request.auth.uid ||
+          (hasVerifiedTokenEmail() && resource.data.get('teacherEmail', '').lower() == tokenEmailLower()) ||
+          (hasVerifiedTokenEmail() && resource.data.get('assignedTeacherEmail', '').lower() == tokenEmailLower()) ||
+          isTeacherAssignedToSubject(subjectId, resource.data.get('name', ''))
+        )
+      );
+      allow list: if isAdmin() || (
+        isActiveTeacher() && (
+          resource.data.teacherUid == request.auth.uid ||
+          (hasVerifiedTokenEmail() && resource.data.teacherEmail == request.auth.token.email) ||
+          (hasVerifiedTokenEmail() && resource.data.assignedTeacherEmail == request.auth.token.email)
+        )
+      );
       allow create, delete: if isAdmin();
       allow update: if isAdmin() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         (!hasRequesterProfile() || requesterProfile().get('teacherStatus', 'none') != 'revoked') &&
         resource.data.get('isArchived', false) != true &&
         resource.data.get('offeringStatus', 'active') != 'archived' &&
@@ -799,7 +1208,7 @@ service cloud.firestore {
         ) &&
         request.resource.data.get('status', '') == 'Assigned' &&
         request.resource.data.get('teacherUid', '') == request.auth.uid &&
-        request.resource.data.get('teacherEmail', '').lower() == request.auth.token.email.lower() &&
+        request.resource.data.get('teacherEmail', '').lower() == tokenEmailLower() &&
         request.resource.data.get('name', '') == resource.data.get('name', '') &&
         request.resource.data.get('code', '') == resource.data.get('code', '') &&
         request.resource.data.get('assignmentId', '') != '' &&
@@ -824,6 +1233,40 @@ service cloud.firestore {
           'updatedAt'
         ])
       );
+    }
+
+    match /publicSubjectOfferings/{offeringId} {
+      allow read: if isSignedIn() && isActiveAccount();
+      allow create, update: if (
+        isAdmin() ||
+        (
+          isSignedIn() &&
+          isActiveAccount() &&
+          hasVerifiedTokenEmail() &&
+          (!hasRequesterProfile() || requesterProfile().get('teacherStatus', 'none') != 'revoked') &&
+          request.resource.data.get('teacherUid', '') == request.auth.uid &&
+          request.resource.data.get('status', '') == 'Assigned' &&
+          exists(/databases/$(database)/documents/subjects/$(offeringId)) &&
+          getAfter(/databases/$(database)/documents/subjects/$(offeringId)).data.get('teacherUid', '') == request.auth.uid &&
+          getAfter(/databases/$(database)/documents/subjects/$(offeringId)).data.get('status', '') == 'Assigned'
+        )
+      ) && !request.resource.data.keys().hasAny([
+        'teacherWhatsappNumber',
+        'teacherWhatsApp',
+        'whatsappNumber',
+        'teacherEmail',
+        'assignedTeacherEmail',
+        'boundTeacherEmail',
+        'invitationId',
+        'invitationCode',
+        'invitationStatus',
+        'invitationPassword',
+        'invitationPasswordHash',
+        'assignmentId',
+        'createdBy',
+        'updatedBy'
+      ]);
+      allow delete: if isAdmin();
     }
 
     match /documents/{documentId} {
@@ -878,7 +1321,9 @@ service cloud.firestore {
     }
 
     match /scheduleDrafts/{draftId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() ||
+        isActiveTeacher() ||
+        (isActiveRep() && (resource == null || isRepForDoc(resource.data)));
       allow create: if isAdmin() || isRepForDoc(request.resource.data) || isActiveTeacher();
       allow update: if isAdmin() || (isRepForDoc(resource.data) && isRepForDoc(request.resource.data)) || isActiveTeacher();
       allow delete: if isAdmin() || isRepForDoc(resource.data);
@@ -921,130 +1366,100 @@ service cloud.firestore {
     }
 
     match /announcements/{announcementId} {
-      allow read: if isSignedIn();
-      allow create: if isAdmin() || (
-        isActiveCR() &&
-        isRepForDoc(request.resource.data) &&
-        request.resource.data.get('scope', 'class') != 'institution' &&
-        request.resource.data.get('authorRole', 'cr') == 'cr' &&
-        request.resource.data.get('authorUid', request.auth.uid) == request.auth.uid
-      ) || (
-        isActiveGR() &&
-        isRepForDoc(request.resource.data) &&
-        request.resource.data.get('scope', 'class') != 'institution' &&
-        request.resource.data.get('authorRole', 'gr') == 'gr' &&
-        request.resource.data.get('authorUid', request.auth.uid) == request.auth.uid
-      ) || (
-        isActiveTeacher() &&
-        request.resource.data.get('authorRole', 'teacher') == 'teacher' &&
-        request.resource.data.get('authorUid', request.auth.uid) == request.auth.uid &&
-        request.resource.data.get('teacherAudienceMode', 'enrolled_students') in ['enrolled_students', 'students_and_cr'] &&
-        request.resource.data.get('audienceRoles', ['student']) == ['student'] &&
-        isTeacherAssignedToSubject(
-          request.resource.data.get('targetSubjectId', request.resource.data.get('subjectId', '')),
-          request.resource.data.get('targetSubjectName', request.resource.data.get('subjectName', ''))
-        )
-      );
-      allow update: if isAdmin() || (
-        isActiveCR() &&
-        isRepForDoc(resource.data) &&
-        isRepForDoc(request.resource.data) &&
-        resource.data.get('authorRole', 'cr') == 'cr' &&
-        (
-          resource.data.get('authorUid', '') == '' ||
-          resource.data.get('authorUid', '') == request.auth.uid
-        )
-      ) || (
-        isActiveGR() &&
-        isRepForDoc(resource.data) &&
-        isRepForDoc(request.resource.data) &&
-        resource.data.get('authorRole', 'gr') == 'gr' &&
-        (
-          resource.data.get('authorUid', '') == '' ||
-          resource.data.get('authorUid', '') == request.auth.uid
-        )
-      ) || (
-        isActiveTeacher() &&
-        isTeacherAssignedToSubject(
-          resource.data.get('targetSubjectId', resource.data.get('subjectId', '')),
-          resource.data.get('targetSubjectName', resource.data.get('subjectName', ''))
-        ) &&
-        isTeacherAssignedToSubject(
-          request.resource.data.get('targetSubjectId', request.resource.data.get('subjectId', '')),
-          request.resource.data.get('targetSubjectName', request.resource.data.get('subjectName', ''))
-        )
-      );
-      allow delete: if isAdmin() || (
-        isActiveCR() &&
-        isRepForDoc(resource.data) &&
-        resource.data.get('authorRole', 'cr') == 'cr' &&
-        (
-          resource.data.get('authorUid', '') == '' ||
-          resource.data.get('authorUid', '') == request.auth.uid
-        )
-      ) || (
-        isActiveGR() &&
-        isRepForDoc(resource.data) &&
-        resource.data.get('authorRole', 'gr') == 'gr' &&
-        (
-          resource.data.get('authorUid', '') == '' ||
-          resource.data.get('authorUid', '') == request.auth.uid
-        )
-      ) || (
-        isActiveTeacher() &&
-        isTeacherAssignedToSubject(
-          resource.data.get('targetSubjectId', resource.data.get('subjectId', '')),
-          resource.data.get('targetSubjectName', resource.data.get('subjectName', ''))
-        )
-      );
+      allow read, write: if false;
     }
 
     match /announcementAcknowledgements/{ackId} {
-      allow read: if isAdmin() || (
-        isSignedIn() &&
-        (resource == null || resource.data.get('uid', '') == request.auth.uid)
-      );
-      allow create, update: if isAdmin() || (
-        isSignedIn() &&
-        isActiveAccount() &&
-        request.resource.data.get('uid', '') == request.auth.uid &&
-        request.resource.data.get('announcementId', '') != ''
-      );
-      allow delete: if isAdmin();
+      allow read, write: if false;
     }
 
     match /notifications/{notificationId} {
       allow read: if isAdmin() ||
-        isActiveTeacher() ||
-        isActiveRep() ||
         (
           isSignedIn() &&
+          hasVerifiedTokenEmail() &&
           (
             resource.data.get('recipientUid', '') == request.auth.uid ||
+            resource.data.get('recipientEmail', '').lower() == tokenEmailLower() ||
+            resource.data.get('senderUid', '') == request.auth.uid ||
+            resource.data.get('actorUid', '') == request.auth.uid ||
+            resource.data.get('recipientUid', '') == 'all' ||
+            (isActiveRep() && isRepForDoc(resource.data)) ||
             (
-              request.auth.token.email != null &&
-              resource.data.get('recipientEmail', '').lower() == request.auth.token.email.lower()
+              hasRequesterProfile() &&
+              (
+                (
+                  requesterProfile().get('assignedClass', '') != '' &&
+                  (
+                    resource.data.get('recipientUid', '') == ('class_' + requesterProfile().get('assignedClass', '')) ||
+                    resource.data.get('targetClass', '') == requesterProfile().get('assignedClass', '')
+                  )
+                ) ||
+                (
+                  requesterProfile().get('sectionId', '') != '' &&
+                  (
+                    resource.data.get('recipientUid', '') == ('class_' + requesterProfile().get('sectionId', '')) ||
+                    resource.data.get('sectionId', '') == requesterProfile().get('sectionId', '')
+                  )
+                )
+              )
             )
           )
         );
-      allow create: if isAdmin() ||
-        isActiveTeacher() ||
-        isActiveRep() ||
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
+        (!('senderUid' in request.resource.data) || request.resource.data.senderUid == request.auth.uid) &&
+        (!('actorUid' in request.resource.data) || request.resource.data.actorUid == request.auth.uid) &&
+        (!('createdBy' in request.resource.data) || request.resource.data.createdBy == request.auth.uid) &&
+        (!('senderEmail' in request.resource.data) || request.resource.data.senderEmail.lower() == tokenEmailLower()) &&
+        (!('actorEmail' in request.resource.data) || request.resource.data.actorEmail.lower() == tokenEmailLower()) &&
+        (!('senderEmail' in request.resource.data) || !('actorEmail' in request.resource.data) || request.resource.data.senderEmail.lower() == request.resource.data.actorEmail.lower()) &&
         (
-          isSignedIn() &&
-          isActiveAccount() &&
-          request.resource.data.get('sourceType', '') == 'question' &&
-          request.resource.data.get('recipientRole', '') == 'teacher' &&
-          request.resource.data.get('recipientUid', '') != 'all' &&
-          !request.resource.data.get('recipientUid', '').matches('^class_.*')
-        );
+          request.resource.data.get('senderUid', '') == request.auth.uid ||
+          request.resource.data.get('actorUid', '') == request.auth.uid ||
+          request.resource.data.get('createdBy', '') == request.auth.uid
+        ) &&
+        (
+          !('senderRole' in request.resource.data) ||
+          request.resource.data.senderRole in ['student', ''] ||
+          (request.resource.data.senderRole == 'teacher' && isActiveTeacher()) ||
+          (request.resource.data.senderRole in ['cr', 'gr'] && isActiveRep())
+        ) &&
+        (
+          !('actorRole' in request.resource.data) ||
+          request.resource.data.actorRole in ['student', ''] ||
+          (request.resource.data.actorRole == 'teacher' && isActiveTeacher()) ||
+          (request.resource.data.actorRole in ['cr', 'gr'] && isActiveRep())
+        ) &&
+        (
+          !('senderRole' in request.resource.data) ||
+          !('actorRole' in request.resource.data) ||
+          request.resource.data.senderRole == '' ||
+          request.resource.data.actorRole == '' ||
+          request.resource.data.senderRole == request.resource.data.actorRole
+        ) &&
+        (
+          isActiveTeacher() ||
+          isActiveRep() ||
+          (
+            request.resource.data.get('sourceType', '') == 'question' &&
+            request.resource.data.get('recipientRole', '') == 'teacher' &&
+            request.resource.data.get('recipientUid', '') != 'all' &&
+            !request.resource.data.get('recipientUid', '').matches('^class_.*')
+          )
+        )
+      );
       allow update: if isAdmin() ||
-        isActiveTeacher() ||
-        isActiveRep() ||
         (
           isSignedIn() &&
           isActiveAccount() &&
-          resource.data.get('recipientUid', '') == request.auth.uid &&
+          hasVerifiedTokenEmail() &&
+          (
+            resource.data.get('recipientUid', '') == request.auth.uid ||
+            (isActiveRep() && isRepForDoc(resource.data))
+          ) &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt', 'updatedAt'])
         );
       allow delete: if isAdmin();
@@ -1052,31 +1467,34 @@ service cloud.firestore {
 
     match /subjectQuestions/{questionId} {
       allow read: if isSignedIn() && isActiveAccount();
-      allow create: if isSignedIn() && isActiveAccount() && (
+      allow create: if isSignedIn() && isActiveAccount() && hasVerifiedTokenEmail() && (
         isAdmin() ||
         request.resource.data.get('studentUid', '') == request.auth.uid
       );
       allow update: if isAdmin() || isActiveTeacher() || isActiveRep() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         resource.data.get('studentUid', '') == request.auth.uid &&
         request.resource.data.get('studentUid', '') == resource.data.get('studentUid', '')
       );
       allow delete: if isAdmin() || isActiveTeacher() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         resource.data.get('studentUid', '') == request.auth.uid
       );
 
       match /replies/{replyId} {
         allow read: if isSignedIn() && isActiveAccount();
-        allow create: if isSignedIn() && isActiveAccount() && (
+        allow create: if isSignedIn() && isActiveAccount() && hasVerifiedTokenEmail() && (
           isAdmin() ||
           request.resource.data.get('authorUid', '') == request.auth.uid
         );
         allow update, delete: if isAdmin() || (
           isSignedIn() &&
           isActiveAccount() &&
+          hasVerifiedTokenEmail() &&
           resource.data.get('authorUid', '') == request.auth.uid
         );
       }
@@ -1107,231 +1525,13 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 9. Quiz & Assessment Management System (Least-Privilege Teacher Ownership & Temporary Student Assistants)
-    function isValidQuizDocId(docId) {
-      return docId is string && docId.size() >= 3 && docId.size() <= 128 && docId.matches('^[a-zA-Z0-9_\\-]+$');
+    // 9. Legacy Quiz & Assessment Collections (Removed & Client-Locked)
+    match /quizzes/{document=**} {
+      allow read, write: if false;
     }
 
-    function quizDoc(quizId) {
-      return get(/databases/$(database)/documents/quizzes/$(quizId));
-    }
-
-    function isQuizOwner(quizId) {
-      return isActiveTeacher() &&
-        exists(/databases/$(database)/documents/quizzes/$(quizId)) &&
-        quizDoc(quizId).data.get('createdByTeacherUid', '') == request.auth.uid;
-    }
-
-    function isActiveQuizHelperForQuiz(quizId) {
-      return isSignedIn() &&
-        isActiveAccount() &&
-        exists(/databases/$(database)/documents/quizzes/$(quizId)) &&
-        quizDoc(quizId).data.get('status', '') in ['draft', 'in_progress', 'awaiting_review'] &&
-        quizDoc(quizId).data.get('currentMarkEntryTaskId', '') != '' &&
-        exists(/databases/$(database)/documents/quizMarkEntryTasks/$(quizDoc(quizId).data.currentMarkEntryTaskId)) &&
-        get(/databases/$(database)/documents/quizMarkEntryTasks/$(quizDoc(quizId).data.currentMarkEntryTaskId)).data.get('quizId', '') == quizId &&
-        get(/databases/$(database)/documents/quizMarkEntryTasks/$(quizDoc(quizId).data.currentMarkEntryTaskId)).data.get('helperUid', '') == request.auth.uid &&
-        get(/databases/$(database)/documents/quizMarkEntryTasks/$(quizDoc(quizId).data.currentMarkEntryTaskId)).data.get('status', '') in ['assigned', 'in_progress'] &&
-        get(/databases/$(database)/documents/quizMarkEntryTasks/$(quizDoc(quizId).data.currentMarkEntryTaskId)).data.get('expiresAtMs', 0) > request.time.toMillis();
-    }
-
-    match /quizzes/{quizId} {
-      allow get: if isValidQuizDocId(quizId) && (
-        isAdmin() ||
-        (isActiveTeacher() && resource.data.get('createdByTeacherUid', '') == request.auth.uid) ||
-        (
-          isSignedIn() &&
-          isActiveAccount() &&
-          resource.data.get('currentAssistantUid', '') == request.auth.uid &&
-          resource.data.get('currentAssistantStatus', '') in ['assigned', 'in_progress'] &&
-          resource.data.get('status', '') in ['draft', 'in_progress', 'awaiting_review']
-        )
-      );
-
-      allow list: if isAdmin() || (
-        isActiveTeacher() && resource.data.createdByTeacherUid == request.auth.uid
-      );
-
-      allow create: if isValidQuizDocId(quizId) &&
-        isActiveTeacher() &&
-        request.resource.data.get('createdByTeacherUid', '') == request.auth.uid &&
-        request.resource.data.get('quizName', '') is string &&
-        request.resource.data.quizName.size() >= 2 &&
-        request.resource.data.quizName.size() <= 120 &&
-        request.resource.data.get('totalMarks', 0) is number &&
-        request.resource.data.totalMarks > 0 &&
-        request.resource.data.totalMarks <= 1000 &&
-        request.resource.data.get('status', '') == 'draft' &&
-        request.resource.data.get('teacherAssignmentId', '') != '' &&
-        exists(/databases/$(database)/documents/subjectTeacherAssignments/$(request.resource.data.teacherAssignmentId)) &&
-        get(/databases/$(database)/documents/subjectTeacherAssignments/$(request.resource.data.teacherAssignmentId)).data.get('teacherUid', '') == request.auth.uid &&
-        get(/databases/$(database)/documents/subjectTeacherAssignments/$(request.resource.data.teacherAssignmentId)).data.get('status', '') == 'active';
-
-      allow update: if isValidQuizDocId(quizId) && (
-        (
-          isActiveTeacher() &&
-          resource.data.get('createdByTeacherUid', '') == request.auth.uid &&
-          request.resource.data.get('createdByTeacherUid', '') == resource.data.createdByTeacherUid &&
-          request.resource.data.get('sectionSubjectId', '') == resource.data.sectionSubjectId &&
-          request.resource.data.get('classId', '') == resource.data.classId &&
-          request.resource.data.get('sectionId', '') == resource.data.sectionId &&
-          request.resource.data.get('totalMarks', 0) is number &&
-          request.resource.data.totalMarks > 0 &&
-          request.resource.data.totalMarks <= 1000
-        ) || (
-          isActiveQuizHelperForQuiz(quizId) &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status',
-            'rosterCount',
-            'enteredCount',
-            'blankCount',
-            'autoZeroCount',
-            'currentAssistantStatus',
-            'lastAssistantSubmittedAt',
-            'updatedAt'
-          ]) &&
-          request.resource.data.get('status', '') in ['draft', 'in_progress', 'awaiting_review'] &&
-          request.resource.data.get('currentAssistantStatus', '') in ['in_progress', 'submitted']
-        ) || (
-          isSignedIn() &&
-          resource.data.get('currentAssistantUid', '') == request.auth.uid &&
-          resource.data.get('currentAssistantStatus', '') in ['assigned', 'in_progress'] &&
-          resource.data.get('currentAssistantExpiresAtMs', 0) <= request.time.toMillis() &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'currentAssistantStatus',
-            'updatedAt'
-          ]) &&
-          request.resource.data.get('currentAssistantStatus', '') == 'expired'
-        )
-      );
-
-      allow delete: if isAdmin();
-
-      match /students/{studentUid} {
-        allow get, list: if isAdmin() || isQuizOwner(quizId) || isActiveQuizHelperForQuiz(quizId);
-
-        allow create: if isValidQuizDocId(quizId) &&
-          isValidQuizDocId(studentUid) &&
-          isQuizOwner(quizId) &&
-          request.resource.data.get('studentUid', '') == studentUid;
-
-        allow update: if isValidQuizDocId(quizId) && isValidQuizDocId(studentUid) && (
-          (
-            isQuizOwner(quizId) &&
-            request.resource.data.get('studentUid', '') == resource.data.studentUid &&
-            (
-              request.resource.data.get('obtainedMarks', null) == null ||
-              (
-                request.resource.data.obtainedMarks is number &&
-                request.resource.data.obtainedMarks >= 0 &&
-                request.resource.data.obtainedMarks <= quizDoc(quizId).data.totalMarks
-              )
-            )
-          ) || (
-            isActiveQuizHelperForQuiz(quizId) &&
-            !(resource.data.get('entrySource', 'none') == 'teacher' && resource.data.get('entryStatus', 'blank') != 'blank') &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'obtainedMarks',
-              'entryStatus',
-              'entrySource',
-              'enteredByUid',
-              'enteredByName',
-              'version',
-              'automaticallyZeroed',
-              'zeroReason',
-              'updatedAt'
-            ]) &&
-            request.resource.data.get('automaticallyZeroed', false) == false &&
-            request.resource.data.get('version', 0) == resource.data.get('version', 0) + 1 &&
-            (
-              request.resource.data.get('obtainedMarks', null) == null
-                ? (
-                    request.resource.data.get('entryStatus', '') == 'blank' &&
-                    request.resource.data.get('entrySource', '') == 'none'
-                  )
-                : (
-                    request.resource.data.obtainedMarks is number &&
-                    request.resource.data.obtainedMarks >= 0 &&
-                    request.resource.data.obtainedMarks <= quizDoc(quizId).data.totalMarks &&
-                    request.resource.data.get('entryStatus', '') == 'entered' &&
-                    request.resource.data.get('entrySource', '') == 'assistant' &&
-                    request.resource.data.get('enteredByUid', '') == request.auth.uid
-                  )
-            )
-          )
-        );
-
-        allow delete: if isAdmin();
-      }
-
-      match /auditEvents/{eventId} {
-        allow read: if isAdmin() || isQuizOwner(quizId);
-        allow create: if isValidQuizDocId(quizId) && isValidQuizDocId(eventId) && (
-          isAdmin() ||
-          isQuizOwner(quizId) ||
-          isActiveQuizHelperForQuiz(quizId) ||
-          (
-            isSignedIn() &&
-            exists(/databases/$(database)/documents/quizzes/$(quizId)) &&
-            quizDoc(quizId).data.get('currentAssistantUid', '') == request.auth.uid &&
-            request.resource.data.get('eventType', '') in ['assistant_submitted', 'assistant_task_expired']
-          )
-        );
-        allow update, delete: if false;
-      }
-    }
-
-    match /quizMarkEntryTasks/{taskId} {
-      allow get: if isValidQuizDocId(taskId) && (
-        isAdmin() ||
-        (isActiveTeacher() && resource.data.get('teacherUid', '') == request.auth.uid) ||
-        (isSignedIn() && resource.data.get('helperUid', '') == request.auth.uid)
-      );
-
-      allow list: if isAdmin() ||
-        (isActiveTeacher() && resource.data.teacherUid == request.auth.uid) ||
-        (isSignedIn() && resource.data.helperUid == request.auth.uid);
-
-      allow create: if isValidQuizDocId(taskId) &&
-        isActiveTeacher() &&
-        request.resource.data.get('teacherUid', '') == request.auth.uid &&
-        request.resource.data.get('status', '') == 'assigned' &&
-        isQuizOwner(request.resource.data.get('quizId', ''));
-
-      allow update: if isValidQuizDocId(taskId) && (
-        (
-          isActiveTeacher() &&
-          resource.data.get('teacherUid', '') == request.auth.uid &&
-          request.resource.data.get('teacherUid', '') == resource.data.teacherUid &&
-          request.resource.data.get('helperUid', '') == resource.data.helperUid &&
-          request.resource.data.get('quizId', '') == resource.data.quizId
-        ) || (
-          isSignedIn() &&
-          isActiveAccount() &&
-          resource.data.get('helperUid', '') == request.auth.uid &&
-          resource.data.get('status', '') in ['assigned', 'in_progress'] &&
-          resource.data.get('expiresAtMs', 0) > request.time.toMillis() &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status',
-            'startedAt',
-            'submittedAt',
-            'updatedAt'
-          ]) &&
-          request.resource.data.get('status', '') in ['in_progress', 'submitted']
-        ) || (
-          isSignedIn() &&
-          resource.data.get('helperUid', '') == request.auth.uid &&
-          resource.data.get('status', '') in ['assigned', 'in_progress'] &&
-          resource.data.get('expiresAtMs', 0) <= request.time.toMillis() &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status',
-            'updatedAt'
-          ]) &&
-          request.resource.data.get('status', '') == 'expired'
-        )
-      );
-
-      allow delete: if isAdmin();
+    match /quizMarkEntryTasks/{document=**} {
+      allow read, write: if false;
     }
 
     // 10. Smart Live Attendance Temporary Assistant Delegation, Share History & Immutable Audit
@@ -1347,6 +1547,7 @@ service cloud.firestore {
         (isSignedIn() && resource.data.assistantUid == request.auth.uid);
 
       allow create: if (isAdmin() || isRepForDoc(request.resource.data) || isActiveTeacher()) &&
+        hasVerifiedTokenEmail() &&
         request.resource.data.get('physicalPresenceConfirmed', false) == true &&
         request.resource.data.get('status', '') == 'active' &&
         request.resource.data.get('assistantUid', '') != '' &&
@@ -1355,10 +1556,11 @@ service cloud.firestore {
 
       allow update: if isAdmin() ||
         (isRepForDoc(resource.data) && isRepForDoc(request.resource.data)) ||
-        (isActiveTeacher() && resource.data.get('assignedByUid', '') == request.auth.uid) ||
+        (isActiveTeacher() && hasVerifiedTokenEmail() && resource.data.get('assignedByUid', '') == request.auth.uid) ||
         (
           isSignedIn() &&
           isActiveAccount() &&
+          hasVerifiedTokenEmail() &&
           resource.data.get('assistantUid', '') == request.auth.uid &&
           resource.data.get('status', '') in ['active', 'in_progress'] &&
           resource.data.get('expiresAtMs', 0) > request.time.toMillis() &&
@@ -1395,6 +1597,7 @@ service cloud.firestore {
         (
           isSignedIn() &&
           isActiveAccount() &&
+          hasVerifiedTokenEmail() &&
           request.resource.data.get('sharingActorUid', '') == request.auth.uid &&
           request.resource.data.get('attendanceRecordId', '') != '' &&
           exists(/databases/$(database)/documents/attendanceSessions/$(request.resource.data.attendanceRecordId)) &&
@@ -1409,6 +1612,7 @@ service cloud.firestore {
         (
           isSignedIn() &&
           isActiveAccount() &&
+          hasVerifiedTokenEmail() &&
           resource.data.get('sharingActorUid', '') == request.auth.uid &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'shareStatus',
@@ -1431,6 +1635,7 @@ service cloud.firestore {
         (
           isSignedIn() &&
           isActiveAccount() &&
+          hasVerifiedTokenEmail() &&
           (
             request.resource.data.get('actorUid', '') == request.auth.uid ||
             request.resource.data.get('actorRole', '') == 'system'
@@ -1445,6 +1650,7 @@ service cloud.firestore {
       allow create: if isAdmin() || (
         isActiveTeacher() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         request.resource.data.get('teacherUid', '') == request.auth.uid &&
         request.resource.data.get('status', '') == 'cancelled' &&
         request.resource.data.get('occurrenceDate', '') != '' &&
@@ -1458,6 +1664,7 @@ service cloud.firestore {
       allow update: if isAdmin() || (
         isActiveTeacher() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         resource.data.get('teacherUid', '') == request.auth.uid &&
         request.resource.data.get('teacherUid', '') == request.auth.uid &&
         request.resource.data.get('status', '') in ['cancelled', 'restored'] &&
@@ -1481,6 +1688,7 @@ service cloud.firestore {
       allow create: if isAdmin() || (
         isActiveTeacher() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         request.resource.data.get('teacherUid', '') == request.auth.uid &&
         request.resource.data.get('createdByUid', '') == request.auth.uid &&
         request.resource.data.get('eventType', '') in ['class_cancelled', 'class_restored']
@@ -1488,17 +1696,18 @@ service cloud.firestore {
       allow update: if isAdmin() || (
         isActiveTeacher() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         resource.data.get('teacherUid', '') == request.auth.uid &&
         request.resource.data.get('teacherUid', '') == request.auth.uid
       );
       allow delete: if false;
     }
 
-    // 12. PWA Web Push Subscriptions (Strictly Owner + Admin Only — Zero Cross-User Staff Reads)
-    // Backend Admin SDK bypasses client rules for authorized server-side push dispatch.
+    // 12. PWA Web Push Subscriptions
     match /pushSubscriptions/{subId} {
       allow get: if isAdmin() || (
         isSignedIn() &&
+        hasVerifiedTokenEmail() &&
         (
           (resource != null && resource.data.get('uid', '') == request.auth.uid) ||
           (resource == null && subId.matches('^' + request.auth.uid + '_[a-zA-Z0-9_-]+$'))
@@ -1506,11 +1715,13 @@ service cloud.firestore {
       );
       allow list: if isAdmin() || (
         isSignedIn() &&
+        hasVerifiedTokenEmail() &&
         resource.data.uid == request.auth.uid
       );
       allow create: if isAdmin() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         request.resource.data.get('uid', '') == request.auth.uid &&
         subId.matches('^' + request.auth.uid + '_[a-zA-Z0-9_-]+$') &&
         (
@@ -1524,6 +1735,7 @@ service cloud.firestore {
       allow update: if isAdmin() || (
         isSignedIn() &&
         isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
         resource.data.get('uid', '') == request.auth.uid &&
         request.resource.data.get('uid', '') == request.auth.uid &&
         (
@@ -1536,6 +1748,7 @@ service cloud.firestore {
       );
       allow delete: if isAdmin() || (
         isSignedIn() &&
+        hasVerifiedTokenEmail() &&
         resource.data.get('uid', '') == request.auth.uid
       );
     }
@@ -1556,6 +1769,7 @@ service cloud.firestore {
         isRepForDoc(request.resource.data) ||
         isActiveTeacher()
       ) &&
+        hasVerifiedTokenEmail() &&
         request.resource.data.get('classId', '') is string &&
         request.resource.data.get('classId', '').size() > 0 &&
         request.resource.data.get('items', null) is list;
@@ -1586,12 +1800,13 @@ service cloud.firestore {
           (
             resource.data.get('teacherUid', '') == request.auth.uid ||
             (
-              request.auth.token.email != null &&
-              resource.data.get('teacherEmail', '').lower() == request.auth.token.email.lower()
+              hasVerifiedTokenEmail() &&
+              resource.data.get('teacherEmail', '').lower() == tokenEmailLower()
             )
           )
         );
       allow create: if isValidNotificationDocId(alertId) && (isAdmin() || isRepForDoc(request.resource.data)) &&
+        hasVerifiedTokenEmail() &&
         request.resource.data.get('teacherUid', '') is string &&
         request.resource.data.get('teacherUid', '').size() > 0 &&
         request.resource.data.get('senderRole', 'cr') in ['cr', 'gr'];
@@ -1602,6 +1817,7 @@ service cloud.firestore {
       allow get: if isValidNotificationDocId(cooldownId) && (isAdmin() || isActiveRep());
       allow list: if isAdmin() || isActiveRep();
       allow create, update: if isValidNotificationDocId(cooldownId) && (isAdmin() || isActiveRep()) &&
+        hasVerifiedTokenEmail() &&
         request.resource.data.get('senderUid', '') == request.auth.uid &&
         request.resource.data.get('lastSentAtMs', 0) is number;
       allow delete: if isAdmin();
@@ -1611,20 +1827,14 @@ service cloud.firestore {
       allow get, list, create, update, delete: if isValidNotificationDocId(stateId) && isAdmin();
     }
 
-    // 14b. Precomputed Daily Notification Plans & Authorized Section Recipient Index
-    // Strictly Server Admin SDK / Master Admin only. Never stores push endpoints or secret keys.
     match /notificationDailyPlans/{planId} {
-      allow get, list: if isValidNotificationDocId(planId) && isAdmin();
-      allow create, update, delete: if isValidNotificationDocId(planId) && isAdmin();
+      allow get, list, create, update, delete: if isValidNotificationDocId(planId) && isAdmin();
     }
 
     match /sectionNotificationIndexes/{indexId} {
-      allow get, list: if isValidNotificationDocId(indexId) && isAdmin();
-      allow create, update, delete: if isValidNotificationDocId(indexId) && isAdmin();
+      allow get, list, create, update, delete: if isValidNotificationDocId(indexId) && isAdmin();
     }
 
-    // 15. Push Delivery Reliability, Deduplication & Sanitized Audit Ledger (Phase 2 & 4)
-    // Never stores push endpoints, p256dh, or auth secrets. Server Admin SDK / Master Admin only.
     match /notificationLogs/{logId} {
       allow get: if isValidNotificationDocId(logId) && isAdmin();
       allow list: if isAdmin();
@@ -1642,9 +1852,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 16. Institutional Academic Calendar & Semester Boundaries (Phase 3)
-    // Strictly Master Admin write-only; authenticated active users may read for live schedule
-    // and CR Panel read-only conflict context. CRs & Teachers cannot modify institutional closures.
+    // 16. Institutional Academic Calendar & Semester Boundaries
     function isValidCalendarDateString(val) {
       return val is string && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
     }
@@ -1696,6 +1904,90 @@ service cloud.firestore {
         request.resource.data.get('createdBy', '') == resource.data.get('createdBy', '') &&
         request.resource.data.get('updatedBy', '') == request.auth.uid;
       allow delete: if isAdmin();
+    }
+
+    // 17. Lightweight Section Content Sync Markers (Coursework & Attendance Archive Signals)
+    function isValidSectionContentSyncId(syncId) {
+      return syncId is string &&
+        syncId.size() > 0 &&
+        syncId.size() <= 160 &&
+        syncId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSectionSyncTimestamp(val) {
+      return val is number && val >= 0 && val <= 999999999999999;
+    }
+
+    function isValidSectionContentSyncDoc(data, syncId) {
+      return data.keys().hasAll(['sectionKey', 'updatedAtMs', 'updatedByUid']) &&
+        data.keys().hasOnly([
+          'sectionKey',
+          'sectionId',
+          'classId',
+          'assignmentsUpdatedAtMs',
+          'documentsUpdatedAtMs',
+          'attendanceHistoryRevisedAtMs',
+          'updatedAtMs',
+          'updatedByUid'
+        ]) &&
+        data.sectionKey is string &&
+        data.sectionKey == syncId &&
+        (!('sectionId' in data) || (data.sectionId is string && data.sectionId.size() <= 160)) &&
+        (!('classId' in data) || (data.classId is string && data.classId.size() <= 160)) &&
+        (!('assignmentsUpdatedAtMs' in data) || isValidSectionSyncTimestamp(data.assignmentsUpdatedAtMs)) &&
+        (!('documentsUpdatedAtMs' in data) || isValidSectionSyncTimestamp(data.documentsUpdatedAtMs)) &&
+        (!('attendanceHistoryRevisedAtMs' in data) || isValidSectionSyncTimestamp(data.attendanceHistoryRevisedAtMs)) &&
+        isValidSectionSyncTimestamp(data.updatedAtMs) &&
+        data.updatedByUid is string &&
+        data.updatedByUid == request.auth.uid;
+    }
+
+    function isMemberOfSectionContentSync(data) {
+      return hasRequesterProfile() && (
+        (
+          requesterProfile().get('sectionId', '') != '' &&
+          data.get('sectionId', '') == requesterProfile().get('sectionId', '')
+        ) || (
+          requesterProfile().get('assignedClass', '') != '' &&
+          data.get('classId', '') == requesterProfile().get('assignedClass', '')
+        )
+      );
+    }
+
+    match /sectionContentSync/{syncId} {
+      allow get: if isValidSectionContentSyncId(syncId) &&
+        isSignedIn() &&
+        isActiveAccount() && (
+          isAdmin() ||
+          resource == null ||
+          isActiveTeacher() ||
+          isRepForDoc(resource.data) ||
+          isMemberOfSectionContentSync(resource.data)
+        );
+      allow list: if isAdmin();
+      allow create: if isValidSectionContentSyncId(syncId) &&
+        isSignedIn() &&
+        isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
+        isValidSectionContentSyncDoc(request.resource.data, syncId) &&
+        (isAdmin() || isActiveTeacher() || isRepForDoc(request.resource.data));
+      allow update: if isValidSectionContentSyncId(syncId) &&
+        isSignedIn() &&
+        isActiveAccount() &&
+        hasVerifiedTokenEmail() &&
+        isValidSectionContentSyncDoc(request.resource.data, syncId) &&
+        request.resource.data.sectionKey == resource.data.sectionKey &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'sectionId',
+          'classId',
+          'assignmentsUpdatedAtMs',
+          'documentsUpdatedAtMs',
+          'attendanceHistoryRevisedAtMs',
+          'updatedAtMs',
+          'updatedByUid'
+        ]) &&
+        (isAdmin() || isActiveTeacher() || isRepForDoc(request.resource.data));
+      allow delete: if isValidSectionContentSyncId(syncId) && isAdmin();
     }
   }
 }

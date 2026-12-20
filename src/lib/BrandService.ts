@@ -2,6 +2,7 @@ import { db } from './firebase';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { BrandingConfig, DEFAULT_BRANDING } from '../data/adminData';
 import { getCachedBranding, saveCachedBranding } from './brandingService';
+import { isSnapshotFromCache, recordListenerStart } from './clientFirestoreMetrics';
 
 export type BrandingChangeListener = (config: BrandingConfig) => void;
 
@@ -40,67 +41,75 @@ export class BrandService {
 
     if (!db) return;
 
-    // Attach real-time listeners on authorized branding document paths
-    const docPaths = [
-      { collection: 'config', docName: 'branding' },
-      { collection: 'branding', docName: 'settings' },
-    ];
-
-    docPaths.forEach(({ collection, docName }) => {
-      try {
-        const docRef = doc(db, collection, docName);
-        const unsub = onSnapshot(
-          docRef,
-          (snapshot) => {
-            if (snapshot.exists()) {
-              const data = snapshot.data();
-              const updatedConfig: BrandingConfig = {
-                logoUrl: data.logoUrl || data.logoDataUrl || '',
-                pwaIconUrl:
-                  data.pwaIconUrl || data.pwaIconDataUrl || data.logoUrl || data.logoDataUrl || '',
-                pwaIcon192Url: data.pwaIcon192Url || '',
-                pwaIcon512Url: data.pwaIcon512Url || '',
-                pwaIconMaskable512Url: data.pwaIconMaskable512Url || '',
-                pwaAppleTouchIconUrl: data.pwaAppleTouchIconUrl || '',
-                pwaIconBackground: data.pwaIconBackground || 'auto',
-                pwaIconSafeScale:
-                  typeof data.pwaIconSafeScale === 'number'
-                    ? data.pwaIconSafeScale
-                    : DEFAULT_BRANDING.pwaIconSafeScale,
-                bottomImageUrl: data.bottomImageUrl || DEFAULT_BRANDING.bottomImageUrl,
-                bottomImageEnabled:
-                  data.bottomImageEnabled !== undefined ? data.bottomImageEnabled : true,
-                bottomImageScale:
-                  data.bottomImageScale !== undefined ? data.bottomImageScale : 100,
-                bgImageUrl: data.bgImageUrl || '',
-                bgImageEnabled:
-                  data.bgImageEnabled !== undefined ? data.bgImageEnabled : false,
-                bgImageScale:
-                  data.bgImageScale !== undefined ? data.bgImageScale : 100,
-                lastUpdated: data.lastUpdated || 'Recently',
-                updatedBy: data.updatedBy || 'Master Admin',
-                version: data.version || 1,
-                previousLogoUrl: data.previousLogoUrl,
-                previousPwaIconUrl: data.previousPwaIconUrl,
-                previousPwaIcon192Url: data.previousPwaIcon192Url,
-                previousPwaIcon512Url: data.previousPwaIcon512Url,
-                previousPwaIconMaskable512Url: data.previousPwaIconMaskable512Url,
-                previousPwaAppleTouchIconUrl: data.previousPwaAppleTouchIconUrl,
-                previousPwaIconBackground: data.previousPwaIconBackground,
-                previousPwaIconSafeScale: data.previousPwaIconSafeScale,
-              };
-              this.forceReRenderVisualAssets(updatedConfig);
-            }
-          },
-          (error) => {
-            console.info(`[BrandService] Snapshot notice for ${collection}/${docName}:`, error.message);
+    // Attach ONE canonical real-time listener on config/branding (publishBranding always writes here authoritatively)
+    try {
+      const tracker = recordListenerStart({
+        collection: 'config',
+        label: 'branding_canonical_doc',
+        source: 'BrandService.init',
+      });
+      const docRef = doc(db, 'config', 'branding');
+      const unsub = onSnapshot(
+        docRef,
+        (snapshot) => {
+          tracker.recordSnapshot(snapshot.exists() ? 1 : 0, isSnapshotFromCache(snapshot));
+          if (snapshot.exists()) {
+            const data = snapshot.data();
+            const updatedConfig: BrandingConfig = {
+              logoUrl: data.logoUrl || data.logoDataUrl || '',
+              pwaIconUrl:
+                data.pwaIconUrl || data.pwaIconDataUrl || data.logoUrl || data.logoDataUrl || '',
+              pwaIcon192Url: data.pwaIcon192Url || '',
+              pwaIcon512Url: data.pwaIcon512Url || '',
+              pwaIconMaskable512Url: data.pwaIconMaskable512Url || '',
+              pwaAppleTouchIconUrl: data.pwaAppleTouchIconUrl || '',
+              pwaIconBackground: data.pwaIconBackground || 'auto',
+              pwaIconSafeScale:
+                typeof data.pwaIconSafeScale === 'number'
+                  ? data.pwaIconSafeScale
+                  : DEFAULT_BRANDING.pwaIconSafeScale,
+              bottomImageUrl: data.bottomImageUrl || DEFAULT_BRANDING.bottomImageUrl,
+              bottomImageEnabled:
+                data.bottomImageEnabled !== undefined ? data.bottomImageEnabled : true,
+              bottomImageScale:
+                data.bottomImageScale !== undefined ? data.bottomImageScale : 100,
+              bgImageUrl: data.bgImageUrl || '',
+              bgImageEnabled:
+                data.bgImageEnabled !== undefined ? data.bgImageEnabled : false,
+              bgImageScale:
+                data.bgImageScale !== undefined ? data.bgImageScale : 100,
+              lastUpdated: data.lastUpdated || 'Recently',
+              updatedBy: data.updatedBy || 'Master Admin',
+              version: data.version || 1,
+              previousLogoUrl: data.previousLogoUrl,
+              previousPwaIconUrl: data.previousPwaIconUrl,
+              previousPwaIcon192Url: data.previousPwaIcon192Url,
+              previousPwaIcon512Url: data.previousPwaIcon512Url,
+              previousPwaIconMaskable512Url: data.previousPwaIconMaskable512Url,
+              previousPwaAppleTouchIconUrl: data.previousPwaAppleTouchIconUrl,
+              previousPwaIconBackground: data.previousPwaIconBackground,
+              previousPwaIconSafeScale: data.previousPwaIconSafeScale,
+              previousBottomImageUrl: data.previousBottomImageUrl,
+              previousBottomImageEnabled: data.previousBottomImageEnabled,
+              previousBottomImageScale: data.previousBottomImageScale,
+              previousBgImageUrl: data.previousBgImageUrl,
+              previousBgImageEnabled: data.previousBgImageEnabled,
+              previousBgImageScale: data.previousBgImageScale,
+            };
+            this.forceReRenderVisualAssets(updatedConfig);
           }
-        );
-        this.unsubscribes.push(unsub);
-      } catch (err) {
-        console.info(`[BrandService] Setup notice for ${collection}/${docName}:`, err);
-      }
-    });
+        },
+        (error) => {
+          console.info('[BrandService] Snapshot notice for config/branding:', error.message);
+        }
+      );
+      this.unsubscribes.push(() => {
+        unsub();
+        tracker.recordEnd();
+      });
+    } catch (err) {
+      console.info('[BrandService] Setup notice for config/branding:', err);
+    }
 
     // Listen for custom global window events
     if (typeof window !== 'undefined') {

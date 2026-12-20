@@ -11,32 +11,69 @@ import {
   FileText,
   CheckSquare,
 } from 'lucide-react';
-import { SubjectInfo, DocumentItem, AssignmentItem, NoticeItem } from '../../data/portalData';
+import { SubjectInfo, DocumentItem, AssignmentItem } from '../../data/portalData';
 import { SubjectDetailView } from './SubjectDetailView';
 import { UserAvatar } from '../common/UserAvatar';
 import { useOptionalTeacherIdentity } from '../../contexts/TeacherIdentityContext';
 import { doesStudentContentMatchSubject } from '../../lib/multiSubjectTeachingPolicy';
+import { StudentManualSyncBar, type StudentSyncStatus } from '../common/StudentManualSyncBar';
 
 interface ClassesScreenProps {
   subjects: SubjectInfo[];
   documents: DocumentItem[];
   assignments: AssignmentItem[];
-  notices: NoticeItem[];
   selectedSubjectId: string | null;
   onSelectSubject: (subjectId: string | null) => void;
   onOpenDocument: (doc: DocumentItem) => void;
   onOpenAssignment: (asg: AssignmentItem) => void;
+  isOffline?: boolean;
+  onRefreshDocuments?: () => void;
+  isRefreshingDocuments?: boolean;
+  documentsSyncStatus?: StudentSyncStatus;
+  documentsSyncMessage?: string | null;
+  documentsSyncError?: string | null;
+  documentsLastRefreshedAt?: number | null;
+  hasMoreDocuments?: boolean;
+  isLoadingMoreDocuments?: boolean;
+  onLoadMoreDocuments?: () => void;
+  onRefreshAssignments?: () => void;
+  isRefreshingAssignments?: boolean;
+  assignmentsSyncStatus?: StudentSyncStatus;
+  assignmentsSyncMessage?: string | null;
+  assignmentsSyncError?: string | null;
+  assignmentsLastRefreshedAt?: number | null;
+  offlineNoteDocIds?: Set<string>;
+  savingOfflineDocId?: string | null;
+  onToggleSaveNoteOffline?: (doc: DocumentItem) => void;
 }
 
 export const ClassesScreen: React.FC<ClassesScreenProps> = ({
   subjects,
   documents,
   assignments,
-  notices,
   selectedSubjectId,
   onSelectSubject,
   onOpenDocument,
   onOpenAssignment,
+  isOffline = false,
+  onRefreshDocuments,
+  isRefreshingDocuments = false,
+  documentsSyncStatus = 'idle',
+  documentsSyncMessage = null,
+  documentsSyncError = null,
+  documentsLastRefreshedAt = null,
+  hasMoreDocuments = false,
+  isLoadingMoreDocuments = false,
+  onLoadMoreDocuments,
+  onRefreshAssignments,
+  isRefreshingAssignments = false,
+  assignmentsSyncStatus = 'idle',
+  assignmentsSyncMessage = null,
+  assignmentsSyncError = null,
+  assignmentsLastRefreshedAt = null,
+  offlineNoteDocIds,
+  savingOfflineDocId = null,
+  onToggleSaveNoteOffline,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const teacherIdentity = useOptionalTeacherIdentity();
@@ -49,10 +86,28 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
         subject={activeSubject}
         documents={documents}
         assignments={assignments}
-        notices={notices}
         onBack={() => onSelectSubject(null)}
         onOpenDocument={onOpenDocument}
         onOpenAssignment={onOpenAssignment}
+        isOffline={isOffline}
+        onRefreshDocuments={onRefreshDocuments}
+        isRefreshingDocuments={isRefreshingDocuments}
+        documentsSyncStatus={documentsSyncStatus}
+        documentsSyncMessage={documentsSyncMessage}
+        documentsSyncError={documentsSyncError}
+        documentsLastRefreshedAt={documentsLastRefreshedAt}
+        hasMoreDocuments={hasMoreDocuments}
+        isLoadingMoreDocuments={isLoadingMoreDocuments}
+        onLoadMoreDocuments={onLoadMoreDocuments}
+        onRefreshAssignments={onRefreshAssignments}
+        isRefreshingAssignments={isRefreshingAssignments}
+        assignmentsSyncStatus={assignmentsSyncStatus}
+        assignmentsSyncMessage={assignmentsSyncMessage}
+        assignmentsSyncError={assignmentsSyncError}
+        assignmentsLastRefreshedAt={assignmentsLastRefreshedAt}
+        offlineNoteDocIds={offlineNoteDocIds}
+        savingOfflineDocId={savingOfflineDocId}
+        onToggleSaveNoteOffline={onToggleSaveNoteOffline}
       />
     );
   }
@@ -99,6 +154,22 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
           {subjects.length} {subjects.length === 1 ? 'Subject' : 'Subjects'}
         </span>
       </div>
+
+      {/* Controlled Manual Refresh Control for Class Documents & Study Material */}
+      {(onRefreshDocuments || documentsLastRefreshedAt || documentsSyncStatus !== 'idle' || isOffline) && (
+        <StudentManualSyncBar
+          compact
+          buttonLabel="Refresh Documents"
+          onRefresh={onRefreshDocuments}
+          isRefreshing={isRefreshingDocuments}
+          isOffline={isOffline}
+          syncStatus={documentsSyncStatus}
+          syncMessage={documentsSyncMessage}
+          syncError={documentsSyncError}
+          lastRefreshedAt={documentsLastRefreshedAt}
+          fallbackLabel="Cached study material · Tap Refresh Documents to check new uploads"
+        />
+      )}
 
       {/* Search Input */}
       {subjects.length > 0 && (
@@ -205,6 +276,19 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {hasMoreDocuments && onLoadMoreDocuments && (
+        <div className="pt-1 flex justify-center">
+          <button
+            type="button"
+            onClick={onLoadMoreDocuments}
+            disabled={isLoadingMoreDocuments}
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#EFE3D3] hover:bg-[#E6D8C7] disabled:opacity-60 border border-[#D8C7B4] text-xs font-bold text-[#493222] transition-colors cursor-pointer touch-manipulation"
+          >
+            {isLoadingMoreDocuments ? 'Loading earlier documents...' : 'Load Earlier Documents'}
+          </button>
         </div>
       )}
     </div>

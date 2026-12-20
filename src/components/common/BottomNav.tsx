@@ -8,14 +8,12 @@ interface BottomNavProps {
   activeTab: TabType;
   onChangeTab: (tab: TabType) => void;
   pendingAssignmentsCount: number;
-  isDeviceFrame?: boolean;
 }
 
 export const BottomNav: React.FC<BottomNavProps> = ({
   activeTab,
   onChangeTab,
   pendingAssignmentsCount,
-  isDeviceFrame = false,
 }) => {
   const tabs = [
     { id: 'schedule' as TabType, label: 'Schedule', icon: Calendar },
@@ -28,9 +26,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
   return (
     <nav
       aria-label="Bottom Navigation"
-      className={`fixed bottom-0 left-0 right-0 z-40 select-none transition-all ${
-        isDeviceFrame ? 'max-w-md mx-auto block' : 'w-full lg:hidden'
-      }`}
+      className="fixed bottom-0 left-0 right-0 z-40 select-none transition-all w-full md:hidden"
     >
       <div className="w-full bg-[#FFFDF9]/95 backdrop-blur-md border-t border-[#E5D7C3] shadow-[0_-4px_20px_rgba(56,39,28,0.06)] px-2 sm:px-4 py-1.5">
         <div className="flex items-center justify-around max-w-lg mx-auto h-14">

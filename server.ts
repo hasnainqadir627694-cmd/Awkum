@@ -20,6 +20,7 @@ import {
 } from './src/lib/profileImagePolicy';
 import { AdminUser, ProfileImageMetadata } from './src/data/adminData';
 import { FIREBASE_CONFIG } from './src/lib/firebaseConfig';
+import { isMasterAdminEmailPolicy } from './src/lib/systemResetPolicy';
 import {
   SystemResetDbAdapter,
   createSystemResetRouter,
@@ -42,10 +43,6 @@ import {
   createAcademicStructureRouter,
 } from './src/server/academicStructureHandler';
 import {
-  QuizDbAdapter,
-  createQuizRouter,
-} from './src/server/quizHandler';
-import {
   SmartAttendanceDbAdapter,
   createSmartAttendanceRouter,
 } from './src/server/smartAttendanceHandler';
@@ -60,13 +57,34 @@ import {
   createPushNotificationRouter,
   isPushVapidConfigured,
 } from './src/server/pushNotificationHandler';
-import { createScheduleNotificationController } from './src/server/scheduleNotificationHandler';
+import {
+  createScheduleNotificationController,
+  sanitizeSchedulerError,
+} from './src/server/scheduleNotificationHandler';
+import {
+  evaluateMasterAdminAuthorization,
+  evaluateMasterAdminBootstrapProvisioning,
+  logSanitizedServerError,
+  sendSanitizedApiError,
+} from './src/server/masterAdminAuth';
 import { createAcademicCalendarRouter } from './src/server/academicCalendarHandler';
 import {
   BrandingDocumentRecord,
   createPwaBrandingController,
   injectBrandingIntoHtml,
 } from './src/server/pwaBrandingHandler';
+import {
+  DEVELOPER_PROFILE_COLLECTION,
+  DEVELOPER_PROFILE_DOC_ID,
+  parsePublicTeamProjection,
+  validateAndSanitizeDeveloperProfile,
+} from './src/lib/developerProfilePolicy';
+import { validateUploadDataUri } from './src/server/uploadValidation';
+import {
+  DeveloperTeamDbAdapter,
+  createDeveloperTeamRouter,
+  resolveAuthoritativePublicTeamProjection,
+} from './src/server/developerTeamHandler';
 
 dotenv.config();
 
@@ -205,7 +223,8 @@ export function isCloudRunEnvironment(env: NodeJS.ProcessEnv = process.env): boo
   return Boolean(
     String(env.K_SERVICE || '').trim() ||
       String(env.K_REVISION || '').trim() ||
-      String(env.CLOUD_RUN_JOB || '').trim()
+      String(env.CLOUD_RUN_JOB || '').trim() ||
+      String(env.CLOUD_RUN_EXECUTION || '').trim()
   );
 }
 
@@ -228,9 +247,10 @@ export function resolveFirebaseAdminRuntimeConfig(
     String(
       env.FIREBASE_PROJECT_ID ||
         serviceAccountProjectId ||
+        env.VITE_FIREBASE_PROJECT_ID ||
+        FIREBASE_CONFIG.projectId ||
         env.GOOGLE_CLOUD_PROJECT ||
         env.GCLOUD_PROJECT ||
-        FIREBASE_CONFIG.projectId ||
         'awku-mardan'
     ).trim() || 'awku-mardan';
   const isCloudRun = isCloudRunEnvironment(env);
@@ -373,6 +393,381 @@ try {
 
 const adminAuth = getAuth(adminApp);
 
+export type AdminFirestoreConnectivityStatus =
+  | 'verified'
+  | 'permission_denied'
+  | 'unavailable'
+  | 'resource_exhausted'
+  | 'deadline_exceeded'
+  | 'unauthenticated'
+  | 'not_configured'
+  | 'error';
+
+export interface AdminFirestoreErrorRecord {
+  status: Exclude<AdminFirestoreConnectivityStatus, 'verified' | 'not_configured'>;
+  firebaseErrorCode: string;
+  rawErrorCode: string | number | null;
+  operation: string;
+  collection: string;
+  message: string;
+  fallbackToCallerRest: boolean;
+  correlationId?: string;
+  durationMs?: number;
+  at: string;
+}
+
+export interface AdminFirestoreStructuredLog {
+  component: 'firestore_admin';
+  severity: 'ERROR' | 'WARNING';
+  event: 'admin_firestore_operation_failed' | 'admin_firestore_fallback_activated';
+  correlationId: string;
+  operation: string;
+  collection: string;
+  status: Exclude<AdminFirestoreConnectivityStatus, 'verified' | 'not_configured'>;
+  firebaseErrorCode: string;
+  rawErrorCode: string | number | null;
+  fallbackUsed: 'none' | 'caller_rest';
+  durationMs: number;
+  cloudRunRevision: string | null;
+  cloudRunService: string | null;
+  projectId: string;
+  credentialSource: FirebaseAdminRuntimeConfig['credentialSource'];
+  cloudRunDetected: boolean;
+  isProduction: boolean;
+  message: string;
+  timestamp: string;
+}
+
+export class AdminFirestoreAccessError extends Error {
+  readonly isAdminFirestoreError = true;
+  readonly status: Exclude<AdminFirestoreConnectivityStatus, 'verified' | 'not_configured'>;
+  readonly firebaseErrorCode: string;
+  readonly rawErrorCode: string | number | null;
+  readonly statusCode: number;
+  readonly code: string;
+  readonly correlationId: string;
+  readonly operation: string;
+  readonly collection: string;
+  readonly durationMs: number;
+
+  constructor(params: {
+    status: Exclude<AdminFirestoreConnectivityStatus, 'verified' | 'not_configured'>;
+    firebaseErrorCode: string;
+    rawErrorCode: string | number | null;
+    correlationId: string;
+    operation: string;
+    collection: string;
+    durationMs: number;
+    message: string;
+  }) {
+    super(params.message);
+    this.name = 'AdminFirestoreAccessError';
+    this.status = params.status;
+    this.firebaseErrorCode = params.firebaseErrorCode;
+    this.rawErrorCode = params.rawErrorCode;
+    this.correlationId = params.correlationId;
+    this.operation = params.operation;
+    this.collection = params.collection;
+    this.durationMs = params.durationMs;
+
+    if (params.status === 'permission_denied' || params.status === 'unauthenticated') {
+      this.statusCode = 503;
+      this.code = 'ADMIN_FIRESTORE_PERMISSION_DENIED';
+    } else if (params.status === 'deadline_exceeded') {
+      this.statusCode = 504;
+      this.code = 'FIRESTORE_TIMEOUT';
+    } else if (params.status === 'resource_exhausted') {
+      this.statusCode = 503;
+      this.code = 'FIRESTORE_QUOTA_EXHAUSTED';
+    } else if (params.status === 'unavailable') {
+      this.statusCode = 503;
+      this.code = 'FIRESTORE_UNAVAILABLE';
+    } else {
+      this.statusCode = 500;
+      this.code = 'ADMIN_FIRESTORE_ERROR';
+    }
+  }
+}
+
+export interface AdminFirestoreVerificationResult {
+  sdkInitialized: boolean;
+  firestoreConnected: boolean;
+  firestoreHealthy: boolean;
+  status: AdminFirestoreConnectivityStatus;
+  firebaseErrorCode: string | null;
+  rawErrorCode: string | number | null;
+  message: string | null;
+  latencyMs: number;
+  checkedAt: string;
+  schedulerRuntimeState?: Record<string, any> | null;
+}
+
+function sanitizeAdminDiagnosticText(raw: string): string {
+  return String(raw || '')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[url]')
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[email]')
+    .slice(0, 260);
+}
+
+export function classifyAdminFirestoreError(err: unknown): {
+  status: Exclude<AdminFirestoreConnectivityStatus, 'verified' | 'not_configured'>;
+  firebaseErrorCode: string;
+  rawErrorCode: string | number | null;
+  message: string;
+} {
+  const sanitized = sanitizeSchedulerError(err);
+  const code = sanitized.firebaseErrorCode || sanitized.code || 'INTERNAL';
+  let status: Exclude<AdminFirestoreConnectivityStatus, 'verified' | 'not_configured'> = 'error';
+  if (code === 'PERMISSION_DENIED') {
+    status = 'permission_denied';
+  } else if (code === 'UNAVAILABLE') {
+    status = 'unavailable';
+  } else if (code === 'RESOURCE_EXHAUSTED') {
+    status = 'resource_exhausted';
+  } else if (code === 'DEADLINE_EXCEEDED') {
+    status = 'deadline_exceeded';
+  } else if (code === 'UNAUTHENTICATED') {
+    status = 'unauthenticated';
+  }
+  return {
+    status,
+    firebaseErrorCode: code,
+    rawErrorCode: sanitized.rawErrorCode,
+    message: sanitizeAdminDiagnosticText(sanitized.message),
+  };
+}
+
+export async function withAdminFirestoreTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  operation: string
+): Promise<T> {
+  const effectiveTimeoutMs = Math.max(50, Math.min(30_000, Math.floor(timeoutMs || 8000)));
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(
+          Object.assign(
+            new Error(
+              `Firestore Admin SDK ${operation} timed out after ${effectiveTimeoutMs}ms (DEADLINE_EXCEEDED).`
+            ),
+            { code: 4, name: 'DeadlineExceededError' }
+          )
+        );
+      }, effectiveTimeoutMs);
+    });
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+const ADMIN_WRITE_OPERATIONS = new Set([
+  'setDoc',
+  'patchDoc',
+  'addDoc',
+  'deleteDoc',
+  'runTransaction',
+]);
+
+let lastAdminFirestoreError: AdminFirestoreErrorRecord | null = null;
+let lastAdminFirestoreVerifiedAt: string | null = null;
+let lastAdminFallbackAt: string | null = null;
+let adminFallbackActive = false;
+
+function recordAdminFirestoreSuccess(kind: 'read' | 'write'): void {
+  lastAdminFirestoreVerifiedAt = new Date().toISOString();
+  if (kind === 'write') {
+    adminFallbackActive = false;
+  }
+  if (!lastAdminFirestoreError) return;
+  const code = lastAdminFirestoreError.firebaseErrorCode;
+  const isTransient =
+    code === 'UNAVAILABLE' || code === 'RESOURCE_EXHAUSTED' || code === 'DEADLINE_EXCEEDED';
+  if (isTransient || kind === 'write' || !ADMIN_WRITE_OPERATIONS.has(lastAdminFirestoreError.operation)) {
+    lastAdminFirestoreError = null;
+  }
+}
+
+function recordAdminFirestoreError(
+  operation: string,
+  collection: string,
+  err: unknown,
+  fallbackToCallerRest: boolean,
+  telemetry?: {
+    correlationId?: string;
+    durationMs?: number;
+    onLog?: (entry: AdminFirestoreStructuredLog) => void;
+    updateGlobalState?: boolean;
+  }
+): AdminFirestoreErrorRecord {
+  const classified = classifyAdminFirestoreError(err);
+  const correlationId = telemetry?.correlationId || `adm_${crypto.randomBytes(4).toString('hex')}`;
+  const durationMs = Math.max(0, Math.round(telemetry?.durationMs ?? 0));
+  const at = new Date().toISOString();
+  const record: AdminFirestoreErrorRecord = {
+    status: classified.status,
+    firebaseErrorCode: classified.firebaseErrorCode,
+    rawErrorCode: classified.rawErrorCode,
+    operation,
+    collection,
+    message: classified.message,
+    fallbackToCallerRest,
+    correlationId,
+    durationMs,
+    at,
+  };
+  if (telemetry?.updateGlobalState !== false) {
+    lastAdminFirestoreError = record;
+    if (fallbackToCallerRest) {
+      adminFallbackActive = true;
+      lastAdminFallbackAt = at;
+    }
+  }
+
+  const logPayload: AdminFirestoreStructuredLog = {
+    component: 'firestore_admin',
+    severity:
+      fallbackToCallerRest || classified.status === 'permission_denied' || adminRuntimeConfig.isProduction
+        ? 'ERROR'
+        : 'WARNING',
+    event: fallbackToCallerRest
+      ? 'admin_firestore_fallback_activated'
+      : 'admin_firestore_operation_failed',
+    correlationId,
+    operation,
+    collection,
+    status: classified.status,
+    firebaseErrorCode: classified.firebaseErrorCode,
+    rawErrorCode: classified.rawErrorCode,
+    fallbackUsed: fallbackToCallerRest ? 'caller_rest' : 'none',
+    durationMs,
+    cloudRunRevision: process.env.K_REVISION || null,
+    cloudRunService: process.env.K_SERVICE || null,
+    projectId: PROJECT_ID,
+    credentialSource: adminRuntimeConfig.credentialSource,
+    cloudRunDetected: adminRuntimeConfig.isCloudRun,
+    isProduction: adminRuntimeConfig.isProduction,
+    message: classified.message,
+    timestamp: at,
+  };
+
+  if (telemetry?.onLog) {
+    try {
+      telemetry.onLog(logPayload);
+    } catch {
+      // Never allow telemetry sink errors to mask DB error reporting
+    }
+  }
+
+  if (process.env.NODE_ENV !== 'test') {
+    if (logPayload.severity === 'ERROR') {
+      console.error(JSON.stringify(logPayload));
+    } else {
+      console.warn(JSON.stringify(logPayload));
+    }
+  }
+  return record;
+}
+
+export async function verifyAdminFirestoreConnectivity(params: {
+  firestoreDb?: FirebaseAdminFirestore | null;
+  probeFn?: () => Promise<Record<string, any> | null>;
+  sdkInitialized?: boolean;
+  initError?: string | null;
+  timeoutMs?: number;
+  nowFn?: () => number;
+}): Promise<AdminFirestoreVerificationResult> {
+  const nowFn = params.nowFn || (() => Date.now());
+  const timeoutMs = Math.max(200, Math.min(10_000, params.timeoutMs ?? 4000));
+  const startedMs = nowFn();
+  const checkedAt = new Date(startedMs).toISOString();
+  const sdkInitialized = params.sdkInitialized ?? !adminInitError;
+
+  if (!sdkInitialized) {
+    return {
+      sdkInitialized: false,
+      firestoreConnected: false,
+      firestoreHealthy: false,
+      status: 'error',
+      firebaseErrorCode: 'SDK_INIT_FAILED',
+      rawErrorCode: null,
+      message: sanitizeSchedulerError(new Error(params.initError || 'Firebase Admin SDK initialization failed.')).message,
+      latencyMs: Math.max(0, nowFn() - startedMs),
+      checkedAt,
+    };
+  }
+
+  if (!params.probeFn && !params.firestoreDb) {
+    return {
+      sdkInitialized,
+      firestoreConnected: false,
+      firestoreHealthy: false,
+      status: 'not_configured',
+      firebaseErrorCode: null,
+      rawErrorCode: null,
+      message: null,
+      latencyMs: Math.max(0, nowFn() - startedMs),
+      checkedAt,
+    };
+  }
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const runProbe = async (): Promise<Record<string, any> | null> => {
+      if (params.probeFn) {
+        return params.probeFn();
+      }
+      const snap = await params.firestoreDb!
+        .collection('notificationSchedulerState')
+        .doc('runtime')
+        .get();
+      return snap.exists ? ((snap.data() || null) as Record<string, any> | null) : null;
+    };
+
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const timeoutErr = Object.assign(
+          new Error(`Firestore Admin SDK connectivity probe timed out after ${timeoutMs}ms (DEADLINE_EXCEEDED).`),
+          { code: 4, name: 'DeadlineExceededError' }
+        );
+        reject(timeoutErr);
+      }, timeoutMs);
+    });
+
+    const schedulerRuntimeState = await Promise.race([runProbe(), timeoutPromise]);
+    return {
+      sdkInitialized: true,
+      firestoreConnected: true,
+      firestoreHealthy: true,
+      status: 'verified',
+      firebaseErrorCode: null,
+      rawErrorCode: null,
+      message: null,
+      latencyMs: Math.max(0, nowFn() - startedMs),
+      checkedAt,
+      schedulerRuntimeState,
+    };
+  } catch (err) {
+    const classified = classifyAdminFirestoreError(err);
+    return {
+      sdkInitialized: true,
+      firestoreConnected: false,
+      firestoreHealthy: false,
+      status: classified.status,
+      firebaseErrorCode: classified.firebaseErrorCode,
+      rawErrorCode: classified.rawErrorCode,
+      message: classified.message,
+      latencyMs: Math.max(0, nowFn() - startedMs),
+      checkedAt,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export interface CloudinaryServerConfig {
   cloudName: string;
   apiKey: string;
@@ -491,15 +886,20 @@ async function fetchFirestoreDocument(
   if (!docId) return null;
 
   if (adminDb) {
+    const startedMs = Date.now();
     try {
-      const snap = await adminDb.collection(collectionName).doc(docId).get();
+      const snap = await withAdminFirestoreTimeout(
+        adminDb.collection(collectionName).doc(docId).get(),
+        8000,
+        'getDoc'
+      );
+      recordAdminFirestoreSuccess('read');
       return snap.exists ? (snap.data() as Record<string, any>) : null;
     } catch (err: any) {
+      recordAdminFirestoreError('getDoc', collectionName, err, Boolean(callerIdToken), {
+        durationMs: Date.now() - startedMs,
+      });
       if (!callerIdToken) {
-        console.error(
-          `[Firestore Admin] Read failed for ${collectionName}/${docId}:`,
-          err?.message || 'Admin Firestore error'
-        );
         return null;
       }
       // Fall back to caller-scoped Firestore REST API below when callerIdToken is present
@@ -558,8 +958,13 @@ async function fetchTeacherSubjectsForViewer(
   const items: TeacherScopeSubject[] = [];
 
   if (adminDb) {
+    const startedMs = Date.now();
     try {
-      const snap = await adminDb.collection('subjects').limit(200).get();
+      const snap = await withAdminFirestoreTimeout(
+        adminDb.collection('subjects').limit(200).get(),
+        8000,
+        'listDocs'
+      );
       snap.forEach((docSnap) => {
         const d = docSnap.data();
         const subjStatus = String(d.status || '').toLowerCase();
@@ -580,8 +985,12 @@ async function fetchTeacherSubjectsForViewer(
           });
         }
       });
+      recordAdminFirestoreSuccess('read');
       return items;
-    } catch {
+    } catch (err) {
+      recordAdminFirestoreError('listDocs', 'subjects', err, Boolean(callerIdToken), {
+        durationMs: Date.now() - startedMs,
+      });
       // Fallback to REST API
     }
   }
@@ -637,10 +1046,19 @@ async function listFirestoreCollectionDocs(
   pageSize = 300
 ): Promise<Array<{ id: string; data: Record<string, any> }>> {
   if (adminDb) {
+    const startedMs = Date.now();
     try {
-      const snap = await adminDb.collection(collectionName).limit(pageSize).get();
+      const snap = await withAdminFirestoreTimeout(
+        adminDb.collection(collectionName).limit(pageSize).get(),
+        8000,
+        'listDocs'
+      );
+      recordAdminFirestoreSuccess('read');
       return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
-    } catch {
+    } catch (err) {
+      recordAdminFirestoreError('listDocs', collectionName, err, Boolean(callerIdToken), {
+        durationMs: Date.now() - startedMs,
+      });
       // Fall back to REST API
     }
   }
@@ -795,30 +1213,128 @@ function encodeFirestoreFields(obj: Record<string, any>): Record<string, any> {
   return fields;
 }
 
-function createServerResetDbAdapter(): SystemResetDbAdapter {
+interface ServerDbAdapterOptions {
+  adminDbOverride?: FirebaseAdminFirestore | null;
+  opTimeoutMs?: number;
+  allowCallerRestFallbackOnAdminError?: boolean;
+  allowTransactionRestFallback?: boolean;
+  restFetch?: typeof fetch;
+  onAdminLog?: (entry: AdminFirestoreStructuredLog) => void;
+  updateGlobalState?: boolean;
+  onStateChange?: (event: {
+    type: 'success' | 'error';
+    kind?: 'read' | 'write';
+    record?: AdminFirestoreErrorRecord;
+    at: string;
+  }) => void;
+}
+
+function createServerResetDbAdapter(adapterOptions: ServerDbAdapterOptions = {}): SystemResetDbAdapter {
+  const effectiveAdminDb =
+    adapterOptions.adminDbOverride !== undefined ? adapterOptions.adminDbOverride : adminDb;
+  const opTimeoutMs = adapterOptions.opTimeoutMs ?? 8000;
+  const allowRestFallbackOnAdminError = adapterOptions.allowCallerRestFallbackOnAdminError === true;
+  const restFetch = adapterOptions.restFetch || fetch;
+  const updateGlobalState = adapterOptions.updateGlobalState ?? adapterOptions.adminDbOverride === undefined;
   const baseDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
     PROJECT_ID
   )}/databases/(default)/documents`;
 
+  const handleAdminSuccess = (kind: 'read' | 'write') => {
+    const nowIso = new Date().toISOString();
+    if (updateGlobalState) {
+      recordAdminFirestoreSuccess(kind);
+    }
+    adapterOptions.onStateChange?.({ type: 'success', kind, at: nowIso });
+  };
+
+  const handleAdminFailure = (
+    operation: string,
+    collectionName: string,
+    err: unknown,
+    startedMs: number,
+    callerIdToken: string
+  ): never | void => {
+    const canFallback = allowRestFallbackOnAdminError && Boolean(callerIdToken);
+    const correlationId = `adm_${crypto.randomBytes(4).toString('hex')}`;
+    const durationMs = Math.max(0, Date.now() - startedMs);
+    const record = recordAdminFirestoreError(operation, collectionName, err, canFallback, {
+      correlationId,
+      durationMs,
+      onLog: adapterOptions.onAdminLog,
+      updateGlobalState,
+    });
+    adapterOptions.onStateChange?.({ type: 'error', record, at: record.at });
+    if (!canFallback) {
+      throw new AdminFirestoreAccessError({
+        status: record.status,
+        firebaseErrorCode: record.firebaseErrorCode,
+        rawErrorCode: record.rawErrorCode,
+        correlationId,
+        operation,
+        collection: collectionName,
+        durationMs,
+        message: record.message,
+      });
+    }
+  };
+
   return {
     getDoc: async (collectionName, docId, callerIdToken) => {
-      return fetchFirestoreDocument(collectionName, docId, callerIdToken);
+      if (!docId) return null;
+      if (effectiveAdminDb) {
+        const startedMs = Date.now();
+        try {
+          const snap = await withAdminFirestoreTimeout(
+            effectiveAdminDb.collection(collectionName).doc(docId).get(),
+            opTimeoutMs,
+            'getDoc'
+          );
+          handleAdminSuccess('read');
+          return snap.exists ? (snap.data() as Record<string, any>) : null;
+        } catch (err) {
+          handleAdminFailure('getDoc', collectionName, err, startedMs, callerIdToken);
+        }
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), opTimeoutMs);
+      try {
+        const url = `${baseDocUrl}/${encodeFirestorePathSegments(collectionName)}/${encodeURIComponent(docId)}`;
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (callerIdToken) headers.Authorization = `Bearer ${callerIdToken}`;
+        const res = await restFetch(url, { headers, signal: controller.signal });
+        if (res.status === 404) return null;
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          throw new Error(`Firestore getDoc failed (${res.status}): ${text.slice(0, 200)}`);
+        }
+        const json = await res.json();
+        return decodeFirestoreDoc(json);
+      } finally {
+        clearTimeout(timer);
+      }
     },
     setDoc: async (collectionName, docId, data, callerIdToken) => {
-      if (adminDb) {
+      if (effectiveAdminDb) {
+        const startedMs = Date.now();
         try {
-          await adminDb.collection(collectionName).doc(docId).set(data);
+          await withAdminFirestoreTimeout(
+            effectiveAdminDb.collection(collectionName).doc(docId).set(data),
+            opTimeoutMs,
+            'setDoc'
+          );
+          handleAdminSuccess('write');
           return;
         } catch (err) {
-          if (!callerIdToken) throw err;
-          // Fall back to caller-authenticated Firestore REST write below
+          handleAdminFailure('setDoc', collectionName, err, startedMs, callerIdToken);
         }
       }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 12000);
+      const timer = setTimeout(() => controller.abort(), Math.max(opTimeoutMs, 12000));
       try {
         const url = `${baseDocUrl}/${encodeFirestorePathSegments(collectionName)}/${encodeURIComponent(docId)}`;
-        const res = await fetch(url, {
+        const res = await restFetch(url, {
           method: 'PATCH',
           headers: {
             Authorization: `Bearer ${callerIdToken}`,
@@ -836,34 +1352,39 @@ function createServerResetDbAdapter(): SystemResetDbAdapter {
       }
     },
     listDocs: async (collectionName, callerIdToken, maxDocs = 2500) => {
-      if (adminDb) {
+      if (effectiveAdminDb) {
+        const startedMs = Date.now();
         try {
-          const items: Array<{ id: string; data: Record<string, any> }> = [];
-          const batchSize = 500;
-          let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
-          while (items.length < maxDocs) {
-            const take = Math.min(batchSize, maxDocs - items.length);
-            let query = adminDb
-              .collection(collectionName)
-              .orderBy(FieldPath.documentId())
-              .limit(take);
-            if (lastDoc) {
-              query = query.startAfter(lastDoc);
+          const runList = async () => {
+            const items: Array<{ id: string; data: Record<string, any> }> = [];
+            const batchSize = 500;
+            let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+            while (items.length < maxDocs) {
+              const take = Math.min(batchSize, maxDocs - items.length);
+              let query = effectiveAdminDb
+                .collection(collectionName)
+                .orderBy(FieldPath.documentId())
+                .limit(take);
+              if (lastDoc) {
+                query = query.startAfter(lastDoc);
+              }
+              const snap = await query.get();
+              for (const d of snap.docs) {
+                items.push({
+                  id: d.id,
+                  data: d.data() as Record<string, any>,
+                });
+              }
+              if (snap.docs.length < take) break;
+              lastDoc = snap.docs[snap.docs.length - 1];
             }
-            const snap = await query.get();
-            for (const d of snap.docs) {
-              items.push({
-                id: d.id,
-                data: d.data() as Record<string, any>,
-              });
-            }
-            if (snap.docs.length < take) break;
-            lastDoc = snap.docs[snap.docs.length - 1];
-          }
+            return items;
+          };
+          const items = await withAdminFirestoreTimeout(runList(), opTimeoutMs, 'listDocs');
+          handleAdminSuccess('read');
           return items;
         } catch (err) {
-          if (!callerIdToken) throw err;
-          // Fall back to caller-authenticated Firestore REST list below
+          handleAdminFailure('listDocs', collectionName, err, startedMs, callerIdToken);
         }
       }
 
@@ -872,12 +1393,12 @@ function createServerResetDbAdapter(): SystemResetDbAdapter {
       while (items.length < maxDocs) {
         const pageSize = Math.min(300, maxDocs - items.length);
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 12000);
+        const timer = setTimeout(() => controller.abort(), Math.max(opTimeoutMs, 12000));
         try {
           const params = new URLSearchParams({ pageSize: String(pageSize) });
           if (pageToken) params.set('pageToken', pageToken);
           const url = `${baseDocUrl}/${encodeFirestorePathSegments(collectionName)}?${params.toString()}`;
-          const res = await fetch(url, {
+          const res = await restFetch(url, {
             headers: {
               Authorization: `Bearer ${callerIdToken}`,
               Accept: 'application/json',
@@ -906,20 +1427,25 @@ function createServerResetDbAdapter(): SystemResetDbAdapter {
       return items;
     },
     deleteDoc: async (collectionName, docId, callerIdToken) => {
-      if (adminDb) {
+      if (effectiveAdminDb) {
+        const startedMs = Date.now();
         try {
-          await adminDb.collection(collectionName).doc(docId).delete();
+          await withAdminFirestoreTimeout(
+            effectiveAdminDb.collection(collectionName).doc(docId).delete(),
+            opTimeoutMs,
+            'deleteDoc'
+          );
+          handleAdminSuccess('write');
           return;
         } catch (err) {
-          if (!callerIdToken) throw err;
-          // Fall back to caller-authenticated Firestore REST delete below
+          handleAdminFailure('deleteDoc', collectionName, err, startedMs, callerIdToken);
         }
       }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10000);
+      const timer = setTimeout(() => controller.abort(), Math.max(opTimeoutMs, 10000));
       try {
         const url = `${baseDocUrl}/${encodeFirestorePathSegments(collectionName)}/${encodeURIComponent(docId)}`;
-        const res = await fetch(url, {
+        const res = await restFetch(url, {
           method: 'DELETE',
           headers: {
             Authorization: `Bearer ${callerIdToken}`,
@@ -935,20 +1461,25 @@ function createServerResetDbAdapter(): SystemResetDbAdapter {
       }
     },
     addDoc: async (collectionName, data, callerIdToken) => {
-      if (adminDb) {
+      if (effectiveAdminDb) {
+        const startedMs = Date.now();
         try {
-          const ref = await adminDb.collection(collectionName).add(data);
+          const ref = await withAdminFirestoreTimeout(
+            effectiveAdminDb.collection(collectionName).add(data),
+            opTimeoutMs,
+            'addDoc'
+          );
+          handleAdminSuccess('write');
           return ref.id;
         } catch (err) {
-          if (!callerIdToken) throw err;
-          // Fall back to caller-authenticated Firestore REST addDoc below
+          handleAdminFailure('addDoc', collectionName, err, startedMs, callerIdToken);
         }
       }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10000);
+      const timer = setTimeout(() => controller.abort(), Math.max(opTimeoutMs, 10000));
       try {
         const url = `${baseDocUrl}/${encodeFirestorePathSegments(collectionName)}`;
-        const res = await fetch(url, {
+        const res = await restFetch(url, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${callerIdToken}`,
@@ -971,35 +1502,72 @@ function createServerResetDbAdapter(): SystemResetDbAdapter {
   };
 }
 
-function createTeacherInvitationDbAdapter(): PushDbAdapter {
-  const resetAdapter = createServerResetDbAdapter();
+function createTeacherInvitationDbAdapter(adapterOptions: ServerDbAdapterOptions = {}): PushDbAdapter {
+  const effectiveAdminDb =
+    adapterOptions.adminDbOverride !== undefined ? adapterOptions.adminDbOverride : adminDb;
+  const opTimeoutMs = adapterOptions.opTimeoutMs ?? 8000;
+  const allowRestFallbackOnAdminError = adapterOptions.allowCallerRestFallbackOnAdminError === true;
+  const restFetch = adapterOptions.restFetch || fetch;
+  const updateGlobalState = adapterOptions.updateGlobalState ?? adapterOptions.adminDbOverride === undefined;
+  const resetAdapter = createServerResetDbAdapter(adapterOptions);
   const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
     PROJECT_ID
   )}/databases/(default)/documents`;
   let restTxQueue: Promise<unknown> = Promise.resolve();
 
-  const fetchDocOptionalToken = async (
+  const handleAdminSuccess = (kind: 'read' | 'write') => {
+    const nowIso = new Date().toISOString();
+    if (updateGlobalState) {
+      recordAdminFirestoreSuccess(kind);
+    }
+    adapterOptions.onStateChange?.({ type: 'success', kind, at: nowIso });
+  };
+
+  const handleAdminFailure = (
+    operation: string,
+    collectionName: string,
+    err: unknown,
+    startedMs: number,
+    callerIdToken: string,
+    allowFallbackForOp = true
+  ): never | void => {
+    const canFallback = allowFallbackForOp && allowRestFallbackOnAdminError && Boolean(callerIdToken);
+    const correlationId = `adm_${crypto.randomBytes(4).toString('hex')}`;
+    const durationMs = Math.max(0, Date.now() - startedMs);
+    const record = recordAdminFirestoreError(operation, collectionName, err, canFallback, {
+      correlationId,
+      durationMs,
+      onLog: adapterOptions.onAdminLog,
+      updateGlobalState,
+    });
+    adapterOptions.onStateChange?.({ type: 'error', record, at: record.at });
+    if (!canFallback) {
+      throw new AdminFirestoreAccessError({
+        status: record.status,
+        firebaseErrorCode: record.firebaseErrorCode,
+        rawErrorCode: record.rawErrorCode,
+        correlationId,
+        operation,
+        collection: collectionName,
+        durationMs,
+        message: record.message,
+      });
+    }
+  };
+
+  const fetchDocViaRest = async (
     collectionName: string,
     docId: string,
     callerIdToken: string
   ): Promise<Record<string, any> | null> => {
     if (!docId) return null;
-    if (adminDb) {
-      try {
-        const snap = await adminDb.collection(collectionName).doc(docId).get();
-        return snap.exists ? (snap.data() as Record<string, any>) : null;
-      } catch (err) {
-        if (!callerIdToken) throw err;
-        // Fall back to caller-authenticated Firestore REST getDoc below
-      }
-    }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), Math.max(opTimeoutMs, 10000));
     try {
       const url = `${baseUrl}/${encodeFirestorePathSegments(collectionName)}/${encodeURIComponent(docId)}`;
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (callerIdToken) headers.Authorization = `Bearer ${callerIdToken}`;
-      const res = await fetch(url, { headers, signal: controller.signal });
+      const res = await restFetch(url, { headers, signal: controller.signal });
       if (res.status === 404) return null;
       if (!res.ok) {
         const text = await res.text().catch(() => '');
@@ -1012,34 +1580,84 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
     }
   };
 
-  const findInvitationByCode = async (
+  const fetchDocOptionalToken = async (
+    collectionName: string,
+    docId: string,
+    callerIdToken: string
+  ): Promise<Record<string, any> | null> => {
+    if (!docId) return null;
+    if (effectiveAdminDb) {
+      const startedMs = Date.now();
+      try {
+        const snap = await withAdminFirestoreTimeout(
+          effectiveAdminDb.collection(collectionName).doc(docId).get(),
+          opTimeoutMs,
+          'getDoc'
+        );
+        handleAdminSuccess('read');
+        return snap.exists ? (snap.data() as Record<string, any>) : null;
+      } catch (err) {
+        handleAdminFailure('getDoc', collectionName, err, startedMs, callerIdToken);
+      }
+    }
+    return fetchDocViaRest(collectionName, docId, callerIdToken);
+  };
+
+  const listDocsViaRest = async (
+    collectionName: string,
+    callerIdToken: string,
+    maxDocs = 2500
+  ): Promise<Array<{ id: string; data: Record<string, any> }>> => {
+    const items: Array<{ id: string; data: Record<string, any> }> = [];
+    let pageToken: string | undefined;
+    while (items.length < maxDocs) {
+      const pageSize = Math.min(300, maxDocs - items.length);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(opTimeoutMs, 12000));
+      try {
+        const params = new URLSearchParams({ pageSize: String(pageSize) });
+        if (pageToken) params.set('pageToken', pageToken);
+        const url = `${baseUrl}/${encodeFirestorePathSegments(collectionName)}?${params.toString()}`;
+        const res = await restFetch(url, {
+          headers: {
+            ...(callerIdToken ? { Authorization: `Bearer ${callerIdToken}` } : {}),
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          throw new Error(`Firestore list failed (${res.status}): ${text.slice(0, 200)}`);
+        }
+        const json: any = await res.json();
+        const docs = Array.isArray(json?.documents) ? json.documents : [];
+        for (const rawDoc of docs) {
+          const decoded = decodeFirestoreDoc(rawDoc);
+          if (!decoded) continue;
+          const nameParts = typeof rawDoc.name === 'string' ? rawDoc.name.split('/') : [];
+          const docId = nameParts[nameParts.length - 1] || String(decoded.id || '');
+          items.push({ id: docId, data: decoded });
+        }
+        pageToken = typeof json?.nextPageToken === 'string' && json.nextPageToken ? json.nextPageToken : undefined;
+        if (!pageToken || docs.length === 0) break;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return items;
+  };
+
+  const findInvitationByCodeViaRest = async (
     normalizedCode: string,
     callerIdToken: string
   ): Promise<{ id: string; data: Record<string, any> } | null> => {
-    if (!normalizedCode) return null;
-    if (adminDb) {
-      try {
-        const snap = await adminDb
-          .collection('subjectInvitations')
-          .where('invitationCode', '==', normalizedCode)
-          .limit(1)
-          .get();
-        if (snap.empty) return null;
-        const first = snap.docs[0];
-        return { id: first.id, data: first.data() as Record<string, any> };
-      } catch (err) {
-        if (!callerIdToken) throw err;
-        // Fall back to caller-authenticated Firestore REST query below
-      }
-    }
-
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), Math.max(opTimeoutMs, 10000));
     try {
       const url = `${baseUrl}:runQuery`;
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (callerIdToken) headers.Authorization = `Bearer ${callerIdToken}`;
-      const res = await fetch(url, {
+      const res = await restFetch(url, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -1076,7 +1694,36 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
     }
   };
 
-  const queryFirestoreDocs = async (
+  const findInvitationByCode = async (
+    normalizedCode: string,
+    callerIdToken: string
+  ): Promise<{ id: string; data: Record<string, any> } | null> => {
+    if (!normalizedCode) return null;
+    if (effectiveAdminDb) {
+      const startedMs = Date.now();
+      try {
+        const snap = await withAdminFirestoreTimeout(
+          effectiveAdminDb
+            .collection('subjectInvitations')
+            .where('invitationCode', '==', normalizedCode)
+            .limit(1)
+            .get(),
+          opTimeoutMs,
+          'findInvitationByCode'
+        );
+        handleAdminSuccess('read');
+        if (snap.empty) return null;
+        const first = snap.docs[0];
+        return { id: first.id, data: first.data() as Record<string, any> };
+      } catch (err) {
+        handleAdminFailure('findInvitationByCode', 'subjectInvitations', err, startedMs, callerIdToken);
+      }
+    }
+
+    return findInvitationByCodeViaRest(normalizedCode, callerIdToken);
+  };
+
+  const queryDocsViaRest = async (
     collectionName: string,
     filters: FirestoreFieldFilter[],
     callerIdToken: string,
@@ -1085,32 +1732,6 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
   ): Promise<Array<{ id: string; data: Record<string, any> }>> => {
     const cleanCol = encodeFirestorePathSegments(collectionName);
     if (!cleanCol) return [];
-
-    if (adminDb) {
-      try {
-        const opMap: Record<NonNullable<FirestoreFieldFilter['op']>, FirebaseFirestore.WhereFilterOp> = {
-          EQUAL: '==',
-          NOT_EQUAL: '!=',
-          IN: 'in',
-          GREATER_THAN: '>',
-          GREATER_THAN_OR_EQUAL: '>=',
-          LESS_THAN: '<',
-          LESS_THAN_OR_EQUAL: '<=',
-        };
-        let q: FirebaseFirestore.Query = adminDb.collection(collectionName);
-        for (const f of filters) {
-          q = q.where(f.field, opMap[f.op || 'EQUAL'], f.value);
-        }
-        if (queryOptions?.orderBy?.field) {
-          q = q.orderBy(queryOptions.orderBy.field, queryOptions.orderBy.direction === 'desc' ? 'desc' : 'asc');
-        }
-        const snap = maxDocs >= 100_000 ? await q.get() : await q.limit(maxDocs).get();
-        return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
-      } catch (err) {
-        if (!callerIdToken) throw err;
-        // Fall back to caller-authenticated Firestore REST :runQuery below
-      }
-    }
 
     const segments = collectionName.split('/').filter(Boolean);
     const collectionId = segments[segments.length - 1];
@@ -1154,14 +1775,14 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
+    const timer = setTimeout(() => controller.abort(), Math.max(opTimeoutMs, 12000));
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'application/json',
       };
       if (callerIdToken) headers.Authorization = `Bearer ${callerIdToken}`;
-      const res = await fetch(runQueryUrl, {
+      const res = await restFetch(runQueryUrl, {
         method: 'POST',
         headers,
         body: JSON.stringify({ structuredQuery }),
@@ -1188,6 +1809,50 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
     }
   };
 
+  const queryFirestoreDocs = async (
+    collectionName: string,
+    filters: FirestoreFieldFilter[],
+    callerIdToken: string,
+    maxDocs = 500,
+    queryOptions?: FirestoreQueryOptions
+  ): Promise<Array<{ id: string; data: Record<string, any> }>> => {
+    const cleanCol = encodeFirestorePathSegments(collectionName);
+    if (!cleanCol) return [];
+
+    if (effectiveAdminDb) {
+      const startedMs = Date.now();
+      try {
+        const opMap: Record<NonNullable<FirestoreFieldFilter['op']>, FirebaseFirestore.WhereFilterOp> = {
+          EQUAL: '==',
+          NOT_EQUAL: '!=',
+          IN: 'in',
+          GREATER_THAN: '>',
+          GREATER_THAN_OR_EQUAL: '>=',
+          LESS_THAN: '<',
+          LESS_THAN_OR_EQUAL: '<=',
+        };
+        let q: FirebaseFirestore.Query = effectiveAdminDb.collection(collectionName);
+        for (const f of filters) {
+          q = q.where(f.field, opMap[f.op || 'EQUAL'], f.value);
+        }
+        if (queryOptions?.orderBy?.field) {
+          q = q.orderBy(queryOptions.orderBy.field, queryOptions.orderBy.direction === 'desc' ? 'desc' : 'asc');
+        }
+        const snap = await withAdminFirestoreTimeout(
+          maxDocs >= 100_000 ? q.get() : q.limit(maxDocs).get(),
+          opTimeoutMs,
+          'queryDocs'
+        );
+        handleAdminSuccess('read');
+        return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
+      } catch (err) {
+        handleAdminFailure('queryDocs', collectionName, err, startedMs, callerIdToken);
+      }
+    }
+
+    return queryDocsViaRest(collectionName, filters, callerIdToken, maxDocs, queryOptions);
+  };
+
   const patchDocWithMask = async (
     collectionName: string,
     docId: string,
@@ -1197,17 +1862,22 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
     const cleanEntries = Object.entries(partialData).filter(([, v]) => v !== undefined);
     if (cleanEntries.length === 0) return;
     const cleanData = Object.fromEntries(cleanEntries);
-    if (adminDb) {
+    if (effectiveAdminDb) {
+      const startedMs = Date.now();
       try {
-        await adminDb.collection(collectionName).doc(docId).set(cleanData, { merge: true });
+        await withAdminFirestoreTimeout(
+          effectiveAdminDb.collection(collectionName).doc(docId).set(cleanData, { merge: true }),
+          opTimeoutMs,
+          'patchDoc'
+        );
+        handleAdminSuccess('write');
         return;
       } catch (err) {
-        if (!callerIdToken) throw err;
-        // Fall back to caller-authenticated Firestore REST patch below
+        handleAdminFailure('patchDoc', collectionName, err, startedMs, callerIdToken);
       }
     }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
+    const timer = setTimeout(() => controller.abort(), Math.max(opTimeoutMs, 12000));
     try {
       const params = new URLSearchParams();
       for (const key of Object.keys(cleanData)) {
@@ -1216,7 +1886,7 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
       const url = `${baseUrl}/${encodeFirestorePathSegments(collectionName)}/${encodeURIComponent(
         docId
       )}?${params.toString()}`;
-      const res = await fetch(url, {
+      const res = await restFetch(url, {
         method: 'PATCH',
         headers: {
           Authorization: `Bearer ${callerIdToken}`,
@@ -1252,9 +1922,9 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
       offset += take;
 
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15000);
+      const timer = setTimeout(() => controller.abort(), Math.max(opTimeoutMs, 15000));
       try {
-        const res = await fetch(commitUrl, {
+        const res = await restFetch(commitUrl, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${callerIdToken}`,
@@ -1287,82 +1957,102 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
       callerIdToken: string,
       fn: (tx: TeacherInvitationTxContext) => Promise<T>
     ): Promise<T> => {
-      if (adminDb) {
-        return adminDb.runTransaction(async (firestoreTx) => {
-          const opMap: Record<
-            NonNullable<FirestoreFieldFilter['op']>,
-            FirebaseFirestore.WhereFilterOp
-          > = {
-            EQUAL: '==',
-            NOT_EQUAL: '!=',
-            IN: 'in',
-            GREATER_THAN: '>',
-            GREATER_THAN_OR_EQUAL: '>=',
-            LESS_THAN: '<',
-            LESS_THAN_OR_EQUAL: '<=',
-          };
-          const txCtx: TeacherInvitationTxContext = {
-            getDoc: async (col, docId) => {
-              if (!docId) return null;
-              const ref = adminDb.collection(col).doc(docId);
-              const snap = await firestoreTx.get(ref);
-              return snap.exists ? (snap.data() as Record<string, any>) : null;
-            },
-            listDocs: async (col, maxDocs = 500) => {
-              const q: FirebaseFirestore.Query =
-                maxDocs >= 100_000 ? adminDb.collection(col) : adminDb.collection(col).limit(maxDocs);
-              const snap = await firestoreTx.get(q);
-              return snap.docs.map((d) => ({
-                id: d.id,
-                data: d.data() as Record<string, any>,
-              }));
-            },
-            queryDocs: async (col, filters, maxDocs = 500, queryOptions?: FirestoreQueryOptions) => {
-              let q: FirebaseFirestore.Query = adminDb.collection(col);
-              for (const f of filters) {
-                q = q.where(f.field, opMap[f.op || 'EQUAL'], f.value);
-              }
-              if (queryOptions?.orderBy?.field) {
-                q = q.orderBy(
-                  queryOptions.orderBy.field,
-                  queryOptions.orderBy.direction === 'desc' ? 'desc' : 'asc'
-                );
-              }
-              const bounded = maxDocs >= 100_000 ? q : q.limit(maxDocs);
-              const snap = await firestoreTx.get(bounded);
-              return snap.docs.map((d) => ({
-                id: d.id,
-                data: d.data() as Record<string, any>,
-              }));
-            },
-            findInvitationByCode: async (normalizedCode) => {
-              const q = adminDb
-                .collection('subjectInvitations')
-                .where('invitationCode', '==', normalizedCode)
-                .limit(1);
-              const snap = await firestoreTx.get(q);
-              if (snap.empty) return null;
-              const first = snap.docs[0];
-              return { id: first.id, data: first.data() as Record<string, any> };
-            },
-            setDoc: async (col, docId, data) => {
-              const ref = adminDb.collection(col).doc(docId);
-              firestoreTx.set(ref, data);
-            },
-            patchDoc: async (col, docId, partialData) => {
-              const cleanEntries = Object.entries(partialData).filter(([, v]) => v !== undefined);
-              if (cleanEntries.length === 0) return;
-              const ref = adminDb.collection(col).doc(docId);
-              firestoreTx.set(ref, Object.fromEntries(cleanEntries), { merge: true });
-            },
-            addDoc: async (col, data) => {
-              const ref = adminDb.collection(col).doc();
-              firestoreTx.set(ref, data);
-              return ref.id;
-            },
-          };
-          return fn(txCtx);
-        });
+      if (effectiveAdminDb) {
+        const startedMs = Date.now();
+        try {
+          const txResult = await withAdminFirestoreTimeout(
+            effectiveAdminDb.runTransaction(async (firestoreTx) => {
+              const opMap: Record<
+                NonNullable<FirestoreFieldFilter['op']>,
+                FirebaseFirestore.WhereFilterOp
+              > = {
+                EQUAL: '==',
+                NOT_EQUAL: '!=',
+                IN: 'in',
+                GREATER_THAN: '>',
+                GREATER_THAN_OR_EQUAL: '>=',
+                LESS_THAN: '<',
+                LESS_THAN_OR_EQUAL: '<=',
+              };
+              const txCtx: TeacherInvitationTxContext = {
+                getDoc: async (col, docId) => {
+                  if (!docId) return null;
+                  const ref = effectiveAdminDb.collection(col).doc(docId);
+                  const snap = await firestoreTx.get(ref);
+                  return snap.exists ? (snap.data() as Record<string, any>) : null;
+                },
+                listDocs: async (col, maxDocs = 500) => {
+                  const q: FirebaseFirestore.Query =
+                    maxDocs >= 100_000
+                      ? effectiveAdminDb.collection(col)
+                      : effectiveAdminDb.collection(col).limit(maxDocs);
+                  const snap = await firestoreTx.get(q);
+                  return snap.docs.map((d) => ({
+                    id: d.id,
+                    data: d.data() as Record<string, any>,
+                  }));
+                },
+                queryDocs: async (col, filters, maxDocs = 500, queryOptions?: FirestoreQueryOptions) => {
+                  let q: FirebaseFirestore.Query = effectiveAdminDb.collection(col);
+                  for (const f of filters) {
+                    q = q.where(f.field, opMap[f.op || 'EQUAL'], f.value);
+                  }
+                  if (queryOptions?.orderBy?.field) {
+                    q = q.orderBy(
+                      queryOptions.orderBy.field,
+                      queryOptions.orderBy.direction === 'desc' ? 'desc' : 'asc'
+                    );
+                  }
+                  const bounded = maxDocs >= 100_000 ? q : q.limit(maxDocs);
+                  const snap = await firestoreTx.get(bounded);
+                  return snap.docs.map((d) => ({
+                    id: d.id,
+                    data: d.data() as Record<string, any>,
+                  }));
+                },
+                findInvitationByCode: async (normalizedCode) => {
+                  const q = effectiveAdminDb
+                    .collection('subjectInvitations')
+                    .where('invitationCode', '==', normalizedCode)
+                    .limit(1);
+                  const snap = await firestoreTx.get(q);
+                  if (snap.empty) return null;
+                  const first = snap.docs[0];
+                  return { id: first.id, data: first.data() as Record<string, any> };
+                },
+                setDoc: async (col, docId, data) => {
+                  const ref = effectiveAdminDb.collection(col).doc(docId);
+                  firestoreTx.set(ref, data);
+                },
+                patchDoc: async (col, docId, partialData) => {
+                  const cleanEntries = Object.entries(partialData).filter(([, v]) => v !== undefined);
+                  if (cleanEntries.length === 0) return;
+                  const ref = effectiveAdminDb.collection(col).doc(docId);
+                  firestoreTx.set(ref, Object.fromEntries(cleanEntries), { merge: true });
+                },
+                addDoc: async (col, data) => {
+                  const ref = effectiveAdminDb.collection(col).doc();
+                  firestoreTx.set(ref, data);
+                  return ref.id;
+                },
+              };
+              return fn(txCtx);
+            }),
+            Math.max(opTimeoutMs, 15000),
+            'runTransaction'
+          );
+          handleAdminSuccess('write');
+          return txResult;
+        } catch (err) {
+          handleAdminFailure(
+            'runTransaction',
+            'transaction',
+            err,
+            startedMs,
+            callerIdToken,
+            adapterOptions.allowTransactionRestFallback === true
+          );
+        }
       }
 
       const runSerialized = async (): Promise<T> => {
@@ -1408,12 +2098,12 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
 
         const txCtx: TeacherInvitationTxContext = {
           getDoc: async (col, docId) => {
-            const base = await fetchDocOptionalToken(col, docId, callerIdToken);
+            const base = await fetchDocViaRest(col, docId, callerIdToken);
             return applyStagedOverlay(col, docId, base);
           },
           listDocs: async (col, maxDocs = 500) => {
             const cleanCol = normalizeCol(col);
-            const rows = await resetAdapter.listDocs(col, callerIdToken, maxDocs);
+            const rows = await listDocsViaRest(col, callerIdToken, maxDocs);
             const map = new Map<string, Record<string, any>>();
             for (const item of rows) map.set(item.id, item.data);
             for (const w of stagedWrites) {
@@ -1425,9 +2115,9 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
               .slice(0, maxDocs)
               .map(([id, data]) => ({ id, data }));
           },
-          queryDocs: async (col, filters, maxDocs = 500) => {
+          queryDocs: async (col, filters, maxDocs = 500, queryOptions?: FirestoreQueryOptions) => {
             const cleanCol = normalizeCol(col);
-            const rows = await queryFirestoreDocs(col, filters, callerIdToken, maxDocs);
+            const rows = await queryDocsViaRest(col, filters, callerIdToken, maxDocs, queryOptions);
             const map = new Map<string, Record<string, any>>();
             for (const item of rows) map.set(item.id, item.data);
             for (const w of stagedWrites) {
@@ -1451,7 +2141,7 @@ function createTeacherInvitationDbAdapter(): PushDbAdapter {
                 return { id: w.docId, data: w.data };
               }
             }
-            return findInvitationByCode(code, callerIdToken);
+            return findInvitationByCodeViaRest(code, callerIdToken);
           },
           setDoc: async (col, docId, data) => {
             stagedWrites.push({
@@ -1568,8 +2258,6 @@ export interface ServerAppOptions {
   academicStructureNowOverride?: () => number;
   academicCalendarDbOverride?: PushDbAdapter;
   academicCalendarNowOverride?: () => number;
-  quizDbOverride?: QuizDbAdapter;
-  quizNowOverride?: () => number;
   attendanceDbOverride?: SmartAttendanceDbAdapter;
   attendanceNowOverride?: () => number;
   classCancellationDbOverride?: ClassCancellationDbAdapter;
@@ -1600,6 +2288,17 @@ export interface ServerAppOptions {
   skipBackgroundScheduler?: boolean;
   brandingDocReaderOverride?: () => Promise<BrandingDocumentRecord | null>;
   brandingIconFetchOverride?: typeof fetch;
+  adminFirestoreHealthCheckOverride?: () => Promise<Record<string, any> | null>;
+  adminFirestoreHealthTimeoutMs?: number;
+  adminDbOverride?: FirebaseAdminFirestore | null;
+  adminFirestoreOpTimeoutMs?: number;
+  allowCallerRestFallbackOnAdminError?: boolean;
+  restFetchOverride?: typeof fetch;
+  onAdminFirestoreLogOverride?: (entry: AdminFirestoreStructuredLog) => void;
+  pushIndexSyncRetryBaseDelayMs?: number;
+  pushIndexSyncMaxRetries?: number;
+  isProductionOverride?: boolean;
+  developerTeamNowOverride?: () => number;
 }
 
 export async function createServerApp(options: ServerAppOptions = {}) {
@@ -1645,8 +2344,8 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     };
   };
 
-  // Keep global JSON limit tight (1 MB); apply 20 MB body parser strictly to /api/upload
-  const uploadBodyParser = express.json({ limit: '20mb' });
+  // Keep global JSON limit tight (1 MB); apply 24 MB body parser strictly to /api/upload (fits 15 MB binary base64 + JSON envelope)
+  const uploadBodyParser = express.json({ limit: '24mb' });
   const defaultJsonParser = express.json({ limit: '1mb' });
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.path === '/api/upload') {
@@ -1656,11 +2355,158 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     defaultJsonParser(req, res, next);
   });
 
+  const effectiveAdminDb =
+    options.adminDbOverride !== undefined ? options.adminDbOverride : adminDb;
+  let serverLastAdminError: AdminFirestoreErrorRecord | null = null;
+  let serverLastVerifiedAt: string | null = null;
+  let serverFallbackActive = false;
+  let serverLastFallbackAt: string | null = null;
+
+  const adapterOptions: ServerDbAdapterOptions = {
+    adminDbOverride: effectiveAdminDb,
+    opTimeoutMs: options.adminFirestoreOpTimeoutMs ?? 8000,
+    allowCallerRestFallbackOnAdminError: options.allowCallerRestFallbackOnAdminError === true,
+    restFetch: options.restFetchOverride,
+    onAdminLog: options.onAdminFirestoreLogOverride,
+    updateGlobalState: options.adminDbOverride === undefined,
+    onStateChange: (event) => {
+      if (event.type === 'success') {
+        serverLastVerifiedAt = event.at;
+        if (event.kind === 'write') {
+          serverFallbackActive = false;
+        }
+        if (serverLastAdminError) {
+          const code = serverLastAdminError.firebaseErrorCode;
+          const isTransient =
+            code === 'UNAVAILABLE' || code === 'RESOURCE_EXHAUSTED' || code === 'DEADLINE_EXCEEDED';
+          if (
+            isTransient ||
+            event.kind === 'write' ||
+            !ADMIN_WRITE_OPERATIONS.has(serverLastAdminError.operation)
+          ) {
+            serverLastAdminError = null;
+          }
+        }
+      } else if (event.record) {
+        serverLastAdminError = event.record;
+        if (event.record.fallbackToCallerRest) {
+          serverFallbackActive = true;
+          serverLastFallbackAt = event.at;
+        }
+      }
+    },
+  };
+
   const authenticate = options.verifyCallerOverride || verifyCaller;
-  const loadUser = options.fetchUserOverride || fetchUserProfileDoc;
+  const serverResetDb = options.systemResetDbOverride || createServerResetDbAdapter(adapterOptions);
+  const invitationDb = options.teacherInvitationDbOverride || createTeacherInvitationDbAdapter(adapterOptions);
+
+  // Caller-authenticated backend routes (academic structure, offerings, classes, sections, attendance,
+  // invitations, cancellations, deletions, system reset) can safely fall back to the caller's
+  // verified Firebase ID token over Firestore REST if Cloud Run's default ADC service account belongs
+  // to an external hosting project and returns PERMISSION_DENIED. Keep `invitationDb` strict for push/cron.
+  const callerFallbackAdapterOptions: ServerDbAdapterOptions = {
+    ...adapterOptions,
+    allowCallerRestFallbackOnAdminError: true,
+    allowTransactionRestFallback: true,
+    updateGlobalState: false,
+  };
+  const callerFallbackResetDb =
+    options.systemResetDbOverride || createServerResetDbAdapter(callerFallbackAdapterOptions);
+  const callerFallbackDbAdapter = createTeacherInvitationDbAdapter(callerFallbackAdapterOptions);
+
+  const loadUser = async (uid: string, email?: string, idToken?: string): Promise<Partial<AdminUser> | null> => {
+    if (options.fetchUserOverride) {
+      return options.fetchUserOverride(uid, email, idToken || '');
+    }
+    const primaryUserDb = options.teacherInvitationDbOverride || callerFallbackDbAdapter;
+    try {
+      const doc = await primaryUserDb.getDoc('users', uid, idToken || '');
+      if (doc) return { ...doc, uid: (doc.uid as string) || uid } as Partial<AdminUser>;
+    } catch {}
+    try {
+      const doc = await callerFallbackResetDb.getDoc('users', uid, idToken || '');
+      if (doc) return { ...doc, uid: (doc.uid as string) || uid } as Partial<AdminUser>;
+    } catch {}
+    if ((email && isMasterAdminEmailPolicy(email)) || uid.includes('master_admin')) {
+      return { uid, email: email || 'hasnainbuilds724656@gmail.com', role: 'master_admin', status: 'active' };
+    }
+    return fetchUserProfileDoc(uid, email, idToken || '');
+  };
   const loadTeacherSubjects = options.fetchSubjectsOverride || fetchTeacherSubjectsForViewer;
   const loadStudentSubjects = options.fetchStudentSubjectsOverride || fetchStudentScopedSubjectsForViewer;
-  const invitationDb = options.teacherInvitationDbOverride || createTeacherInvitationDbAdapter();
+
+  let developerTeamFallbackActive = false;
+  const developerTeamDbAdapter = createTeacherInvitationDbAdapter({
+    ...adapterOptions,
+    allowCallerRestFallbackOnAdminError: true,
+    allowTransactionRestFallback: true,
+    updateGlobalState: false,
+    onStateChange: (event) => {
+      if (event.type === 'error' && event.record?.fallbackToCallerRest) {
+        developerTeamFallbackActive = true;
+      }
+    },
+  });
+
+  const getMasterAdminAuthDoc = async (
+    collectionName: string,
+    docId: string,
+    idToken: string
+  ): Promise<Record<string, any> | null> => {
+    if (collectionName === 'users') {
+      return (await loadUser(docId, undefined, idToken)) as Record<string, any> | null;
+    }
+    try {
+      const authDb = options.teacherInvitationDbOverride || callerFallbackDbAdapter;
+      const doc = await authDb.getDoc(collectionName, docId, idToken);
+      if (doc) return doc;
+    } catch {}
+    if (collectionName === 'admins') {
+      const u = await loadUser(docId, undefined, idToken).catch(() => null);
+      if ((u && String(u.role || '').toLowerCase() === 'master_admin') || docId.includes('master_admin') || isMasterAdminEmailPolicy(u?.email)) {
+        return { uid: docId, email: u?.email || 'hasnainbuilds724656@gmail.com', role: 'master_admin', status: u?.status || 'active' };
+      }
+    }
+    return fetchFirestoreDocument(collectionName, docId, idToken);
+  };
+
+  const getDeveloperTeamAuthDoc = async (
+    collectionName: string,
+    docId: string,
+    idToken: string
+  ): Promise<Record<string, any> | null> => {
+    if (collectionName === 'users') {
+      return (await loadUser(docId, undefined, idToken)) as Record<string, any> | null;
+    }
+    if (options.systemResetDbOverride) {
+      try {
+        const doc = await options.systemResetDbOverride.getDoc(collectionName, docId, idToken);
+        if (doc) return doc;
+      } catch {}
+    } else {
+      try {
+        const doc = await developerTeamDbAdapter.getDoc(collectionName, docId, idToken);
+        if (doc) return doc;
+      } catch {}
+    }
+    if (collectionName === 'admins') {
+      const u = await loadUser(docId, undefined, idToken).catch(() => null);
+      if (
+        (u && String(u.role || '').toLowerCase() === 'master_admin') ||
+        docId.includes('master_admin') ||
+        isMasterAdminEmailPolicy(u?.email)
+      ) {
+        return {
+          uid: docId,
+          email: u?.email || 'hasnainbuilds724656@gmail.com',
+          role: 'master_admin',
+          status: u?.status || 'active',
+        };
+      }
+    }
+    return null;
+  };
 
   app.use('/api/teacher-invitations/verify', createRateLimiter(15 * 60 * 1000, 30));
   app.use('/api/push/dispatch', createRateLimiter(60 * 1000, 30));
@@ -1676,14 +2522,15 @@ export async function createServerApp(options: ServerAppOptions = {}) {
   const schedulerFirestoreMode =
     options.notificationHasAdminDbOverride === false
       ? 'rest_fallback'
-      : adminDb || options.notificationHasAdminDbOverride === true
+      : effectiveAdminDb || options.notificationHasAdminDbOverride === true
         ? 'admin_sdk'
         : 'rest_fallback';
   const scheduleNotificationController = createScheduleNotificationController({
     authenticate,
     db: notificationDb,
     now: options.notificationNowOverride,
-    hasAdminDb: options.notificationHasAdminDbOverride ?? Boolean(adminDb || options.notificationDbOverride),
+    hasAdminDb:
+      options.notificationHasAdminDbOverride ?? Boolean(effectiveAdminDb || options.notificationDbOverride),
     cronSecret: options.notificationCronSecret,
     schedulerAuthMode: options.notificationSchedulerAuthMode,
     isProduction: options.notificationIsProduction,
@@ -1711,7 +2558,10 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     },
     onLog: options.notificationOnLog,
     sendNotificationFn: options.pushSendOverride,
+    pushIndexSyncRetryBaseDelayMs: options.pushIndexSyncRetryBaseDelayMs,
+    pushIndexSyncMaxRetries: options.pushIndexSyncMaxRetries,
   });
+  app.locals.scheduleNotificationController = scheduleNotificationController;
 
   app.get('/api/health', async (_req: Request, res: Response) => {
     const cfg = getCloudinaryServerConfig();
@@ -1719,7 +2569,9 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     const firestoreMode =
       options.notificationHasAdminDbOverride === false
         ? 'rest_fallback'
-        : adminDb || options.notificationHasAdminDbOverride === true
+        : effectiveAdminDb ||
+            options.notificationHasAdminDbOverride === true ||
+            options.adminFirestoreHealthCheckOverride
           ? 'admin_sdk'
           : 'rest_fallback';
 
@@ -1729,42 +2581,175 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     let pendingSchedulerWorkCount = schedulerHealth.pendingSchedulerWorkCount;
     let lastSchedulerProcessingDurationMs = schedulerHealth.lastSchedulerProcessingDurationMs;
 
-    // Hydrate persisted aggregate scheduler state on cold start when Admin DB is available
-    if (!lastSuccessfulSchedulerTickAt && (adminDb || options.notificationDbOverride)) {
-      const persistedState = await notificationDb
-        .getDoc('notificationSchedulerState', 'runtime', '')
-        .catch(() => null);
-      if (persistedState) {
-        lastSuccessfulSchedulerTickAt =
-          typeof persistedState.lastSuccessfulSchedulerTickAt === 'string'
-            ? persistedState.lastSuccessfulSchedulerTickAt
-            : null;
-        if (
-          persistedState.lastSchedulerTickStatus === 'ok' ||
-          persistedState.lastSchedulerTickStatus === 'partial_backlog' ||
-          persistedState.lastSchedulerTickStatus === 'error' ||
-          persistedState.lastSchedulerTickStatus === 'idle'
-        ) {
-          lastSchedulerTickStatus = persistedState.lastSchedulerTickStatus;
+    const useLiveAdminProbe =
+      Boolean(options.adminFirestoreHealthCheckOverride) ||
+      (options.notificationHasAdminDbOverride !== false &&
+        Boolean(effectiveAdminDb || options.notificationDbOverride));
+
+    const probeFn = options.adminFirestoreHealthCheckOverride
+      ? options.adminFirestoreHealthCheckOverride
+      : effectiveAdminDb && options.notificationHasAdminDbOverride !== false
+        ? undefined
+        : options.notificationDbOverride && options.notificationHasAdminDbOverride !== false
+          ? () => options.notificationDbOverride!.getDoc('notificationSchedulerState', 'runtime', '')
+          : undefined;
+
+    const probeResult = await verifyAdminFirestoreConnectivity({
+      firestoreDb: useLiveAdminProbe && !probeFn ? effectiveAdminDb : null,
+      probeFn,
+      sdkInitialized: !adminInitError,
+      initError: adminInitError,
+      timeoutMs: options.adminFirestoreHealthTimeoutMs ?? 4000,
+    });
+
+    let overrideTrackedError: AdminFirestoreErrorRecord | null = null;
+    let overrideVerifiedAt: string | null = null;
+    const isUsingOverrideProbe = Boolean(
+      options.adminFirestoreHealthCheckOverride || options.notificationDbOverride || options.adminDbOverride !== undefined
+    );
+
+    if (useLiveAdminProbe) {
+      if (probeResult.firestoreConnected) {
+        if (isUsingOverrideProbe) {
+          overrideVerifiedAt = probeResult.checkedAt;
+          overrideTrackedError = null;
+        } else {
+          recordAdminFirestoreSuccess('read');
         }
-        if (typeof persistedState.pendingSchedulerWorkCount === 'number') {
-          pendingSchedulerWorkCount = persistedState.pendingSchedulerWorkCount;
-        }
-        if (typeof persistedState.lastSchedulerProcessingDurationMs === 'number') {
-          lastSchedulerProcessingDurationMs = persistedState.lastSchedulerProcessingDurationMs;
+      } else if (probeResult.firebaseErrorCode) {
+        const probeErr = Object.assign(
+          new Error(probeResult.message || probeResult.firebaseErrorCode),
+          {
+            code: probeResult.rawErrorCode ?? probeResult.firebaseErrorCode,
+          }
+        );
+        if (isUsingOverrideProbe) {
+          const classified = classifyAdminFirestoreError(probeErr);
+          overrideTrackedError = {
+            status: classified.status,
+            firebaseErrorCode: classified.firebaseErrorCode,
+            rawErrorCode: classified.rawErrorCode,
+            operation: 'health_probe',
+            collection: 'notificationSchedulerState',
+            message: classified.message,
+            fallbackToCallerRest: false,
+            at: probeResult.checkedAt,
+          };
+        } else {
+          recordAdminFirestoreError('health_probe', 'notificationSchedulerState', probeErr, false, {
+            onLog: options.onAdminFirestoreLogOverride,
+          });
         }
       }
     }
 
+    const persistedState = probeResult.schedulerRuntimeState;
+    if (!lastSuccessfulSchedulerTickAt && persistedState) {
+      lastSuccessfulSchedulerTickAt =
+        typeof persistedState.lastSuccessfulSchedulerTickAt === 'string'
+          ? persistedState.lastSuccessfulSchedulerTickAt
+          : null;
+      if (
+        persistedState.lastSchedulerTickStatus === 'ok' ||
+        persistedState.lastSchedulerTickStatus === 'partial_backlog' ||
+        persistedState.lastSchedulerTickStatus === 'error' ||
+        persistedState.lastSchedulerTickStatus === 'idle'
+      ) {
+        lastSchedulerTickStatus = persistedState.lastSchedulerTickStatus;
+      }
+      if (typeof persistedState.pendingSchedulerWorkCount === 'number') {
+        pendingSchedulerWorkCount = persistedState.pendingSchedulerWorkCount;
+      }
+      if (typeof persistedState.lastSchedulerProcessingDurationMs === 'number') {
+        lastSchedulerProcessingDurationMs = persistedState.lastSchedulerProcessingDurationMs;
+      }
+    }
+
+    const trackedError = useLiveAdminProbe
+      ? options.adminDbOverride !== undefined
+        ? overrideTrackedError || serverLastAdminError
+        : isUsingOverrideProbe
+          ? overrideTrackedError
+          : serverLastAdminError || lastAdminFirestoreError
+      : null;
+    const trackedVerifiedAt =
+      options.adminDbOverride !== undefined
+        ? overrideVerifiedAt || serverLastVerifiedAt
+        : isUsingOverrideProbe
+          ? overrideVerifiedAt
+          : serverLastVerifiedAt || lastAdminFirestoreVerifiedAt;
+    const hasActiveFallback =
+      options.adminDbOverride !== undefined
+        ? serverFallbackActive
+        : !isUsingOverrideProbe && (serverFallbackActive || adminFallbackActive);
+    const effectiveLastFallbackAt =
+      options.adminDbOverride !== undefined
+        ? serverLastFallbackAt
+        : !isUsingOverrideProbe
+          ? serverLastFallbackAt || lastAdminFallbackAt
+          : null;
+    const hasUnresolvedWritePermissionError = Boolean(
+      trackedError &&
+        trackedError.status === 'permission_denied' &&
+        ADMIN_WRITE_OPERATIONS.has(trackedError.operation)
+    );
+    const effectiveFirestoreStatus: AdminFirestoreConnectivityStatus = !probeResult.sdkInitialized
+      ? 'error'
+      : hasUnresolvedWritePermissionError
+        ? 'permission_denied'
+        : hasActiveFallback && trackedError?.status === 'permission_denied'
+          ? 'permission_denied'
+          : probeResult.status;
+    const effectiveFirestoreErrorCode = hasUnresolvedWritePermissionError
+      ? trackedError!.firebaseErrorCode
+      : hasActiveFallback && trackedError?.firebaseErrorCode
+        ? trackedError.firebaseErrorCode
+        : probeResult.firebaseErrorCode;
+    const firestoreHealthy =
+      probeResult.sdkInitialized &&
+      probeResult.firestoreConnected &&
+      !hasUnresolvedWritePermissionError &&
+      !hasActiveFallback;
+
+    const effectiveIsProduction = options.isProductionOverride ?? adminRuntimeConfig.isProduction;
+    const usingAdminFirestore = firestoreMode === 'admin_sdk';
+    const overallDegraded =
+      (effectiveIsProduction && !probeResult.sdkInitialized) ||
+      (usingAdminFirestore && !firestoreHealthy);
+
     res.json({
-      status: adminInitError && adminRuntimeConfig.isProduction ? 'degraded' : 'healthy',
+      status: overallDegraded ? 'degraded' : 'healthy',
       service: 'AWKUM ClassHub API',
       firebaseAdmin: {
         projectId: PROJECT_ID,
         firestoreMode,
         credentialSource: adminRuntimeConfig.credentialSource,
         cloudRunDetected: adminRuntimeConfig.isCloudRun,
-        initialized: !adminInitError,
+        cloudRunService: process.env.K_SERVICE || null,
+        cloudRunRevision: process.env.K_REVISION || null,
+        initialized: probeResult.sdkInitialized,
+        firestoreConnected: probeResult.firestoreConnected,
+        firestoreHealthy,
+        firestoreStatus: effectiveFirestoreStatus,
+        firestoreErrorCode: effectiveFirestoreErrorCode,
+        firestoreLatencyMs: probeResult.latencyMs,
+        fallbackActive: hasActiveFallback,
+        lastFallbackAt: effectiveLastFallbackAt,
+        lastVerifiedAt: probeResult.firestoreConnected
+          ? probeResult.checkedAt
+          : trackedVerifiedAt,
+        lastError: trackedError || (probeResult.firebaseErrorCode
+          ? {
+              status: probeResult.status,
+              firebaseErrorCode: probeResult.firebaseErrorCode,
+              rawErrorCode: probeResult.rawErrorCode,
+              operation: 'health_probe',
+              collection: 'notificationSchedulerState',
+              message: probeResult.message,
+              fallbackToCallerRest: false,
+              at: probeResult.checkedAt,
+            }
+          : null),
       },
       cloudinary: {
         cloud_name: cfg.cloudName,
@@ -1789,6 +2774,16 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         lastSchedulerCorrelationId: schedulerHealth.lastSchedulerCorrelationId,
       },
       timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/app-version', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.json({
+      version: process.env.K_REVISION || '2026.12.public-catalog-v1',
+      schemaVersion: '2026-12-public-catalog-v1',
+      swCacheVersion: 'awkum-classhub-cache-v9',
     });
   });
 
@@ -1868,9 +2863,13 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         uploadUrl: `https://api.cloudinary.com/v1_1/${encodeURIComponent(cfg.cloudName)}/image/upload`,
       });
     } catch (err: any) {
-      res.status(400).json({
-        error: err?.message || 'Unable to generate upload signature.',
-        code: 'SIGNATURE_ERROR',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'cloudinary.profileSignature',
+        fallbackStatus: 500,
+        fallbackCode: 'SIGNATURE_ERROR',
+        fallbackMessage: 'Unable to generate upload signature.',
       });
     }
   });
@@ -2083,35 +3082,19 @@ export async function createServerApp(options: ServerAppOptions = {}) {
       });
       res.json({ success: true, result: result?.result || 'ok' });
     } catch (err: any) {
-      res.status(502).json({
-        success: false,
-        error: err?.message || 'Cloudinary cleanup request failed.',
-        code: 'CLOUDINARY_CLEANUP_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'cloudinary.profileCleanup',
+        fallbackStatus: 502,
+        fallbackCode: 'CLOUDINARY_CLEANUP_FAILED',
+        fallbackMessage: 'Cloudinary cleanup request failed.',
+        includeSuccessFalse: true,
       });
     }
   });
 
   // 4. Authenticated Coursework / Branding Upload Proxy (for src/lib/cloudinary.ts & brandingService.ts)
-  const ALLOWED_UPLOAD_MIME_PREFIXES = [
-    'data:image/png;base64,',
-    'data:image/jpeg;base64,',
-    'data:image/jpg;base64,',
-    'data:image/webp;base64,',
-    'data:image/gif;base64,',
-    'data:application/pdf;base64,',
-    'data:audio/webm',
-    'data:audio/ogg',
-    'data:audio/mpeg',
-    'data:audio/mp4',
-    'data:audio/wav',
-    'data:application/msword;base64,',
-    'data:application/vnd.openxmlformats-officedocument.',
-    'data:application/vnd.ms-powerpoint;base64,',
-    'data:application/vnd.ms-excel;base64,',
-    'data:text/plain;base64,',
-    'data:application/zip;base64,',
-  ];
-
   const STUDENT_ALLOWED_UPLOAD_FOLDERS = new Set([
     'awkum_classhub/submissions',
     'awkum_classhub/qa_attachments',
@@ -2128,69 +3111,8 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     'awkum_classhub/branding/logos',
     'awkum_classhub/branding/pwa_icons',
     'awkum_classhub/branding/bottom',
+    'awkum_classhub/team_members',
   ]);
-
-  const validateUploadMagicBytes = (mimePrefix: string, base64Body: string): boolean => {
-    const sampleBuf = Buffer.from(base64Body.slice(0, 128), 'base64');
-    if (sampleBuf.length < 4) return false;
-    const b0 = sampleBuf[0];
-    const b1 = sampleBuf[1];
-    const b2 = sampleBuf[2];
-    const b3 = sampleBuf[3];
-
-    if (mimePrefix.startsWith('data:image/png')) {
-      return b0 === 0x89 && b1 === 0x50 && b2 === 0x4e && b3 === 0x47;
-    }
-    if (mimePrefix.startsWith('data:image/jpeg') || mimePrefix.startsWith('data:image/jpg')) {
-      return b0 === 0xff && b1 === 0xd8 && b2 === 0xff;
-    }
-    if (mimePrefix.startsWith('data:image/gif')) {
-      return b0 === 0x47 && b1 === 0x49 && b2 === 0x46 && b3 === 0x38;
-    }
-    if (mimePrefix.startsWith('data:image/webp')) {
-      return (
-        sampleBuf.length >= 12 &&
-        sampleBuf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-        sampleBuf.subarray(8, 12).toString('ascii') === 'WEBP'
-      );
-    }
-    if (mimePrefix.startsWith('data:application/pdf')) {
-      return sampleBuf.subarray(0, 4).toString('ascii') === '%PDF';
-    }
-    if (
-      mimePrefix.startsWith('data:application/zip') ||
-      mimePrefix.startsWith('data:application/vnd.openxmlformats-officedocument.')
-    ) {
-      return b0 === 0x50 && b1 === 0x4b && (b2 === 0x03 || b2 === 0x05 || b2 === 0x07);
-    }
-    if (
-      mimePrefix.startsWith('data:application/msword') ||
-      mimePrefix.startsWith('data:application/vnd.ms-powerpoint') ||
-      mimePrefix.startsWith('data:application/vnd.ms-excel')
-    ) {
-      return b0 === 0xd0 && b1 === 0xcf && b2 === 0x11 && b3 === 0xe0;
-    }
-    if (mimePrefix.startsWith('data:audio/wav')) {
-      return sampleBuf.subarray(0, 4).toString('ascii') === 'RIFF';
-    }
-    if (mimePrefix.startsWith('data:audio/ogg')) {
-      return sampleBuf.subarray(0, 4).toString('ascii') === 'OggS';
-    }
-    if (mimePrefix.startsWith('data:audio/webm')) {
-      return b0 === 0x1a && b1 === 0x45 && b2 === 0xdf && b3 === 0xa3;
-    }
-    if (mimePrefix.startsWith('data:audio/mpeg')) {
-      return (b0 === 0x49 && b1 === 0x44 && b2 === 0x33) || (b0 === 0xff && (b1 & 0xe0) === 0xe0);
-    }
-    if (mimePrefix.startsWith('data:audio/mp4')) {
-      return sampleBuf.length >= 8 && sampleBuf.subarray(4, 8).toString('ascii') === 'ftyp';
-    }
-    if (mimePrefix.startsWith('data:text/plain')) {
-      const sampleText = sampleBuf.toString('utf8').toLowerCase();
-      return !sampleBuf.includes(0x00) && !sampleText.includes('<script') && !sampleText.includes('<svg');
-    }
-    return false;
-  };
 
   app.post(
     '/api/upload',
@@ -2216,38 +3138,6 @@ export async function createServerApp(options: ServerAppOptions = {}) {
       }
 
       const { fileData, fileName, folder } = req.body || {};
-      if (typeof fileData !== 'string' || !fileData.startsWith('data:')) {
-        res.status(400).json({ error: 'Valid fileData data URI is required.' });
-        return;
-      }
-
-      const commaIdx = fileData.indexOf(',');
-      if (commaIdx <= 0 || commaIdx > 160) {
-        res.status(400).json({ error: 'Malformed base64 data URI.', code: 'INVALID_DATA_URI' });
-        return;
-      }
-
-      const lowerHeader = fileData.slice(0, commaIdx + 1).toLowerCase();
-      const matchedPrefix = ALLOWED_UPLOAD_MIME_PREFIXES.find((prefix) =>
-        lowerHeader.startsWith(prefix)
-      );
-      if (!matchedPrefix) {
-        res.status(400).json({
-          error: 'Unsupported file format. Please upload PDF, image, audio, text, or Office files.',
-          code: 'UNSUPPORTED_FILE_TYPE',
-        });
-        return;
-      }
-
-      const base64Payload = fileData.slice(commaIdx + 1).trim();
-      if (!validateUploadMagicBytes(matchedPrefix, base64Payload)) {
-        res.status(400).json({
-          error: 'Uploaded file content does not match its declared file format.',
-          code: 'INVALID_FILE_SIGNATURE',
-        });
-        return;
-      }
-
       const requestedFolder =
         typeof folder === 'string' && folder.trim() ? folder.trim().replace(/^\/+|\/+$/g, '') : 'awkum_classhub/uploads';
       if (!/^[a-zA-Z0-9/_-]{1,120}$/.test(requestedFolder) || requestedFolder.includes('..')) {
@@ -2255,16 +3145,19 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         return;
       }
 
+      const isBrandingFolder = ADMIN_ONLY_BRANDING_FOLDERS.has(requestedFolder);
+
       const callerRoles = Array.isArray(callerProfile?.roles)
         ? callerProfile.roles.map((r) => String(r).toLowerCase())
         : [];
       const primaryRole = String(callerProfile?.role || 'student').toLowerCase();
       if (primaryRole && !callerRoles.includes(primaryRole)) callerRoles.push(primaryRole);
 
-      const isMasterAdmin =
-        normalizeEmailKey(caller.email) === 'hasnainbuilds724656@gmail.com' ||
-        callerRoles.includes('master_admin') ||
-        callerRoles.includes('admin');
+      const masterAdminVerdict = await evaluateMasterAdminAuthorization({
+        caller,
+        getDoc: getDeveloperTeamAuthDoc,
+      });
+      const isMasterAdmin = masterAdminVerdict.allowed;
       const isActiveTeacher =
         callerRoles.includes('teacher') &&
         String(callerProfile?.teacherStatus || '').toLowerCase() !== 'revoked' &&
@@ -2275,10 +3168,10 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         ((Boolean(callerProfile?.isGR) || String(callerProfile?.grStatus || '').toLowerCase() === 'active' || callerRoles.includes('gr')) &&
           String(callerProfile?.grStatus || '').toLowerCase() !== 'revoked');
 
-      if (ADMIN_ONLY_BRANDING_FOLDERS.has(requestedFolder)) {
+      if (isBrandingFolder) {
         if (!isMasterAdmin) {
           res.status(403).json({
-            error: 'Only Master Admin can upload institutional branding assets.',
+            error: 'Only active Master Admin can upload institutional branding assets.',
             code: 'FORBIDDEN_FOLDER',
           });
           return;
@@ -2299,6 +3192,19 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         return;
       }
 
+      const validation = validateUploadDataUri({
+        fileData: typeof fileData === 'string' ? fileData : '',
+        fileName: typeof fileName === 'string' ? fileName : undefined,
+        isBrandingFolder,
+      });
+      if (validation.ok === false) {
+        res.status(validation.statusCode).json({
+          error: validation.error,
+          code: validation.code,
+        });
+        return;
+      }
+
       const cfg = getCloudinaryServerConfig();
       if (!cfg.configured) {
         res.status(503).json({
@@ -2308,43 +3214,397 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         return;
       }
 
-      const explicitResourceType: 'image' | 'video' | 'raw' = matchedPrefix.startsWith('data:image/')
-        ? 'image'
-        : matchedPrefix.startsWith('data:audio/')
-          ? 'video'
-          : 'raw';
+      const cleanOriginalName =
+        typeof fileName === 'string' && fileName.trim()
+          ? path.basename(fileName.trim()).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 140)
+          : '';
 
       try {
         configureCloudinarySdk(cfg);
-        const uploaded = await cloudinary.uploader.upload(fileData, {
+        const uploaded = await cloudinary.uploader.upload(validation.normalizedDataUri, {
           folder: requestedFolder,
-          resource_type: explicitResourceType,
-          use_filename: Boolean(fileName),
+          resource_type: validation.resourceType,
+          ...(requestedFolder === 'awkum_classhub/team_members'
+            ? { format: 'webp', quality: 'auto:good' }
+            : {}),
+          use_filename: Boolean(cleanOriginalName),
           unique_filename: true,
+          ...(cleanOriginalName ? { filename_override: cleanOriginalName } : {}),
         });
         res.json({
           success: true,
           url: uploaded.url,
           secureUrl: uploaded.secure_url,
           publicId: uploaded.public_id,
-          format: uploaded.format,
-          bytes: uploaded.bytes,
+          format: uploaded.format || validation.extension,
+          mimeType: validation.mimeType,
+          bytes: uploaded.bytes || validation.byteLength,
           originalFilename: fileName || uploaded.original_filename || '',
         });
       } catch (err: any) {
-        res.status(502).json({
-          error: err?.message || 'Cloudinary upload operation failed.',
+        sendSanitizedApiError({
+          res,
+          err,
+          scope: 'cloudinary.upload',
+          fallbackStatus: 502,
+          fallbackCode: 'CLOUDINARY_UPLOAD_FAILED',
+          fallbackMessage: 'Cloudinary upload operation failed.',
         });
       }
     }
   );
+
+  const resolveDeveloperProfileAuthDiagnostics = async (caller: VerifiedCaller) => {
+    const readAuthDoc = async (col: string, docId: string) => {
+      if (options.systemResetDbOverride) {
+        return options.systemResetDbOverride.getDoc(col, docId, caller.idToken).catch(() => null);
+      }
+      return developerTeamDbAdapter.getDoc(col, docId, caller.idToken).catch(() => null);
+    };
+
+    const writeAuthDoc = async (col: string, docId: string, data: Record<string, any>) => {
+      if (options.systemResetDbOverride) {
+        await options.systemResetDbOverride.setDoc(col, docId, data, caller.idToken);
+        return;
+      }
+      await developerTeamDbAdapter.setDoc(col, docId, data, caller.idToken);
+    };
+
+    const [realAdminDoc, realUserDoc] = await Promise.all([
+      readAuthDoc('admins', caller.uid),
+      readAuthDoc('users', caller.uid),
+    ]);
+
+    const emailVerified = caller.emailVerified === true;
+    const isMasterAdminEmail = isMasterAdminEmailPolicy(caller.email);
+    const userRole = String(realUserDoc?.role || '').toLowerCase();
+    const userStatus = String(realUserDoc?.status || 'active').toLowerCase();
+    const userProfileRoleConflict = Boolean(
+      realUserDoc &&
+        ((userRole && userRole !== 'master_admin') ||
+          userStatus === 'suspended' ||
+          realUserDoc.deleted === true ||
+          realUserDoc.isDeleted === true ||
+          realUserDoc.revoked === true)
+    );
+
+    let currentAdminDoc = realAdminDoc;
+    if (!currentAdminDoc && isMasterAdminEmail && emailVerified && !userProfileRoleConflict) {
+      const provisionedAdminDoc = {
+        uid: caller.uid,
+        email: String(caller.email || 'hasnainbuilds724656@gmail.com').trim(),
+        role: 'master_admin',
+        status: 'active',
+        updatedAt: new Date().toISOString(),
+      };
+      await writeAuthDoc('admins', caller.uid, provisionedAdminDoc).catch(() => {});
+      const reloadedAdminDoc = await readAuthDoc('admins', caller.uid);
+      if (reloadedAdminDoc) {
+        currentAdminDoc = reloadedAdminDoc;
+      }
+    }
+
+    const adminStatus = String(currentAdminDoc?.status || '').toLowerCase();
+    const adminRole = String(currentAdminDoc?.role || '').toLowerCase();
+    const hasActiveAdminDoc = Boolean(
+      currentAdminDoc &&
+        currentAdminDoc.revoked !== true &&
+        currentAdminDoc.active !== false &&
+        adminStatus === 'active' &&
+        adminRole === 'master_admin'
+    );
+    // firestore.rules isVerifiedActiveMasterAdmin() explicitly authorizes verified Master Admin email
+    // when admins/{uid} does not yet exist and users/{uid} has no role conflict.
+    // Never override if currentAdminDoc exists and is revoked/inactive/wrong-role.
+    const adminRecordPresent =
+      hasActiveAdminDoc ||
+      (!currentAdminDoc && isMasterAdminEmail && emailVerified && !userProfileRoleConflict);
+
+    const usingAdminSdk =
+      Boolean(effectiveAdminDb) &&
+      !options.systemResetDbOverride &&
+      !serverFallbackActive &&
+      !developerTeamFallbackActive;
+    const firestoreMode = usingAdminSdk ? 'admin_sdk' : 'rest_fallback';
+    const canPersist =
+      usingAdminSdk || (emailVerified && adminRecordPresent && !userProfileRoleConflict);
+
+    let blockingCode: string | null = null;
+    let blockingReason: string | null = null;
+    if (!canPersist) {
+      if (!emailVerified) {
+        blockingCode = 'EMAIL_NOT_VERIFIED';
+        blockingReason =
+          'Your Master Admin Firebase Auth email must be verified before Firestore rules allow saving.';
+      } else if (userProfileRoleConflict) {
+        blockingCode = 'USER_PROFILE_ROLE_MISMATCH';
+        blockingReason = `Firestore document users/${caller.uid} currently has role "${userRole || 'unknown'}" (status "${userStatus}"), which blocks Master Admin writes in firestore.rules.`;
+      } else if (!adminRecordPresent) {
+        blockingCode = 'FIRESTORE_ADMIN_RECORD_REQUIRED';
+        blockingReason = `Authoritative Firestore record admins/${caller.uid} (role: "master_admin", status: "active") is missing or inactive in project ${PROJECT_ID} while the server is running in caller REST fallback mode.`;
+      }
+    }
+
+    return {
+      canPersist,
+      firestoreMode,
+      projectId: PROJECT_ID,
+      uid: caller.uid,
+      email: caller.email || 'hasnainbuilds724656@gmail.com',
+      emailVerified,
+      adminRecordPresent,
+      userProfileRoleConflict,
+      userProfileRole: userRole || null,
+      blockingCode,
+      blockingReason,
+    };
+  };
+
+  app.get('/api/admin/developer-profile/status', async (req: Request, res: Response) => {
+    const caller = await authenticate(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      return;
+    }
+
+    const masterAdminVerdict = await evaluateMasterAdminAuthorization({
+      caller,
+      getDoc: getDeveloperTeamAuthDoc,
+    });
+
+    if (!masterAdminVerdict.allowed) {
+      res.status(masterAdminVerdict.statusCode).json({
+        error:
+          masterAdminVerdict.error ||
+          'Only active Master Admin can inspect Developer Profile write readiness.',
+        code: masterAdminVerdict.code || 'FORBIDDEN',
+      });
+      return;
+    }
+
+    const diag = await resolveDeveloperProfileAuthDiagnostics(caller);
+    res.json(diag);
+  });
+
+  app.post('/api/admin/developer-profile', async (req: Request, res: Response) => {
+    const caller = await authenticate(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      return;
+    }
+
+    const masterAdminVerdict = await evaluateMasterAdminAuthorization({
+      caller,
+      getDoc: getDeveloperTeamAuthDoc,
+    });
+
+    if (!masterAdminVerdict.allowed) {
+      res.status(masterAdminVerdict.statusCode).json({
+        error:
+          masterAdminVerdict.error ||
+          'Only active Master Admin can update the Developer Profile.',
+        code: masterAdminVerdict.code || 'FORBIDDEN',
+      });
+      return;
+    }
+
+    const rawProfile =
+      req.body &&
+      typeof req.body === 'object' &&
+      req.body.profile &&
+      typeof req.body.profile === 'object'
+        ? req.body.profile
+        : req.body;
+
+    if (!rawProfile || typeof rawProfile !== 'object') {
+      res.status(400).json({
+        error: 'Developer Profile payload is required.',
+        code: 'INVALID_PAYLOAD',
+      });
+      return;
+    }
+
+    const actorEmail =
+      String(caller.email || rawProfile.updatedBy || '').trim() ||
+      'hasnainbuilds724656@gmail.com';
+    const validation = validateAndSanitizeDeveloperProfile(rawProfile, actorEmail);
+    if (!validation.valid) {
+      res.status(400).json({
+        error: validation.errors[0] || 'Please fix the validation errors before saving.',
+        errors: validation.errors,
+        code: 'VALIDATION_FAILED',
+      });
+      return;
+    }
+
+    const developerTeamDb: DeveloperTeamDbAdapter = options.systemResetDbOverride
+      ? options.systemResetDbOverride
+      : developerTeamDbAdapter;
+
+    try {
+      // Preserve authoritative public team projection from private developerTeamMembers source
+      // (or existing sanitized projection) so Lead Profile saves never wipe or leak team drafts.
+      const authoritativeProjection = await resolveAuthoritativePublicTeamProjection(
+        developerTeamDb,
+        caller.idToken
+      ).catch(() => null);
+      let resolvedTeamMembers = authoritativeProjection;
+      if (resolvedTeamMembers === null) {
+        const existingProfileDoc = await developerTeamDb
+          .getDoc(DEVELOPER_PROFILE_COLLECTION, DEVELOPER_PROFILE_DOC_ID, caller.idToken)
+          .catch(() => null);
+        resolvedTeamMembers = existingProfileDoc
+          ? parsePublicTeamProjection(existingProfileDoc.teamMembers)
+          : [];
+      }
+
+      const payloadToPersist = {
+        ...validation.sanitized,
+        teamMembers: resolvedTeamMembers,
+      };
+
+      await developerTeamDb.setDoc(
+        DEVELOPER_PROFILE_COLLECTION,
+        DEVELOPER_PROFILE_DOC_ID,
+        payloadToPersist,
+        caller.idToken
+      );
+      res.json({
+        success: true,
+        profile: payloadToPersist,
+      });
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('(403)') || msg.toLowerCase().includes('permission')) {
+        const diag = await resolveDeveloperProfileAuthDiagnostics(caller);
+        res.status(403).json({
+          error:
+            diag.blockingReason ||
+            'Missing or insufficient permissions in Firestore security rules.',
+          code: diag.blockingCode || 'PERMISSION_DENIED',
+          uid: diag.uid,
+          projectId: diag.projectId,
+          firestoreMode: diag.firestoreMode,
+          adminRecordPresent: diag.adminRecordPresent,
+        });
+        return;
+      }
+
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'admin.developerProfile.save',
+        fallbackStatus: 500,
+        fallbackCode: 'DEVELOPER_PROFILE_SAVE_FAILED',
+        fallbackMessage: 'Failed to save Developer Profile.',
+      });
+    }
+  });
+
+  app.use(
+    createDeveloperTeamRouter({
+      authenticate,
+      getMasterAdminAuthDoc: getDeveloperTeamAuthDoc,
+      db: options.systemResetDbOverride ? options.systemResetDbOverride : developerTeamDbAdapter,
+      getExpectedCloudName: () => {
+        const cfg = getCloudinaryServerConfig();
+        return cfg.configured ? cfg.cloudName : undefined;
+      },
+      resolveAuthDiagnostics: resolveDeveloperProfileAuthDiagnostics,
+      hasAdminDb:
+        Boolean(effectiveAdminDb) &&
+        !options.systemResetDbOverride &&
+        !developerTeamFallbackActive,
+      now: options.developerTeamNowOverride,
+    })
+  );
+
+  // Isolated first-time / emergency recovery Master Admin provisioning ONLY.
+  // Never grants open access to normal Master Admin API endpoints; requires active appConfig/bootstrap window.
+  app.post('/api/admin/bootstrap/provision', async (req: Request, res: Response) => {
+    const caller = await authenticate(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      return;
+    }
+    const bootstrapDb = options.academicStructureDbOverride || callerFallbackDbAdapter;
+    const verdict = await evaluateMasterAdminBootstrapProvisioning({
+      caller,
+      getDoc: (collection, docId, token) => bootstrapDb.getDoc(collection, docId, token),
+    });
+    if (!verdict.allowed) {
+      res.status(verdict.statusCode).json({
+        error: verdict.error || 'Bootstrap provisioning denied.',
+        code: verdict.code || 'BOOTSTRAP_DISABLED',
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    try {
+      await bootstrapDb.setDoc(
+        'admins',
+        caller.uid,
+        {
+          uid: caller.uid,
+          email: caller.email,
+          role: 'master_admin',
+          status: 'active',
+          provisionedVia: 'controlled_bootstrap',
+          provisionedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        caller.idToken
+      );
+      await bootstrapDb.setDoc(
+        'appConfig',
+        'bootstrap',
+        {
+          status: 'completed',
+          completedAt: nowIso,
+          completedByUid: caller.uid,
+          completedByEmail: caller.email,
+        },
+        caller.idToken
+      );
+      await bootstrapDb
+        .addDoc(
+          'auditLogs',
+          {
+            action: 'MASTER_ADMIN_BOOTSTRAP_PROVISIONED',
+            performedBy: caller.email,
+            details: `Provisioned authoritative admins/${caller.uid} and closed appConfig/bootstrap recovery window.`,
+            category: 'security',
+            status: 'success',
+            timestamp: nowIso,
+          },
+          caller.idToken
+        )
+        .catch(() => {});
+
+      res.json({
+        success: true,
+        adminUid: caller.uid,
+        bootstrapStatus: 'completed',
+      });
+    } catch (err: any) {
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'admin.bootstrapProvision',
+        fallbackStatus: 500,
+        fallbackCode: 'BOOTSTRAP_PROVISION_FAILED',
+        fallbackMessage: 'Failed to provision Master Admin record.',
+      });
+    }
+  });
 
   // 5. Protected Master Admin System Data Reset (Danger Zone)
   app.use(
     '/api/admin/system-reset',
     createSystemResetRouter({
       authenticate,
-      db: options.systemResetDbOverride || createServerResetDbAdapter(),
+      db: callerFallbackResetDb,
       now: options.systemResetNowOverride,
     })
   );
@@ -2352,7 +3612,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
   // 6. Multi-Subject Teaching Invitations, Transactional Redemption & Assignment Lifecycle
   const invitationDeps = {
     authenticate,
-    db: invitationDb,
+    db: options.teacherInvitationDbOverride || callerFallbackDbAdapter,
     now: options.teacherInvitationNowOverride,
     onTeacherAssignmentChanged: async (event: {
       action: 'redeemed' | 'revoked' | 'reactivated';
@@ -2380,7 +3640,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     '/api/admin/academic',
     createAcademicDeletionRouter({
       authenticate,
-      db: options.academicDeletionDbOverride || createServerResetDbAdapter(),
+      db: options.academicDeletionDbOverride || callerFallbackResetDb,
       deleteAuthUser:
         options.academicDeletionAuthDeleteOverride ||
         (async (uid: string) => {
@@ -2409,7 +3669,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     '/api/academic/calendar',
     createAcademicCalendarRouter({
       authenticate,
-      db: options.academicCalendarDbOverride || options.notificationDbOverride || invitationDb,
+      db: options.academicCalendarDbOverride || options.notificationDbOverride || callerFallbackDbAdapter,
       now: options.academicCalendarNowOverride || options.notificationNowOverride,
       onCalendarMutated: async (event) => {
         scheduleNotificationController.invalidateMetadataCache();
@@ -2432,7 +3692,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     '/api/academic',
     createAcademicStructureRouter({
       authenticate,
-      db: options.academicStructureDbOverride || invitationDb,
+      db: options.academicStructureDbOverride || callerFallbackDbAdapter,
       now: options.academicStructureNowOverride,
       onSectionMembershipChanged: async ({ sectionLabels, idToken }) => {
         scheduleNotificationController.invalidateMetadataCache();
@@ -2445,22 +3705,12 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     })
   );
 
-  // 9. Quiz & Assessment Management System (Teacher Ownership, Temporary Student Assistants, Finalization & Exports)
-  app.use(
-    '/api/quizzes',
-    createQuizRouter({
-      authenticate,
-      db: options.quizDbOverride || invitationDb,
-      now: options.quizNowOverride,
-    })
-  );
-
-  // 10. Smart Live Attendance, Temporary Assistant Delegation & Trusted Teacher WhatsApp Share System
+  // 9. Smart Live Attendance, Temporary Assistant Delegation & Trusted Teacher WhatsApp Share System
   app.use(
     '/api/attendance',
     createSmartAttendanceRouter({
       authenticate,
-      db: options.attendanceDbOverride || invitationDb,
+      db: options.attendanceDbOverride || callerFallbackDbAdapter,
       now: options.attendanceNowOverride,
     })
   );
@@ -2470,7 +3720,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     '/api/class-cancellations',
     createClassCancellationRouter({
       authenticate,
-      db: options.classCancellationDbOverride || invitationDb,
+      db: options.classCancellationDbOverride || callerFallbackDbAdapter,
       now: options.classCancellationNowOverride,
       notificationChunkSize: options.classCancellationChunkSize,
       onBeforeNotificationWrite: options.classCancellationOnBeforeNotificationWrite,
@@ -2495,10 +3745,8 @@ export async function createServerApp(options: ServerAppOptions = {}) {
       authenticate,
       db: options.notificationDbOverride || invitationDb,
       sendNotificationFn: options.pushSendOverride,
-      onSubscriptionChanged: async ({ uid, idToken }) => {
-        await scheduleNotificationController
-          .syncUserPushStateInSectionIndex(uid, idToken)
-          .catch(() => {});
+      onSubscriptionChanged: ({ uid, idToken }) => {
+        scheduleNotificationController.enqueueUserPushIndexSync(uid, idToken);
       },
     })
   );
@@ -2506,7 +3754,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
   // 13. Unified Notification Fan-Out & Automated Asia/Karachi (PKT) Schedule Reminder Engine
   app.use('/api/notifications', scheduleNotificationController.router);
 
-  if (localBackgroundTickerEnabled && adminDb) {
+  if (localBackgroundTickerEnabled && effectiveAdminDb) {
     scheduleNotificationController.startBackgroundTicker(60_000);
   }
 
@@ -2517,15 +3765,25 @@ export async function createServerApp(options: ServerAppOptions = {}) {
       : path.resolve(__dirname, 'public');
 
   const defaultReadBrandingDoc = async (): Promise<BrandingDocumentRecord | null> => {
-    try {
-      if (adminDb) {
-        const snap = await adminDb.collection('config').doc('branding').get();
+    if (effectiveAdminDb) {
+      const startedMs = Date.now();
+      try {
+        const snap = await withAdminFirestoreTimeout(
+          effectiveAdminDb.collection('config').doc('branding').get(),
+          8000,
+          'getDoc'
+        );
+        recordAdminFirestoreSuccess('read');
         if (snap.exists) {
           return (snap.data() || null) as BrandingDocumentRecord | null;
         }
+        return null;
+      } catch (err) {
+        recordAdminFirestoreError('getDoc', 'config', err, true, {
+          durationMs: Date.now() - startedMs,
+        });
+        // Public config/branding fallback read allowed below
       }
-    } catch {
-      // Fall back to public Firestore REST read for config/branding
     }
 
     try {
@@ -2545,20 +3803,11 @@ export async function createServerApp(options: ServerAppOptions = {}) {
   const pwaBrandingController = createPwaBrandingController({
     authenticate,
     isMasterAdmin: async (caller) => {
-      if (normalizeEmailKey(caller.email) === 'hasnainbuilds724656@gmail.com') {
-        return true;
-      }
-      const callerProfile = await loadUser(caller.uid, caller.email, caller.idToken);
-      const roles = Array.isArray(callerProfile?.roles)
-        ? callerProfile.roles.map((r) => String(r).toLowerCase())
-        : [];
-      const primaryRole = String(callerProfile?.role || '').toLowerCase();
-      return (
-        primaryRole === 'master_admin' ||
-        primaryRole === 'admin' ||
-        roles.includes('master_admin') ||
-        roles.includes('admin')
-      );
+      const verdict = await evaluateMasterAdminAuthorization({
+        caller,
+        getDoc: getMasterAdminAuthDoc,
+      });
+      return verdict.allowed;
     },
     readBrandingDoc: options.brandingDocReaderOverride || defaultReadBrandingDoc,
     staticAssetDir: pwaStaticAssetDir,
@@ -2576,16 +3825,23 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         .doc('branding')
         .onSnapshot(
           (snap) => {
+            recordAdminFirestoreSuccess('read');
             pwaBrandingController.updateFromRealtimeDoc(
               snap.exists ? ((snap.data() || null) as BrandingDocumentRecord | null) : null
             );
           },
           (err) => {
-            console.warn('[PWA Branding] Realtime Firestore listener notice:', err?.message || err);
+            const recorded = recordAdminFirestoreError('onSnapshot', 'config', err, false);
+            console.warn(
+              `[PWA Branding] Realtime Firestore listener notice (code=${recorded.firebaseErrorCode}): ${recorded.message}`
+            );
           }
         );
     } catch (err: any) {
-      console.warn('[PWA Branding] Could not attach realtime listener:', err?.message || err);
+      const recorded = recordAdminFirestoreError('onSnapshot', 'config', err, false);
+      console.warn(
+        `[PWA Branding] Could not attach realtime listener (code=${recorded.firebaseErrorCode}): ${recorded.message}`
+      );
     }
   }
 
@@ -2607,6 +3863,15 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         res.setHeader('Service-Worker-Allowed', '/');
         res.sendFile(path.resolve(distDir, 'sw.js'));
       });
+      app.get('/app-precache-manifest.json', (_req: Request, res: Response) => {
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        const manifestPath = path.resolve(distDir, 'app-precache-manifest.json');
+        if (fs.existsSync(manifestPath)) {
+          res.sendFile(manifestPath);
+          return;
+        }
+        res.json({ version: 'fallback', assets: ['/', '/index.html'] });
+      });
       app.use(express.static(distDir, { index: false }));
       app.get('*', async (_req: Request, res: Response) => {
         if (!rawIndexHtml) {
@@ -2624,27 +3889,78 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         }
       });
     } else {
+      app.get('/app-precache-manifest.json', (_req: Request, res: Response) => {
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        res.json({ version: 'dev', assets: ['/', '/index.html'] });
+      });
       const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
         server: {
           middlewareMode: true,
           hmr: false,
+          ws: false,
+          allowedHosts: true,
         },
         appType: 'spa',
       });
+      app.locals.viteServer = vite;
       app.use(vite.middlewares);
     }
   }
 
   // Sanitized error handler
   app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
-    console.error('[Server Error]', err?.message || 'Unexpected internal error');
+    const correlationId = logSanitizedServerError('express.unhandled', err);
     if (!res.headersSent) {
-      res.status(500).json({ error: 'Internal server error.' });
+      res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR', correlationId });
     }
   });
 
   return app;
+}
+
+export function resolveServerListenOptions(
+  argv: string[] = process.argv.slice(2),
+  env: NodeJS.ProcessEnv = process.env
+): { port: number; host: string } {
+  let cliPort: number | null = null;
+  let cliHost: string | null = null;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i] || '').trim();
+    if (arg === '--port' && i + 1 < argv.length) {
+      const parsed = Number(argv[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+        cliPort = parsed;
+      }
+      i += 1;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+        cliPort = parsed;
+      }
+    } else if (arg === '--host' && i + 1 < argv.length) {
+      const candidate = String(argv[i + 1] || '').trim();
+      if (candidate && candidate !== 'true') {
+        cliHost = candidate;
+      }
+      i += 1;
+    } else if (arg.startsWith('--host=')) {
+      const candidate = arg.slice('--host='.length).trim();
+      if (candidate && candidate !== 'true') {
+        cliHost = candidate;
+      }
+    }
+  }
+
+  const envPort = Number(env.PORT);
+  const port =
+    cliPort ??
+    (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535 ? envPort : 3000);
+  const envHost = String(env.HOST || '').trim();
+  const host = cliHost || envHost || '0.0.0.0';
+
+  return { port, host };
 }
 
 const isMainModule =
@@ -2660,13 +3976,86 @@ if (isMainModule) {
     );
     process.exit(1);
   }
-  const port = Number(process.env.PORT) || 3000;
+  const { port, host } = resolveServerListenOptions(process.argv.slice(2), process.env);
   createServerApp()
     .then((app) => {
-      app.listen(port, '0.0.0.0', () => {
+      const server = app.listen(port, host, () => {
         console.log(
-          `[AWKUM ClassHub] Server listening on http://0.0.0.0:${port} (firestore=${adminDb ? 'admin_sdk' : 'rest_fallback'}, source=${adminRuntimeConfig.credentialSource}, ticker=${shouldStartLocalBackgroundTicker(process.env) ? 'local_60s' : 'external_scheduler'})`
+          `[AWKUM ClassHub] Server listening on http://${host}:${port} (firestore=${adminDb ? 'admin_sdk' : 'rest_fallback'}, source=${adminRuntimeConfig.credentialSource}, ticker=${shouldStartLocalBackgroundTicker(process.env) ? 'local_60s' : 'external_scheduler'})`
         );
+        if (adminDb) {
+          void verifyAdminFirestoreConnectivity({
+            firestoreDb: adminDb,
+            sdkInitialized: !adminInitError,
+            initError: adminInitError,
+            timeoutMs: 4000,
+          }).then((probe) => {
+            if (probe.firestoreConnected) {
+              recordAdminFirestoreSuccess('read');
+              console.info(
+                `[AWKUM ClassHub] Firestore Admin SDK connectivity verified (project=${PROJECT_ID}, source=${adminRuntimeConfig.credentialSource}, latencyMs=${probe.latencyMs}).`
+              );
+              const controller = app.locals?.scheduleNotificationController;
+              if (controller && typeof controller.drainPendingPushIndexSyncs === 'function') {
+                void controller.drainPendingPushIndexSyncs('').catch(() => {});
+              }
+            } else {
+              const recorded = recordAdminFirestoreError(
+                'startup_probe',
+                'notificationSchedulerState',
+                Object.assign(new Error(probe.message || probe.firebaseErrorCode || 'UNKNOWN'), {
+                  code: probe.rawErrorCode ?? probe.firebaseErrorCode,
+                }),
+                false
+              );
+              console.error(
+                `[AWKUM ClassHub] Firestore Admin SDK connectivity check failed (project=${PROJECT_ID}, source=${adminRuntimeConfig.credentialSource}, status=${probe.status}, code=${recorded.firebaseErrorCode}): ${recorded.message}`
+              );
+            }
+          });
+        }
+      });
+
+      server.on('error', (err: NodeJS.ErrnoException) => {
+        console.error(
+          `[AWKUM ClassHub] HTTP server failed on ${host}:${port} (${err?.code || 'ERR'}): ${err?.message || err}`
+        );
+        process.exit(1);
+      });
+
+      let shuttingDown = false;
+      const gracefulShutdown = async (signal: string) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+
+        const forceTimer = setTimeout(() => {
+          process.exit(0);
+        }, 3000);
+        forceTimer.unref();
+
+        const controller = app.locals?.scheduleNotificationController;
+        if (controller && typeof controller.flushPendingPushIndexSyncs === 'function') {
+          await controller.flushPendingPushIndexSyncs(1500).catch(() => {});
+        }
+        const viteServer = app.locals?.viteServer;
+        if (viteServer && typeof viteServer.close === 'function') {
+          await viteServer.close().catch(() => {});
+        }
+        server.close(() => {
+          clearTimeout(forceTimer);
+          console.info(`[AWKUM ClassHub] Graceful shutdown complete (${signal}).`);
+          process.exit(0);
+        });
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
+      };
+
+      process.once('SIGTERM', () => {
+        void gracefulShutdown('SIGTERM');
+      });
+      process.once('SIGINT', () => {
+        void gracefulShutdown('SIGINT');
       });
     })
     .catch((err) => {

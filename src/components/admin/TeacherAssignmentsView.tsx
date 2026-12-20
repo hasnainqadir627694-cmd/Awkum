@@ -35,11 +35,13 @@ import {
   subscribeToAcademicClasses,
   subscribeToAcademicSections,
 } from '../../lib/academicStructureService';
+import { normalizeAcademicKey } from '../../lib/academicStructurePolicy';
 import {
   SubjectRevocationHistoryItem,
+  getSubjectRevocationHistory,
+  getTeacherRevocationHistory,
   revokeSingleSubjectAssignment,
   subscribeToAllSubjectAssignments,
-  subscribeToAllSubjectRevocationHistory,
   subscribeToCurriculumSubjects,
 } from '../../lib/subjectService';
 import { subscribeToSubjectInvitations } from '../../lib/teacherInvitationService';
@@ -132,19 +134,31 @@ function doesSubjectMatchSection(
     return false;
   }
 
-  // Primary strict ID match via canonical section-subject offering policy
-  if (subject.sectionId) {
-    return doesOfferingBelongToClassSection(subject, parentClass.id, section.id);
+  // Primary strict ID match or normalized ID match
+  if (subject.sectionId && (subject.sectionId === section.id || normalizeAcademicKey(subject.sectionId) === normalizeAcademicKey(section.id))) {
+    return true;
+  }
+
+  // Section name matching when class matches
+  if (subject.sectionName && normalizeAcademicKey(subject.sectionName) === normalizeAcademicKey(section.name)) {
+    if (subject.classId && (subject.classId === parentClass.id || normalizeAcademicKey(subject.classId) === normalizeAcademicKey(parentClass.id))) return true;
+    if (subject.className && (normalizeAcademicKey(subject.className) === normalizeAcademicKey(parentClass.name) || (parentClass.fullName && normalizeAcademicKey(subject.className) === normalizeAcademicKey(parentClass.fullName)))) return true;
   }
 
   // Safe normalized fallback for legacy subjects lacking sectionId
   const subjAssigned = normalizeClassMatch(subject.assignedClass);
   if (!subjAssigned) return false;
+  const shortSec = section.name.replace(/^(?:section|sec)[\s\-_]+/i, '').trim();
   const candidates = [
     normalizeClassMatch(section.label),
     normalizeClassMatch(`${parentClass.name} ${section.name}`),
+    shortSec ? normalizeClassMatch(`${parentClass.name} ${shortSec}`) : '',
     normalizeClassMatch(`${parentClass.name} section ${section.name}`),
     normalizeClassMatch(`${parentClass.name} sec ${section.name}`),
+    parentClass.fullName ? normalizeClassMatch(`${parentClass.fullName} ${section.name}`) : '',
+    parentClass.fullName && shortSec ? normalizeClassMatch(`${parentClass.fullName} ${shortSec}`) : '',
+    parentClass.fullName ? normalizeClassMatch(`${parentClass.fullName} section ${section.name}`) : '',
+    parentClass.fullName ? normalizeClassMatch(`${parentClass.fullName} sec ${section.name}`) : '',
     normalizeClassMatch(
       formatTeacherClassSectionBadge({ className: parentClass.name, sectionName: section.name })
     ),
@@ -164,9 +178,10 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
   const [rawSubjects, setRawSubjects] = useState<SubjectConfig[]>([]);
   const [invitations, setInvitations] = useState<SubjectInvitation[]>([]);
   const [allAssignments, setAllAssignments] = useState<SubjectTeacherAssignment[]>([]);
-  const [allRevocationHistory, setAllRevocationHistory] = useState<SubjectRevocationHistoryItem[]>(
-    []
-  );
+  const [selectedOfferingRevocationHistory, setSelectedOfferingRevocationHistory] = useState<
+    SubjectRevocationHistoryItem[]
+  >([]);
+  const [isLoadingOfferingHistory, setIsLoadingOfferingHistory] = useState<boolean>(false);
 
   // Hierarchical Drill-Down Navigation (matching Subjects Management):
   // Level 1: Classes -> Level 2: Sections -> Level 3: Available Subjects -> Level 4: Subject Credentials & Teacher Assignment
@@ -218,7 +233,6 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
     });
     const unsubInvitations = subscribeToSubjectInvitations(setInvitations);
     const unsubAssignments = subscribeToAllSubjectAssignments(setAllAssignments);
-    const unsubRevocations = subscribeToAllSubjectRevocationHistory(setAllRevocationHistory);
 
     return () => {
       unsubClasses();
@@ -226,7 +240,6 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
       unsubSubjects();
       unsubInvitations();
       unsubAssignments();
-      unsubRevocations();
     };
   }, []);
 
@@ -237,14 +250,30 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
 
   const sectionsByClassId = useMemo(() => {
     const map = new Map<string, AcademicSection[]>();
-    for (const sec of academicSections) {
-      const list = map.get(sec.classId) || [];
-      list.push(sec);
-      map.set(sec.classId, list);
+    for (const cls of activeClasses) {
+      const clsKey = normalizeAcademicKey(cls.id);
+      const nameKey = normalizeAcademicKey(cls.name);
+      const fullKey = cls.fullName ? normalizeAcademicKey(cls.fullName) : '';
+
+      const matched = academicSections.filter((sec) => {
+        if (sec.classId === cls.id) return true;
+        const secClassKey = normalizeAcademicKey(sec.classId);
+        if (secClassKey && (secClassKey === clsKey || secClassKey === nameKey || (fullKey && secClassKey === fullKey))) {
+          return true;
+        }
+        if (sec.className) {
+          const secNameKey = normalizeAcademicKey(sec.className);
+          if (secNameKey === nameKey || (fullKey && secNameKey === fullKey) || secNameKey === clsKey) {
+            return true;
+          }
+        }
+        return false;
+      });
+      matched.sort((a, b) => a.name.localeCompare(b.name));
+      map.set(cls.id, matched);
     }
-    map.forEach((list) => list.sort((a, b) => a.name.localeCompare(b.name)));
     return map;
-  }, [academicSections]);
+  }, [activeClasses, academicSections]);
 
   const activeAssignments = useMemo(
     () => allAssignments.filter((a) => a.status === 'active'),
@@ -470,21 +499,51 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
     });
   }, [selectedOffering, activeAssignments, revokedAssignments, invitations]);
 
+  // Lazy on-demand revocation history fetch only when viewing an offering's details
+  useEffect(() => {
+    if (!selectedOfferingId) {
+      setSelectedOfferingRevocationHistory([]);
+      setIsLoadingOfferingHistory(false);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingOfferingHistory(true);
+    getSubjectRevocationHistory(selectedOfferingId)
+      .then((list) => {
+        if (!cancelled) {
+          setSelectedOfferingRevocationHistory(list);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSelectedOfferingRevocationHistory([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingOfferingHistory(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedOfferingId]);
+
   const offeringRevokedCandidates = useMemo(() => {
     if (!selectedOffering) return [];
     return buildRevokedCandidatesForSubject(
       selectedOffering,
       allAssignments,
-      allRevocationHistory
+      selectedOfferingRevocationHistory
     );
-  }, [selectedOffering, allAssignments, allRevocationHistory]);
+  }, [selectedOffering, allAssignments, selectedOfferingRevocationHistory]);
 
   const offeringRevocationHistory = useMemo(() => {
     if (!selectedOffering) return [];
-    return allRevocationHistory
+    return selectedOfferingRevocationHistory
       .filter((h) => h.subjectId === selectedOffering.id)
       .sort((a, b) => Date.parse(b.revokedAt || '') - Date.parse(a.revokedAt || ''));
-  }, [allRevocationHistory, selectedOffering]);
+  }, [selectedOfferingRevocationHistory, selectedOffering]);
 
   // Global live metrics
   const assignedOfferingCount = useMemo(() => {
@@ -640,6 +699,28 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
       userRecord,
       activeAssignments: activeForTeacher,
       revokedAssignments: revokedForTeacher,
+      revocationHistory: [],
+      isLoadingHistory: true,
+    });
+
+    void getTeacherRevocationHistory({
+      teacherUid: cleanUid,
+      teacherEmail: cleanEmail,
+    }).then((history) => {
+      setProfileModalData((curr) => {
+        if (!curr) return curr;
+        if (
+          (cleanUid && curr.teacherUid !== cleanUid) ||
+          (cleanEmail && normalizeEmail(curr.teacherEmail) !== cleanEmail)
+        ) {
+          return curr;
+        }
+        return {
+          ...curr,
+          revocationHistory: history,
+          isLoadingHistory: false,
+        };
+      });
     });
   };
 
@@ -1632,7 +1713,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
             )}
 
             {/* Revocation History for this Exact Section-Subject Offering */}
-            {(offeringRevokedAssignments.length > 0 || offeringRevocationHistory.length > 0) && (
+            {(isLoadingOfferingHistory || offeringRevokedAssignments.length > 0 || offeringRevocationHistory.length > 0) && (
               <section className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 sm:p-6 shadow-2xs space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-[#E6D8C7]">
                   <div className="flex items-center gap-2">
@@ -1642,7 +1723,9 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                     </h3>
                   </div>
                   <span className="text-[11px] text-[#806A56]">
-                    Historical academic records are permanently preserved
+                    {isLoadingOfferingHistory
+                      ? 'Loading revocation history...'
+                      : 'Historical academic records are permanently preserved'}
                   </span>
                 </div>
 

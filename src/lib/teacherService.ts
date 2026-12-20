@@ -1,4 +1,4 @@
-import { db } from './firebase';
+import { auth, db } from './firebase';
 import {
   collection,
   addDoc,
@@ -8,30 +8,36 @@ import {
   getDocs,
   query,
   where,
+  limit,
   onSnapshot,
   serverTimestamp,
   updateDoc,
   deleteDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { AssignmentItem, AssignmentSubmissionMode, DocumentItem, NoticeItem } from '../data/portalData';
+import {
+  createSharedSubscription,
+  invalidateSharedChannels,
+  waitForFirebaseAuthReady,
+} from './firestoreSharedCache';
+import { isSnapshotFromCache, recordListenerStart } from './clientFirestoreMetrics';
+import { AssignmentItem, AssignmentSubmissionMode, DocumentItem } from '../data/portalData';
 import { ClassStudentItem } from '../data/classRosterData';
-import { uploadToCloudinary, fileToDataUrl } from './cloudinary';
+import { uploadToCloudinary } from './cloudinary';
 import { isScopedContentMatch } from './multiSubjectTeachingPolicy';
 import {
+  buildKarachiDeadlineIso,
   buildPhysicalFinalizationRecords,
   buildPhysicalSubmissionDocId,
   resolveAssignmentSubmissionMode,
   validatePhysicalMarkInput,
 } from './assignmentSubmissionPolicy';
-import type { TeacherAudienceMode } from '../data/adminData';
-import { resolveTeacherAudienceRoles, summarizeAudienceTargets } from './announcementPolicy';
 import { triggerUnifiedNotificationBroadcast } from './pwaNotificationService';
 import {
-  formatAnnouncementMinimalPayload,
   formatAssignmentMinimalPayload,
   formatMarksMinimalPayload,
 } from './notificationPolicy';
+import { bumpSectionContentSync } from './sectionContentSyncService';
 
 export interface ScopedSubjectSubscriptionTarget {
   id?: string;
@@ -103,101 +109,146 @@ export function subscribeToTeacherAssignments(
     typeof subjectIdentifier === 'object' ? Boolean(subjectIdentifier.hasMultipleSectionsForSameSubject) : false;
   const isAll = targetId === 'all';
 
-  if (!db) {
+  if (!db || isAll || !targetId) {
     onUpdate([]);
     return () => {};
   }
 
   try {
-    const asgCol = collection(db, 'assignments');
-    const unsubscribe = onSnapshot(
-      asgCol,
-      (snapshot) => {
-        const list: AssignmentItem[] = [];
-        snapshot.forEach((d) => {
-          if (d.exists()) {
-            const data = d.data();
-            const matches = isAll
-              ? true
-              : isScopedContentMatch(
-                  {
-                    subjectId: data.subjectId || data.subject,
-                    subjectName: data.subjectName || data.subject,
-                    subjectCode: data.subjectCode,
-                    assignmentId: data.assignmentId,
-                    classId: data.classId,
-                    className: data.className,
-                    sectionId: data.sectionId,
-                    sectionName: data.sectionName,
-                    targetClass: data.targetClass || data.assignedClass,
-                  },
-                  {
-                    subjectId: targetId,
-                    subjectName: targetName,
-                    subjectCode: targetCode,
-                    assignmentId: targetAssignmentId,
-                    classId: targetClassId,
-                    className: targetClassName,
-                    sectionId: targetSectionId,
-                    sectionName: targetSectionName,
-                    assignedClass: targetClass,
-                  },
-                  multiSection
-                );
+    const channelKey = `assignments:subject:${targetId}`;
+    const metricLabel = 'assignments_by_subject';
 
-            if (matches) {
-              list.push({
-                id: d.id,
-                title: data.title || 'Subject Assignment',
-                subjectName: data.subjectName || data.subject || targetName || targetId || 'Subject Assignment',
-                subjectId: data.subjectId || targetId || 's-assigned',
-                subjectCode: data.subjectCode || undefined,
-                assignmentId: data.assignmentId || undefined,
-                classId: data.classId || undefined,
-                className: data.className || undefined,
-                sectionId: data.sectionId || undefined,
-                sectionName: data.sectionName || undefined,
-                teacher: data.authorName || data.teacher || 'Subject Instructor',
-                teacherEmail: data.authorEmail || data.teacherEmail || undefined,
-                teacherUid: data.teacherUid || undefined,
-                targetClass: data.targetClass || data.assignedClass || undefined,
-                questionPreview: data.description || data.questionPreview || 'Course assignment',
-                fullInstructions: data.description || data.fullInstructions || '',
-                dueDate: data.dueDate || 'No Due Date',
-                dueTime: data.dueTime || '11:59 PM',
-                deadlineAt: data.deadlineAt || undefined,
-                status: data.status || 'active',
-                submittedCount: data.submittedCount || 0,
-                totalStudents: data.totalStudents || 45,
-                description: data.description || '',
-                totalMarks: data.totalMarks || 10,
-                allowLate: data.allowLate !== undefined ? !!data.allowLate : false,
-                submissionMode: resolveAssignmentSubmissionMode(data),
-                allowOnlineSubmission: resolveAssignmentSubmissionMode(data) === 'online',
-                physicalInstructions: data.physicalInstructions || undefined,
-                resultsFinalized: Boolean(data.resultsFinalized),
-                resultsFinalizedAt: data.resultsFinalizedAt || undefined,
-                resultsFinalizedBy: data.resultsFinalizedBy || undefined,
-                resultsFinalizedByUid: data.resultsFinalizedByUid || undefined,
-                attachedFileName: data.attachedFileName || data.attachmentName || undefined,
-                attachedFileUrl: data.attachedFileUrl || data.attachmentUrl || undefined,
-                attachedFileSize: data.attachedFileSize || data.attachmentSize || undefined,
-                voiceInstructionUrl: data.voiceInstructionUrl || undefined,
-                voiceInstructionDuration: data.voiceInstructionDuration || undefined,
-                voiceInstructionDurationFormatted: data.voiceInstructionDurationFormatted || undefined,
-                createdDate: data.createdDate || 'Recent',
-              });
-            }
-          }
+    return createSharedSubscription<Array<{ id: string; data: Record<string, any> }>>(
+      channelKey,
+      (emit) => {
+        const tracker = recordListenerStart({
+          collection: 'assignments',
+          label: metricLabel,
+          source: 'teacherService.subscribeToTeacherAssignments',
         });
+        const asgCol = collection(db, 'assignments');
+        const scopedQuery = query(asgCol, where('subjectId', '==', targetId), limit(100));
+
+        const unsub = onSnapshot(
+          scopedQuery,
+          (snapshot) => {
+            tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+            const raw: Array<{ id: string; data: Record<string, any> }> = [];
+            snapshot.forEach((d) => {
+              if (d.exists()) raw.push({ id: d.id, data: d.data() });
+            });
+            emit(raw);
+          },
+          (error) => {
+            console.info('[Teacher Service] Assignments listener notice:', error.message);
+            emit([]);
+          }
+        );
+        return () => {
+          unsub();
+          tracker.recordEnd();
+        };
+      },
+      (rawDocs) => {
+        const list: AssignmentItem[] = [];
+        for (const { id, data } of rawDocs) {
+          const matches = isAll
+            ? true
+            : isScopedContentMatch(
+                {
+                  subjectId: data.subjectId || data.subject,
+                  subjectName: data.subjectName || data.subject,
+                  subjectCode: data.subjectCode,
+                  assignmentId: data.assignmentId,
+                  classId: data.classId,
+                  className: data.className,
+                  sectionId: data.sectionId,
+                  sectionName: data.sectionName,
+                  targetClass: data.targetClass || data.assignedClass,
+                },
+                {
+                  subjectId: targetId,
+                  subjectName: targetName,
+                  subjectCode: targetCode,
+                  assignmentId: targetAssignmentId,
+                  classId: targetClassId,
+                  className: targetClassName,
+                  sectionId: targetSectionId,
+                  sectionName: targetSectionName,
+                  assignedClass: targetClass,
+                },
+                multiSection
+              );
+
+          if (matches) {
+            list.push({
+              id,
+              title: data.title || 'Subject Assignment',
+              subjectName: data.subjectName || data.subject || targetName || targetId || 'Subject Assignment',
+              subjectId: data.subjectId || targetId || 's-assigned',
+              subjectCode: data.subjectCode || undefined,
+              assignmentId: data.assignmentId || undefined,
+              classId: data.classId || undefined,
+              className: data.className || undefined,
+              sectionId: data.sectionId || undefined,
+              sectionName: data.sectionName || undefined,
+              teacher: data.authorName || data.teacher || 'Subject Instructor',
+              teacherEmail: data.authorEmail || data.teacherEmail || undefined,
+              teacherUid: data.teacherUid || undefined,
+              targetClass: data.targetClass || data.assignedClass || undefined,
+              questionPreview: data.description || data.questionPreview || 'Course assignment',
+              fullInstructions: data.description || data.fullInstructions || '',
+              dueDate: data.dueDate || 'No Due Date',
+              dueTime: data.dueTime || '11:59 PM',
+              deadlineAt: data.deadlineAt || undefined,
+              status: data.status || 'active',
+              submittedCount: data.submittedCount || 0,
+              totalStudents: data.totalStudents || 45,
+              description: data.description || '',
+              totalMarks: data.totalMarks || 10,
+              allowLate: data.allowLate !== undefined ? !!data.allowLate : false,
+              submissionMode: resolveAssignmentSubmissionMode(data),
+              allowOnlineSubmission: resolveAssignmentSubmissionMode(data) === 'online',
+              physicalInstructions: data.physicalInstructions || undefined,
+              resultsFinalized: Boolean(data.resultsFinalized),
+              resultsFinalizedAt: data.resultsFinalizedAt || undefined,
+              resultsFinalizedBy: data.resultsFinalizedBy || undefined,
+              resultsFinalizedByUid: data.resultsFinalizedByUid || undefined,
+              attachedFileName: data.attachedFileName || data.attachmentName || undefined,
+              attachedFileUrl: data.attachedFileUrl || data.attachmentUrl || undefined,
+              attachedFileSize: data.attachedFileSize || data.attachmentSize || undefined,
+              voiceInstructionUrl: data.voiceInstructionUrl || undefined,
+              voiceInstructionDuration: data.voiceInstructionDuration || undefined,
+              voiceInstructionDurationFormatted: data.voiceInstructionDurationFormatted || undefined,
+              createdDate: data.createdDate || 'Recent',
+            });
+          }
+        }
         onUpdate(list);
       },
-      (error) => {
-        console.info('[Teacher Service] Assignments listener notice:', error.message);
-        onUpdate([]);
+      {
+        mode: 'cached_ttl',
+        fetchOnceTtlMs: 12 * 60 * 1000,
+        gracePeriodMs: 90_000,
+        userScoped: true,
+        fetchOnce: async () => {
+          await waitForFirebaseAuthReady(auth);
+          const asgCol = collection(db, 'assignments');
+          const scopedQuery = query(asgCol, where('subjectId', '==', targetId), limit(100));
+          const snapshot = await getDocs(scopedQuery);
+          const raw: Array<{ id: string; data: Record<string, any> }> = [];
+          snapshot.forEach((d) => {
+            if (d.exists()) raw.push({ id: d.id, data: d.data() });
+          });
+          return raw;
+        },
+        metrics: {
+          collection: 'assignments',
+          label: metricLabel,
+          source: 'teacherService.subscribeToTeacherAssignments',
+        },
       }
     );
-    return unsubscribe;
   } catch (err) {
     console.info('[Teacher Service] Assignments subscription notice:', err);
     onUpdate([]);
@@ -206,77 +257,180 @@ export function subscribeToTeacherAssignments(
 }
 
 /**
- * Subscribes to student submissions for a specific assignment
+ * Subscribes to student submissions for a specific assignment (query-scoped & bounded).
  */
 export function subscribeToAssignmentSubmissions(
   assignmentId: string,
-  onUpdate: (submissions: TeacherSubmissionItem[]) => void
+  onUpdate: (submissions: TeacherSubmissionItem[]) => void,
+  subjectId?: string
 ): () => void {
-  if (!db) {
+  const cleanAssignmentId = String(assignmentId || '').trim();
+  const cleanSubjectId = String(subjectId || '').trim();
+  if (!db || !cleanAssignmentId || cleanAssignmentId === 'all') {
     onUpdate([]);
     return () => {};
   }
 
   try {
-    const subCol = collection(db, 'submissions');
-    const unsubscribe = onSnapshot(
-      subCol,
-      (snapshot) => {
-        const list: TeacherSubmissionItem[] = [];
-        snapshot.forEach((d) => {
-          if (d.exists()) {
-            const data = d.data();
-            if (data.assignmentId === assignmentId || assignmentId === 'all') {
-              list.push({
-                id: d.id,
-                assignmentId: data.assignmentId,
-                subjectId: data.subjectId || undefined,
-                subjectName: data.subjectName || undefined,
-                studentId: data.studentId || 'st-unknown',
-                studentUid: data.uid || data.studentUid || undefined,
-                studentName: data.studentName || 'Enrolled Student',
-                studentEmail: data.studentEmail || undefined,
-                submittedContent: data.submittedContent || data.submittedText || '',
-                submittedFileName: data.submittedFileName || data.fileName || '',
-                fileUrl: data.fileUrl || undefined,
-                isLate: !!data.isLate,
-                timestamp: data.timestamp?.toDate
-                  ? data.timestamp.toDate().toLocaleString()
-                  : data.submittedAt || 'Recent',
-                submittedAt: data.submittedAt || 'Recently',
-                grade: data.grade !== undefined ? data.grade : undefined,
-                maxMarks: data.maxMarks || 10,
-                feedback: data.feedback || '',
-                gradedAt: data.gradedAt || undefined,
-                gradedBy: data.gradedBy || undefined,
-                submissionType: data.submissionType === 'physical' ? 'physical' : 'online',
-                submittedPhysically: Boolean(data.submittedPhysically),
-                autoZeroed: Boolean(data.autoZeroed),
-                publishedToStudent: data.publishedToStudent !== undefined ? Boolean(data.publishedToStudent) : undefined,
-                status:
-                  data.status === 'not_submitted_zero'
-                    ? 'not_submitted_zero'
-                    : data.grade !== undefined
-                    ? 'graded'
-                    : 'submitted',
-              });
-            }
+    const channelKey = cleanSubjectId
+      ? `submissions:assignment:${cleanAssignmentId}:subject:${cleanSubjectId}`
+      : `submissions:assignment:${cleanAssignmentId}`;
+    const metricLabel = cleanSubjectId
+      ? 'submissions_by_assignment_and_subject'
+      : 'submissions_by_assignment';
+
+    return createSharedSubscription<TeacherSubmissionItem[]>(
+      channelKey,
+      (emit) => {
+        const tracker = recordListenerStart({
+          collection: 'submissions',
+          label: metricLabel,
+          source: 'teacherService.subscribeToAssignmentSubmissions',
+        });
+        const subCol = collection(db, 'submissions');
+        const q = cleanSubjectId
+          ? query(
+              subCol,
+              where('assignmentId', '==', cleanAssignmentId),
+              where('subjectId', '==', cleanSubjectId),
+              limit(200)
+            )
+          : query(subCol, where('assignmentId', '==', cleanAssignmentId), limit(200));
+
+        const unsub = onSnapshot(
+          q,
+          (snapshot) => {
+            tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+            const list: TeacherSubmissionItem[] = [];
+            snapshot.forEach((d) => {
+              if (d.exists()) {
+                const data = d.data();
+                if (data.assignmentId === cleanAssignmentId) {
+                  list.push({
+                    id: d.id,
+                    assignmentId: data.assignmentId,
+                    subjectId: data.subjectId || undefined,
+                    subjectName: data.subjectName || undefined,
+                    studentId: data.studentId || 'st-unknown',
+                    studentUid: data.uid || data.studentUid || undefined,
+                    studentName: data.studentName || 'Enrolled Student',
+                    studentEmail: data.studentEmail || undefined,
+                    submittedContent: data.submittedContent || data.submittedText || '',
+                    submittedFileName: data.submittedFileName || data.fileName || '',
+                    fileUrl: data.fileUrl || undefined,
+                    isLate: !!data.isLate,
+                    timestamp: data.timestamp?.toDate
+                      ? data.timestamp.toDate().toLocaleString()
+                      : data.submittedAt || 'Recent',
+                    submittedAt: data.submittedAt || 'Recently',
+                    grade: data.grade !== undefined ? data.grade : undefined,
+                    maxMarks: data.maxMarks || 10,
+                    feedback: data.feedback || '',
+                    gradedAt: data.gradedAt || undefined,
+                    gradedBy: data.gradedBy || undefined,
+                    submissionType: data.submissionType === 'physical' ? 'physical' : 'online',
+                    submittedPhysically: Boolean(data.submittedPhysically),
+                    autoZeroed: Boolean(data.autoZeroed),
+                    publishedToStudent: data.publishedToStudent !== undefined ? Boolean(data.publishedToStudent) : undefined,
+                    status:
+                      data.status === 'not_submitted_zero'
+                        ? 'not_submitted_zero'
+                        : data.grade !== undefined
+                        ? 'graded'
+                        : 'submitted',
+                  });
+                }
+              }
+            });
+            // Sort submissions newest first
+            list.sort((a, b) => {
+              const timeA = new Date(a.submittedAt || a.timestamp || 0).getTime();
+              const timeB = new Date(b.submittedAt || b.timestamp || 0).getTime();
+              return timeB - timeA;
+            });
+            emit(list);
+          },
+          (error) => {
+            console.info('[Teacher Service] Submissions listener notice:', error.message);
+            emit([]);
           }
-        });
-        // Sort submissions newest first
-        list.sort((a, b) => {
-          const timeA = new Date(a.submittedAt || a.timestamp || 0).getTime();
-          const timeB = new Date(b.submittedAt || b.timestamp || 0).getTime();
-          return timeB - timeA;
-        });
-        onUpdate(list);
+        );
+        return () => {
+          unsub();
+          tracker.recordEnd();
+        };
       },
-      (error) => {
-        console.info('[Teacher Service] Submissions listener notice:', error.message);
-        onUpdate([]);
+      onUpdate,
+      {
+        userScoped: true,
+        pauseOnHidden: true,
+        fetchOnce: async () => {
+          await waitForFirebaseAuthReady(auth);
+          const subCol = collection(db, 'submissions');
+          const qSub = cleanSubjectId
+            ? query(
+                subCol,
+                where('assignmentId', '==', cleanAssignmentId),
+                where('subjectId', '==', cleanSubjectId),
+                limit(200)
+              )
+            : query(subCol, where('assignmentId', '==', cleanAssignmentId), limit(200));
+          const snapshot = await getDocs(qSub);
+          const list: TeacherSubmissionItem[] = [];
+          snapshot.forEach((d) => {
+            if (d.exists()) {
+              const data = d.data();
+              if (data.assignmentId === cleanAssignmentId) {
+                list.push({
+                  id: d.id,
+                  assignmentId: data.assignmentId,
+                  subjectId: data.subjectId || undefined,
+                  subjectName: data.subjectName || undefined,
+                  studentId: data.studentId || 'st-unknown',
+                  studentUid: data.uid || data.studentUid || undefined,
+                  studentName: data.studentName || 'Enrolled Student',
+                  studentEmail: data.studentEmail || undefined,
+                  submittedContent: data.submittedContent || data.submittedText || '',
+                  submittedFileName: data.submittedFileName || data.fileName || '',
+                  fileUrl: data.fileUrl || undefined,
+                  isLate: !!data.isLate,
+                  timestamp: data.timestamp?.toDate
+                    ? data.timestamp.toDate().toLocaleString()
+                    : data.submittedAt || 'Recent',
+                  submittedAt: data.submittedAt || 'Recently',
+                  grade: data.grade !== undefined ? data.grade : undefined,
+                  maxMarks: data.maxMarks || 10,
+                  feedback: data.feedback || '',
+                  gradedAt: data.gradedAt || undefined,
+                  gradedBy: data.gradedBy || undefined,
+                  submissionType: data.submissionType === 'physical' ? 'physical' : 'online',
+                  submittedPhysically: Boolean(data.submittedPhysically),
+                  autoZeroed: Boolean(data.autoZeroed),
+                  publishedToStudent: data.publishedToStudent !== undefined ? Boolean(data.publishedToStudent) : undefined,
+                  status:
+                    data.status === 'not_submitted_zero'
+                      ? 'not_submitted_zero'
+                      : data.grade !== undefined
+                      ? 'graded'
+                      : 'submitted',
+                });
+              }
+            }
+          });
+          list.sort((a, b) => {
+            const timeA = new Date(a.submittedAt || a.timestamp || 0).getTime();
+            const timeB = new Date(b.submittedAt || b.timestamp || 0).getTime();
+            return timeB - timeA;
+          });
+          return list;
+        },
+        metrics: {
+          collection: 'submissions',
+          label: metricLabel,
+          source: 'teacherService.subscribeToAssignmentSubmissions',
+        },
       }
     );
-    return unsubscribe;
   } catch (err) {
     console.info('[Teacher Service] Submissions subscription notice:', err);
     onUpdate([]);
@@ -317,6 +471,10 @@ export async function createTeacherAssignment(payload: {
   teacherName: string;
   teacherUid?: string;
   targetClass?: string;
+}, options?: {
+  uploadFileFn?: typeof uploadToCloudinary;
+  addDocFn?: (colName: string, data: Record<string, any>) => Promise<{ id: string }>;
+  triggerNotificationFn?: typeof triggerUnifiedNotificationBroadcast;
 }): Promise<{ success: boolean; id?: string; error?: string }> {
   let attachedFileUrl = payload.attachedFileUrl || '';
   let attachedFileName = payload.attachedFileName || '';
@@ -327,13 +485,18 @@ export async function createTeacherAssignment(payload: {
     const sizeKb = Math.round(payload.attachedFile.size / 1024);
     attachedFileSize = sizeKb > 1024 ? `${(sizeKb / 1024).toFixed(1)} MB` : `${sizeKb} KB`;
     try {
-      const uploadRes = await uploadToCloudinary(payload.attachedFile, 'awkum_classhub/assignments');
-      attachedFileUrl = uploadRes.secureUrl || uploadRes.url;
-    } catch (e) {
-      console.info('[Teacher Service] File upload notice:', e);
-      try {
-        attachedFileUrl = await fileToDataUrl(payload.attachedFile);
-      } catch (err) {}
+      const uploadFn = options?.uploadFileFn || uploadToCloudinary;
+      const uploadRes = await uploadFn(payload.attachedFile, 'awkum_classhub/assignments');
+      const resolvedUrl = uploadRes?.secureUrl || uploadRes?.url || '';
+      if (!resolvedUrl) {
+        throw new Error('File storage did not return a download URL.');
+      }
+      attachedFileUrl = resolvedUrl;
+    } catch (e: any) {
+      return {
+        success: false,
+        error: e?.message || 'Failed to upload attachment file to storage. Please try again.',
+      };
     }
   }
 
@@ -343,18 +506,10 @@ export async function createTeacherAssignment(payload: {
     year: 'numeric',
   });
 
-  // Calculate canonical deadlineAt timestamp if not provided
+  // Calculate canonical Asia/Karachi deadlineAt timestamp if not provided
   let computedDeadlineAt = payload.deadlineAt;
   if (!computedDeadlineAt && payload.dueDate) {
-    try {
-      const timeStr = payload.dueTime || '23:59';
-      const parsedDate = new Date(`${payload.dueDate}T${timeStr.includes(':') ? timeStr : '23:59:00'}`);
-      if (!isNaN(parsedDate.getTime())) {
-        computedDeadlineAt = parsedDate.toISOString();
-      }
-    } catch {
-      // fallback
-    }
+    computedDeadlineAt = buildKarachiDeadlineIso(payload.dueDate, payload.dueTime);
   }
 
   const cleanTargetClass =
@@ -367,6 +522,11 @@ export async function createTeacherAssignment(payload: {
       ? 'physical'
       : 'online';
   const allowOnline = resolvedMode === 'online';
+
+  const normalizedTotalMarks =
+    Number.isFinite(Number(payload.totalMarks)) && Number(payload.totalMarks) > 0
+      ? Math.round(Number(payload.totalMarks) * 100) / 100
+      : 10;
 
   const assignmentDoc = stripUndefinedFields({
     subjectId: payload.subjectId,
@@ -383,7 +543,7 @@ export async function createTeacherAssignment(payload: {
     dueDate: payload.dueDate,
     dueTime: payload.dueTime || '11:59 PM',
     deadlineAt: computedDeadlineAt || null,
-    totalMarks: Number(payload.totalMarks) || 10,
+    totalMarks: normalizedTotalMarks,
     allowLate: allowOnline ? !!payload.allowLate : false,
     submissionMode: resolvedMode,
     allowOnlineSubmission: allowOnline,
@@ -411,9 +571,11 @@ export async function createTeacherAssignment(payload: {
     timestamp: serverTimestamp(),
   });
 
-  if (db) {
+  if (options?.addDocFn || db) {
     try {
-      const docRef = await addDoc(collection(db, 'assignments'), assignmentDoc);
+      const docRef = options?.addDocFn
+        ? await options.addDocFn('assignments', assignmentDoc)
+        : await addDoc(collection(db!, 'assignments'), assignmentDoc);
       const asgNotif = formatAssignmentMinimalPayload({
         title: payload.title.trim(),
         subjectName: payload.subjectName,
@@ -421,7 +583,8 @@ export async function createTeacherAssignment(payload: {
         dueDate: payload.dueDate,
         allowOnlineSubmission: allowOnline,
       });
-      triggerUnifiedNotificationBroadcast({
+      const notifyFn = options?.triggerNotificationFn || triggerUnifiedNotificationBroadcast;
+      notifyFn({
         category: 'assignments',
         eventType: 'assignment_published',
         title: asgNotif.title,
@@ -437,13 +600,20 @@ export async function createTeacherAssignment(payload: {
         subjectCode: payload.subjectCode || null,
         actionTab: 'assignments',
       }).catch(() => {});
+      void bumpSectionContentSync({
+        sectionId: payload.sectionId || null,
+        classId: payload.classId || null,
+        assignedClass: cleanTargetClass,
+        channels: ['assignments'],
+      });
+      refreshTeacherAssignmentsCache(payload.subjectId);
       return { success: true, id: docRef.id };
     } catch (err: any) {
       return { success: false, error: err?.message || 'Failed to save assignment to database.' };
     }
   }
 
-  return { success: true, id: `asg-${Date.now()}` };
+  return { success: false, error: 'Database connection is unavailable.' };
 }
 
 /**
@@ -451,7 +621,8 @@ export async function createTeacherAssignment(payload: {
  */
 export async function toggleTeacherAssignmentStatus(
   assignmentId: string,
-  newStatus: 'active' | 'closed'
+  newStatus: 'active' | 'closed',
+  scope?: { sectionId?: string | null; classId?: string | null; targetClass?: string | null }
 ): Promise<{ success: boolean; error?: string }> {
   if (db && assignmentId) {
     try {
@@ -460,6 +631,13 @@ export async function toggleTeacherAssignmentStatus(
         status: newStatus,
         updatedAt: serverTimestamp(),
       });
+      void bumpSectionContentSync({
+        sectionId: scope?.sectionId,
+        classId: scope?.classId,
+        assignedClass: scope?.targetClass,
+        channels: ['assignments'],
+      });
+      refreshTeacherAssignmentsCache();
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err?.message || 'Failed to update assignment status.' };
@@ -472,12 +650,20 @@ export async function toggleTeacherAssignmentStatus(
  * Permanently deletes an assignment from Firestore
  */
 export async function deleteTeacherAssignment(
-  assignmentId: string
+  assignmentId: string,
+  scope?: { sectionId?: string | null; classId?: string | null; targetClass?: string | null }
 ): Promise<{ success: boolean; error?: string }> {
   if (db && assignmentId) {
     try {
       const docRef = doc(db, 'assignments', assignmentId);
       await deleteDoc(docRef);
+      void bumpSectionContentSync({
+        sectionId: scope?.sectionId,
+        classId: scope?.classId,
+        assignedClass: scope?.targetClass,
+        channels: ['assignments'],
+      });
+      refreshTeacherAssignmentsCache();
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err?.message || 'Failed to delete assignment.' };
@@ -492,6 +678,10 @@ export async function deleteTeacherAssignment(
  */
 export async function updateAssignmentSubmissionMode(payload: {
   assignmentId: string;
+  subjectId?: string;
+  sectionId?: string | null;
+  classId?: string | null;
+  targetClass?: string | null;
   targetMode: AssignmentSubmissionMode;
   physicalInstructions?: string;
 }): Promise<{ success: boolean; error?: string }> {
@@ -501,8 +691,15 @@ export async function updateAssignmentSubmissionMode(payload: {
 
   try {
     // Verify live Firestore submissions to prevent race-condition mode switching after an online submission arrives
+    const cleanSubjId = String(payload.subjectId || '').trim();
     const existingSnap = await getDocs(
-      query(collection(db, 'submissions'), where('assignmentId', '==', payload.assignmentId))
+      cleanSubjId
+        ? query(
+            collection(db, 'submissions'),
+            where('assignmentId', '==', payload.assignmentId),
+            where('subjectId', '==', cleanSubjId)
+          )
+        : query(collection(db, 'submissions'), where('assignmentId', '==', payload.assignmentId))
     );
     let onlineCount = 0;
     existingSnap.forEach((d) => {
@@ -533,6 +730,13 @@ export async function updateAssignmentSubmissionMode(payload: {
         updatedAt: serverTimestamp(),
       })
     );
+    void bumpSectionContentSync({
+      sectionId: payload.sectionId,
+      classId: payload.classId,
+      assignedClass: payload.targetClass,
+      channels: ['assignments'],
+    });
+    refreshTeacherAssignmentsCache(payload.subjectId);
     return { success: true };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Failed to update assignment submission mode.' };
@@ -662,6 +866,14 @@ export async function savePhysicalAssignmentDraftMarks(payload: {
         batch.set(doc(db, 'submissions', item.docId), item.data, { merge: true });
       }
       await batch.commit();
+    }
+    if (isAlreadyFinalized) {
+      void bumpSectionContentSync({
+        sectionId: (payload.assignment as any).sectionId || null,
+        classId: (payload.assignment as any).classId || null,
+        assignedClass: payload.assignment.targetClass || null,
+        channels: ['assignments'],
+      });
     }
     return { success: true, savedCount: entriesToWrite.length };
   } catch (err: any) {
@@ -818,6 +1030,14 @@ export async function finalizePhysicalAssignmentResults(payload: {
       actionTab: 'assignments',
     }).catch(() => {});
 
+    void bumpSectionContentSync({
+      sectionId: payload.assignment.sectionId || null,
+      classId: payload.assignment.classId || null,
+      assignedClass: payload.assignment.targetClass || null,
+      channels: ['assignments'],
+    });
+    refreshTeacherAssignmentsCache(payload.assignment.subjectId);
+
     return {
       success: true,
       markedCount: built.markedCount,
@@ -933,60 +1153,96 @@ export function subscribeToStudentSubmissions(
       };
     };
 
-    const unsubscribers: Array<() => void> = [];
-    const perQueryBuckets = new Map<string, Map<string, TeacherSubmissionItem>>();
-    const emitMerged = () => {
-      mergedById.clear();
-      perQueryBuckets.forEach((bucket) => {
-        bucket.forEach((item, id) => mergedById.set(id, item));
-      });
-      onUpdate(Array.from(mergedById.values()));
-    };
-
-    const attachScopedQuery = (bucketKey: string, q: ReturnType<typeof query>) => {
-      const bucket = new Map<string, TeacherSubmissionItem>();
-      perQueryBuckets.set(bucketKey, bucket);
-      const unsub = onSnapshot(
-        q,
-        (snapshot) => {
-          bucket.clear();
-          snapshot.forEach((d) => {
-            const mapped = mapSubmissionDoc(d);
-            if (mapped) bucket.set(mapped.id, mapped);
-          });
-          emitMerged();
-        },
-        (error) => {
-          console.info(`[Teacher Service] Student submissions (${bucketKey}) notice:`, error.message);
-        }
-      );
-      unsubscribers.push(unsub);
-    };
-
-    if (primaryUid) {
-      attachScopedQuery('uid', query(subCol, where('uid', '==', primaryUid)));
-      attachScopedQuery('studentUid', query(subCol, where('studentUid', '==', primaryUid)));
-    }
-    if (primaryEmail) {
-      attachScopedQuery('studentEmail', query(subCol, where('studentEmail', '==', primaryEmail)));
-      const lowerEmail = primaryEmail.toLowerCase();
-      if (lowerEmail !== primaryEmail) {
-        attachScopedQuery('studentEmailLower', query(subCol, where('studentEmail', '==', lowerEmail)));
-      }
-    }
-
-    if (unsubscribers.length === 0) {
+    const scopeKey = primaryUid || primaryEmail.toLowerCase();
+    if (!scopeKey) {
       onUpdate([]);
       return () => {};
     }
 
-    return () => {
-      unsubscribers.forEach((unsub) => {
-        try {
-          unsub();
-        } catch {}
-      });
-    };
+    return createSharedSubscription<TeacherSubmissionItem[]>(
+      `studentSubmissions:${scopeKey}`,
+      (emit) => {
+        const unsubscribers: Array<() => void> = [];
+        const perQueryBuckets = new Map<string, Map<string, TeacherSubmissionItem>>();
+        const emitMerged = () => {
+          mergedById.clear();
+          perQueryBuckets.forEach((bucket) => {
+            bucket.forEach((item, id) => mergedById.set(id, item));
+          });
+          emit(Array.from(mergedById.values()));
+        };
+
+        const attachScopedQuery = (bucketKey: string, q: ReturnType<typeof query>) => {
+          const bucket = new Map<string, TeacherSubmissionItem>();
+          perQueryBuckets.set(bucketKey, bucket);
+          const tracker = recordListenerStart({
+            collection: 'submissions',
+            label: `student_submissions_${bucketKey}`,
+            source: 'teacherService.subscribeToStudentSubmissions',
+          });
+          const unsub = onSnapshot(
+            q,
+            (snapshot) => {
+              tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+              bucket.clear();
+              snapshot.forEach((d) => {
+                const mapped = mapSubmissionDoc(d);
+                if (mapped) bucket.set(mapped.id, mapped);
+              });
+              emitMerged();
+            },
+            (error) => {
+              console.info(`[Teacher Service] Student submissions (${bucketKey}) notice:`, error.message);
+            }
+          );
+          unsubscribers.push(() => {
+            unsub();
+            tracker.recordEnd();
+          });
+        };
+
+        // Consolidate to 1 primary UID query (covers both online & physical submissions)
+        // and fall back to lowercase email only when canonical UID is absent.
+        if (primaryUid) {
+          attachScopedQuery('uid', query(subCol, where('uid', '==', primaryUid), limit(100)));
+        } else if (primaryEmail) {
+          attachScopedQuery(
+            'studentEmail',
+            query(subCol, where('studentEmail', '==', primaryEmail.toLowerCase()), limit(100))
+          );
+        }
+
+        return () => {
+          unsubscribers.forEach((unsub) => {
+            try {
+              unsub();
+            } catch {}
+          });
+        };
+      },
+      onUpdate,
+      {
+        userScoped: true,
+        fetchOnce: async () => {
+          await waitForFirebaseAuthReady(auth);
+          const qStudent = primaryUid
+            ? query(subCol, where('uid', '==', primaryUid), limit(100))
+            : query(subCol, where('studentEmail', '==', primaryEmail.toLowerCase()), limit(100));
+          const snapshot = await getDocs(qStudent);
+          const list: TeacherSubmissionItem[] = [];
+          snapshot.forEach((d) => {
+            const mapped = mapSubmissionDoc(d);
+            if (mapped) list.push(mapped);
+          });
+          return list;
+        },
+        metrics: {
+          collection: 'submissions',
+          label: 'student_submissions',
+          source: 'teacherService.subscribeToStudentSubmissions',
+        },
+      }
+    );
   } catch (err) {
     console.info('[Teacher Service] Student submissions subscription error:', err);
     onUpdate([]);
@@ -1012,11 +1268,17 @@ export async function saveStudentGrade(payload: {
       const existingSnap = await getDoc(subDocRef).catch(() => null);
       const existingSub = existingSnap?.exists() ? existingSnap.data() : null;
       const targetStudentUid = String(existingSub?.uid || existingSub?.studentUid || '').trim();
+      const asgSnap = payload.assignmentId
+        ? await getDoc(doc(db, 'assignments', payload.assignmentId)).catch(() => null)
+        : null;
+      const asgData = asgSnap?.exists() ? asgSnap.data() : null;
 
       await setDoc(
         subDocRef,
-        {
+        stripUndefinedFields({
           assignmentId: payload.assignmentId,
+          subjectId: existingSub?.subjectId || asgData?.subjectId || undefined,
+          subjectName: existingSub?.subjectName || asgData?.subjectName || undefined,
           grade: Number(payload.grade),
           maxMarks: Number(payload.maxMarks),
           feedback: payload.feedback,
@@ -1024,13 +1286,19 @@ export async function saveStudentGrade(payload: {
           gradedBy: payload.teacherName,
           status: 'graded',
           updatedAt: serverTimestamp(),
-        },
+        }),
         { merge: true }
       );
+      void bumpSectionContentSync({
+        sectionId: asgData?.sectionId || existingSub?.sectionId || null,
+        classId: asgData?.classId || existingSub?.classId || null,
+        assignedClass: asgData?.targetClass || asgData?.assignedClass || null,
+        channels: ['assignments'],
+      });
       if (targetStudentUid) {
         const gradeNotif = formatMarksMinimalPayload({
-          title: String(existingSub?.assignmentTitle || 'Assignment Graded'),
-          subjectName: String(existingSub?.subjectName || 'Coursework'),
+          title: String(existingSub?.assignmentTitle || asgData?.title || 'Assignment Graded'),
+          subjectName: String(existingSub?.subjectName || asgData?.subjectName || 'Coursework'),
           scoreText: `${payload.grade} / ${payload.maxMarks}`,
         });
         triggerUnifiedNotificationBroadcast({
@@ -1041,8 +1309,8 @@ export async function saveStudentGrade(payload: {
           url: gradeNotif.url,
           eventId: `grade_${payload.submissionId}_${Date.now()}`,
           recipientUids: [targetStudentUid],
-          subjectId: existingSub?.subjectId || null,
-          subjectName: existingSub?.subjectName || null,
+          subjectId: existingSub?.subjectId || asgData?.subjectId || null,
+          subjectName: existingSub?.subjectName || asgData?.subjectName || null,
           actionTab: 'assignments',
         }).catch(() => {});
       }
@@ -1074,29 +1342,38 @@ export async function uploadTeacherDocument(payload: {
   teacherEmail: string;
   teacherName: string;
   targetClass?: string;
+}, options?: {
+  uploadFileFn?: typeof uploadToCloudinary;
+  addDocFn?: (colName: string, data: Record<string, any>) => Promise<{ id: string }>;
+  triggerNotificationFn?: typeof triggerUnifiedNotificationBroadcast;
 }): Promise<{ success: boolean; id?: string; error?: string }> {
   let fileUrl = '';
+  let uploadedFormat = '';
+  let uploadedMimeType = '';
   try {
-    const uploadRes = await uploadToCloudinary(payload.file, 'awkum_classhub/documents');
-    fileUrl = uploadRes.secureUrl || uploadRes.url;
-  } catch (e) {
-    console.info('[Teacher Service] File upload notice:', e);
-    try {
-      fileUrl = await fileToDataUrl(payload.file);
-    } catch (err) {}
+    const uploadFn = options?.uploadFileFn || uploadToCloudinary;
+    const uploadRes = await uploadFn(payload.file, 'awkum_classhub/documents');
+    fileUrl = uploadRes?.secureUrl || uploadRes?.url || '';
+    uploadedFormat = String(uploadRes?.format || '').trim().toLowerCase();
+    uploadedMimeType = String((uploadRes as any)?.mimeType || payload.file.type || '').trim().toLowerCase();
+    if (!fileUrl) {
+      throw new Error('File storage did not return a download URL.');
+    }
+  } catch (e: any) {
+    return {
+      success: false,
+      error: e?.message || 'Failed to upload document to storage. Please try again.',
+    };
   }
 
-  const ext = payload.file.name.split('.').pop()?.toLowerCase() || '';
-  const fileType = ['pdf', 'ppt', 'pptx', 'doc', 'docx'].includes(ext)
-    ? ext.startsWith('ppt')
-      ? 'ppt'
-      : ext.startsWith('pdf')
-      ? 'pdf'
-      : 'doc'
-    : 'pdf';
+  const rawNameExt = payload.file.name.includes('.')
+    ? payload.file.name.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || ''
+    : '';
+  const resolvedExt = rawNameExt || uploadedFormat || 'file';
+  const fileType = resolvedExt;
 
-  const sizeKb = Math.round(payload.file.size / 1024);
-  const fileSize = sizeKb > 1024 ? `${(sizeKb / 1024).toFixed(1)} MB` : `${sizeKb} KB`;
+  const sizeKb = Math.max(1, Math.round(payload.file.size / 1024));
+  const fileSize = sizeKb >= 1024 ? `${(sizeKb / 1024).toFixed(1)} MB` : `${sizeKb} KB`;
 
   const uploadDate = new Date().toLocaleDateString('en-US', {
     month: 'short',
@@ -1124,6 +1401,8 @@ export async function uploadTeacherDocument(payload: {
     fileName: payload.file.name,
     fileUrl,
     fileType,
+    fileExtension: resolvedExt,
+    mimeType: uploadedMimeType || payload.file.type || null,
     fileSize,
     uploadDate,
     uploadedBy: payload.teacherName,
@@ -1133,11 +1412,14 @@ export async function uploadTeacherDocument(payload: {
     timestamp: serverTimestamp(),
   });
 
-  if (db) {
+  if (options?.addDocFn || db) {
     try {
-      const docRef = await addDoc(collection(db, 'documents'), docData);
-      triggerUnifiedNotificationBroadcast({
-        category: 'announcements',
+      const docRef = options?.addDocFn
+        ? await options.addDocFn('documents', docData)
+        : await addDoc(collection(db!, 'documents'), docData);
+      const notifyFn = options?.triggerNotificationFn || triggerUnifiedNotificationBroadcast;
+      notifyFn({
+        category: 'assignments',
         eventType: 'material_uploaded',
         title: `New Material · ${payload.subjectName}`,
         body: `${payload.title.trim()} (${payload.category}) uploaded by ${payload.teacherName}`,
@@ -1152,127 +1434,20 @@ export async function uploadTeacherDocument(payload: {
         subjectCode: payload.subjectCode || null,
         actionTab: 'classes',
       }).catch(() => {});
+      void bumpSectionContentSync({
+        sectionId: payload.sectionId || null,
+        classId: payload.classId || null,
+        assignedClass: cleanTargetClass,
+        channels: ['documents'],
+      });
+      refreshTeacherDocumentsCache(payload.subjectId);
       return { success: true, id: docRef.id };
     } catch (err: any) {
       return { success: false, error: err?.message || 'Failed to persist document to Firestore.' };
     }
   }
 
-  return { success: true, id: `doc-${Date.now()}` };
-}
-
-/**
- * Publishes an official announcement for an assigned subject
- */
-export async function createTeacherNotice(payload: {
-  subjectId: string;
-  subjectName: string;
-  subjectCode?: string;
-  assignmentId?: string;
-  classId?: string;
-  className?: string;
-  sectionId?: string;
-  sectionName?: string;
-  title: string;
-  content: string;
-  urgent: boolean;
-  teacherEmail: string;
-  teacherName: string;
-  teacherUid?: string;
-  targetClass?: string;
-  audienceMode?: TeacherAudienceMode;
-}): Promise<{ success: boolean; id?: string; error?: string }> {
-  if (!payload.sectionId) {
-    return {
-      success: false,
-      error: 'Teacher notices must target an authorized class and section.',
-    };
-  }
-
-  const cleanTargetClass =
-    (payload.targetClass || '').trim() ||
-    [payload.className, payload.sectionName].filter(Boolean).join(' ').trim() ||
-    null;
-
-  // Confirmed policy: Teacher notices target students enrolled in the authorized class/section.
-  const audienceMode: TeacherAudienceMode = 'enrolled_students';
-  const audienceRoles = resolveTeacherAudienceRoles(audienceMode);
-  const nowMs = Date.now();
-
-  const noticeData = stripUndefinedFields({
-    scope: 'subject',
-    subjectId: payload.subjectId,
-    targetSubjectId: payload.subjectId,
-    subjectName: payload.subjectName,
-    targetSubjectName: payload.subjectName,
-    subjectCode: payload.subjectCode || null,
-    assignmentId: payload.assignmentId || null,
-    classId: payload.classId || null,
-    className: payload.className || null,
-    sectionId: payload.sectionId || null,
-    sectionName: payload.sectionName || null,
-    title: payload.title.trim(),
-    message: payload.content.trim(),
-    content: payload.content.trim(),
-    urgent: payload.urgent,
-    priority: payload.urgent ? 'urgent' : 'normal',
-    department: 'Department of Computer Science / SE',
-    targetClass: cleanTargetClass,
-    assignedClass: cleanTargetClass,
-    targetAudience: summarizeAudienceTargets(audienceRoles),
-    audienceRoles,
-    teacherAudienceMode: audienceMode,
-    pinPriority: 'normal',
-    date: new Date(nowMs).toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-    }),
-    createdAt: new Date(nowMs).toISOString(),
-    createdAtMs: nowMs,
-    postedBy: payload.teacherName,
-    authorName: payload.teacherName,
-    authorUid: payload.teacherUid || null,
-    authorRole: 'teacher',
-    authorEmail: payload.teacherEmail,
-    status: 'published',
-    timestamp: serverTimestamp(),
-  });
-
-  if (db) {
-    try {
-      const docRef = await addDoc(collection(db, 'announcements'), noticeData);
-      const noticeNotif = formatAnnouncementMinimalPayload({
-        authorRole: 'teacher',
-        authorName: payload.teacherName,
-        title: payload.title.trim(),
-        message: payload.content.trim(),
-      });
-      triggerUnifiedNotificationBroadcast({
-        category: 'announcements',
-        eventType: 'announcement_published',
-        title: noticeNotif.title,
-        body: noticeNotif.body,
-        url: noticeNotif.url,
-        eventId: docRef.id,
-        announcementId: docRef.id,
-        teacherAudienceMode: audienceMode,
-        audienceRoles,
-        classId: payload.classId || null,
-        sectionId: payload.sectionId || null,
-        targetClass: cleanTargetClass,
-        subjectId: payload.subjectId || null,
-        subjectName: payload.subjectName,
-        subjectCode: payload.subjectCode || null,
-        actionTab: 'home',
-      }).catch(() => {});
-      return { success: true, id: docRef.id };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Failed to save notice to Firestore.' };
-    }
-  }
-
-  return { success: true, id: `notice-${nowMs}` };
+  return { success: false, error: 'Database connection is unavailable.' };
 }
 
 /**
@@ -1295,83 +1470,130 @@ export function subscribeToTeacherDocuments(
     typeof subjectIdentifier === 'object' ? Boolean(subjectIdentifier.hasMultipleSectionsForSameSubject) : false;
   const isAll = targetId === 'all';
 
-  if (!db) {
+  if (!db || isAll || !targetId) {
     onUpdate([]);
     return () => {};
   }
 
   try {
-    const docCol = collection(db, 'documents');
-    const unsubscribe = onSnapshot(
-      docCol,
-      (snapshot) => {
-        const list: DocumentItem[] = [];
-        snapshot.forEach((d) => {
-          if (d.exists()) {
-            const data = d.data();
-            const matches = isAll
-              ? true
-              : isScopedContentMatch(
-                  {
-                    subjectId: data.subjectId || data.subject,
-                    subjectName: data.subjectName || data.subject,
-                    subjectCode: data.subjectCode,
-                    assignmentId: data.assignmentId,
-                    classId: data.classId,
-                    className: data.className,
-                    sectionId: data.sectionId,
-                    sectionName: data.sectionName,
-                    targetClass: data.targetClass || data.assignedClass,
-                  },
-                  {
-                    subjectId: targetId,
-                    subjectName: targetName,
-                    subjectCode: targetCode,
-                    assignmentId: targetAssignmentId,
-                    classId: targetClassId,
-                    className: targetClassName,
-                    sectionId: targetSectionId,
-                    sectionName: targetSectionName,
-                    assignedClass: targetClass,
-                  },
-                  multiSection
-                );
+    const channelKey = `documents:subject:${targetId}`;
+    const metricLabel = 'documents_by_subject';
 
-            if (matches) {
-              list.push({
-                id: d.id,
-                subjectId: data.subjectId || targetId,
-                subjectName: data.subjectName || data.subject || targetName || 'Course Document',
-                subjectCode: data.subjectCode || undefined,
-                assignmentId: data.assignmentId || undefined,
-                classId: data.classId || undefined,
-                className: data.className || undefined,
-                sectionId: data.sectionId || undefined,
-                sectionName: data.sectionName || undefined,
-                targetClass: data.targetClass || data.assignedClass || undefined,
-                title: data.title || 'Course Document',
-                category: data.category || 'Lectures',
-                fileType: data.fileType || 'pdf',
-                fileSize: data.fileSize || '1.0 MB',
-                uploadDate: data.uploadDate || 'Recent',
-                uploader: data.uploadedBy || data.uploader || 'Subject Faculty',
-                uploadedBy: data.uploadedBy || data.uploader || 'Subject Faculty',
-                fileName: data.fileName || data.title,
-                fileUrl: data.fileUrl || undefined,
-                description: data.description || '',
-                previewSnippet: Array.isArray(data.previewSnippet) ? data.previewSnippet : [],
-              });
-            }
-          }
+    return createSharedSubscription<Array<{ id: string; data: Record<string, any> }>>(
+      channelKey,
+      (emit) => {
+        const tracker = recordListenerStart({
+          collection: 'documents',
+          label: metricLabel,
+          source: 'teacherService.subscribeToTeacherDocuments',
         });
+        const docCol = collection(db, 'documents');
+        const scopedQuery = query(docCol, where('subjectId', '==', targetId), limit(120));
+
+        const unsub = onSnapshot(
+          scopedQuery,
+          (snapshot) => {
+            tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+            const raw: Array<{ id: string; data: Record<string, any> }> = [];
+            snapshot.forEach((d) => {
+              if (d.exists()) raw.push({ id: d.id, data: d.data() });
+            });
+            emit(raw);
+          },
+          (error) => {
+            console.info('[Teacher Service] Documents listener notice:', error.message);
+            emit([]);
+          }
+        );
+        return () => {
+          unsub();
+          tracker.recordEnd();
+        };
+      },
+      (rawDocs) => {
+        const list: DocumentItem[] = [];
+        for (const { id, data } of rawDocs) {
+          const matches = isAll
+            ? true
+            : isScopedContentMatch(
+                {
+                  subjectId: data.subjectId || data.subject,
+                  subjectName: data.subjectName || data.subject,
+                  subjectCode: data.subjectCode,
+                  assignmentId: data.assignmentId,
+                  classId: data.classId,
+                  className: data.className,
+                  sectionId: data.sectionId,
+                  sectionName: data.sectionName,
+                  targetClass: data.targetClass || data.assignedClass,
+                },
+                {
+                  subjectId: targetId,
+                  subjectName: targetName,
+                  subjectCode: targetCode,
+                  assignmentId: targetAssignmentId,
+                  classId: targetClassId,
+                  className: targetClassName,
+                  sectionId: targetSectionId,
+                  sectionName: targetSectionName,
+                  assignedClass: targetClass,
+                },
+                multiSection
+              );
+
+          if (matches) {
+            list.push({
+              id,
+              subjectId: data.subjectId || targetId,
+              subjectName: data.subjectName || data.subject || targetName || 'Course Document',
+              subjectCode: data.subjectCode || undefined,
+              assignmentId: data.assignmentId || undefined,
+              classId: data.classId || undefined,
+              className: data.className || undefined,
+              sectionId: data.sectionId || undefined,
+              sectionName: data.sectionName || undefined,
+              targetClass: data.targetClass || data.assignedClass || undefined,
+              title: data.title || 'Course Document',
+              category: data.category || 'Lectures',
+              fileType: data.fileType || 'pdf',
+              fileSize: data.fileSize || '1.0 MB',
+              uploadDate: data.uploadDate || 'Recent',
+              uploader: data.uploadedBy || data.uploader || 'Subject Faculty',
+              uploadedBy: data.uploadedBy || data.uploader || 'Subject Faculty',
+              fileName: data.fileName || data.title,
+              fileUrl: data.fileUrl || undefined,
+              fileExtension: data.fileExtension || undefined,
+              mimeType: data.mimeType || undefined,
+              description: data.description || '',
+              previewSnippet: Array.isArray(data.previewSnippet) ? data.previewSnippet : [],
+            });
+          }
+        }
         onUpdate(list);
       },
-      (error) => {
-        console.info('[Teacher Service] Documents listener notice:', error.message);
-        onUpdate([]);
+      {
+        mode: 'cached_ttl',
+        fetchOnceTtlMs: 12 * 60 * 1000,
+        gracePeriodMs: 90_000,
+        userScoped: true,
+        fetchOnce: async () => {
+          await waitForFirebaseAuthReady(auth);
+          const docCol = collection(db, 'documents');
+          const scopedQuery = query(docCol, where('subjectId', '==', targetId), limit(120));
+          const snapshot = await getDocs(scopedQuery);
+          const raw: Array<{ id: string; data: Record<string, any> }> = [];
+          snapshot.forEach((d) => {
+            if (d.exists()) raw.push({ id: d.id, data: d.data() });
+          });
+          return raw;
+        },
+        metrics: {
+          collection: 'documents',
+          label: metricLabel,
+          source: 'teacherService.subscribeToTeacherDocuments',
+        },
       }
     );
-    return unsubscribe;
   } catch (err) {
     console.info('[Teacher Service] Documents subscription notice:', err);
     onUpdate([]);
@@ -1379,111 +1601,12 @@ export function subscribeToTeacherDocuments(
   }
 }
 
-/**
- * Subscribes to real-time announcements for an assigned subject
- */
-export function subscribeToTeacherNotices(
-  subjectIdentifier: string | ScopedSubjectSubscriptionTarget,
-  onUpdate: (notices: NoticeItem[]) => void
-): () => void {
-  const targetId = typeof subjectIdentifier === 'object' ? (subjectIdentifier.id || '') : (subjectIdentifier || '');
-  const targetName = typeof subjectIdentifier === 'object' ? (subjectIdentifier.name || '') : '';
-  const targetCode = typeof subjectIdentifier === 'object' ? (subjectIdentifier.code || '') : '';
-  const targetAssignmentId = typeof subjectIdentifier === 'object' ? (subjectIdentifier.assignmentId || '') : '';
-  const targetClassId = typeof subjectIdentifier === 'object' ? (subjectIdentifier.classId || '') : '';
-  const targetClassName = typeof subjectIdentifier === 'object' ? (subjectIdentifier.className || '') : '';
-  const targetSectionId = typeof subjectIdentifier === 'object' ? (subjectIdentifier.sectionId || '') : '';
-  const targetSectionName = typeof subjectIdentifier === 'object' ? (subjectIdentifier.sectionName || '') : '';
-  const targetClass = typeof subjectIdentifier === 'object' ? (subjectIdentifier.targetClass || '') : '';
-  const multiSection =
-    typeof subjectIdentifier === 'object' ? Boolean(subjectIdentifier.hasMultipleSectionsForSameSubject) : false;
-  const isAll = targetId === 'all';
+export function refreshTeacherAssignmentsCache(subjectId?: string | null): void {
+  const cleanId = String(subjectId || '').trim();
+  invalidateSharedChannels(cleanId ? `assignments:subject:${cleanId}` : 'assignments:subject:');
+}
 
-  if (!db) {
-    onUpdate([]);
-    return () => {};
-  }
-
-  try {
-    const notCol = collection(db, 'announcements');
-    const unsubscribe = onSnapshot(
-      notCol,
-      (snapshot) => {
-        const list: NoticeItem[] = [];
-        snapshot.forEach((d) => {
-          if (d.exists()) {
-            const data = d.data();
-            if (data.status === 'withdrawn') return;
-            const resolvedSubjectId = data.subjectId || data.targetSubjectId || data.subject;
-            const resolvedSubjectName = data.subjectName || data.targetSubjectName || data.subject;
-            const matches = isAll
-              ? true
-              : isScopedContentMatch(
-                  {
-                    subjectId: resolvedSubjectId,
-                    subjectName: resolvedSubjectName,
-                    subjectCode: data.subjectCode,
-                    assignmentId: data.assignmentId,
-                    classId: data.classId,
-                    className: data.className,
-                    sectionId: data.sectionId,
-                    sectionName: data.sectionName,
-                    targetClass: data.targetClass || data.assignedClass,
-                  },
-                  {
-                    subjectId: targetId,
-                    subjectName: targetName,
-                    subjectCode: targetCode,
-                    assignmentId: targetAssignmentId,
-                    classId: targetClassId,
-                    className: targetClassName,
-                    sectionId: targetSectionId,
-                    sectionName: targetSectionName,
-                    assignedClass: targetClass,
-                  },
-                  multiSection
-                );
-
-            if (matches) {
-              list.push({
-                id: d.id,
-                title: data.title || 'Subject Announcement',
-                subjectId: resolvedSubjectId || targetId,
-                subjectName: resolvedSubjectName || targetName || 'Subject Announcement',
-                subjectCode: data.subjectCode || undefined,
-                assignmentId: data.assignmentId || undefined,
-                classId: data.classId || undefined,
-                className: data.className || undefined,
-                sectionId: data.sectionId || undefined,
-                sectionName: data.sectionName || undefined,
-                targetClass: data.targetClass || data.assignedClass || undefined,
-                department: data.department || 'Department of Computer Science',
-                date: data.date || data.createdAt || 'Recent',
-                urgent: Boolean(data.urgent || data.priority === 'urgent'),
-                content: data.content || data.message || '',
-                postedBy: data.postedBy || data.authorName || 'Subject Instructor',
-                authorUid: data.authorUid || undefined,
-                authorName: data.authorName || data.postedBy || 'Subject Instructor',
-                authorRole: data.authorRole || 'teacher',
-                audienceRoles: Array.isArray(data.audienceRoles) ? data.audienceRoles : undefined,
-                teacherAudienceMode: data.teacherAudienceMode || undefined,
-                pinPriority: data.pinPriority || 'normal',
-                createdAtMs: typeof data.createdAtMs === 'number' ? data.createdAtMs : undefined,
-              });
-            }
-          }
-        });
-        onUpdate(list);
-      },
-      (error) => {
-        console.info('[Teacher Service] Notices listener notice:', error.message);
-        onUpdate([]);
-      }
-    );
-    return unsubscribe;
-  } catch (err) {
-    console.info('[Teacher Service] Notices subscription notice:', err);
-    onUpdate([]);
-    return () => {};
-  }
+export function refreshTeacherDocumentsCache(subjectId?: string | null): void {
+  const cleanId = String(subjectId || '').trim();
+  invalidateSharedChannels(cleanId ? `documents:subject:${cleanId}` : 'documents:subject:');
 }

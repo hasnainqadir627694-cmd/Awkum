@@ -5,11 +5,13 @@ import http from 'node:http';
 import path from 'node:path';
 import * as webpushModule from 'web-push';
 import {
+  classifyAdminFirestoreError,
   createServerApp,
   isCloudRunEnvironment,
   isProductionEnvironment,
   resolveFirebaseAdminRuntimeConfig,
   shouldStartLocalBackgroundTicker,
+  verifyAdminFirestoreConnectivity,
 } from '../../../server';
 import {
   getVapidConfigurationState,
@@ -46,15 +48,22 @@ test('Task 1: Firebase Admin ADC resolves Cloud Run automatically without JSON k
   assert.equal(cloudRunCfg.credentialSource, 'cloud_run_adc');
   assert.equal(cloudRunCfg.projectId, 'awku-mardan');
 
-  // 2. Cloud Run respects GOOGLE_CLOUD_PROJECT if FIREBASE_PROJECT_ID is omitted
+  // 2. Cloud Run keeps FIREBASE_CONFIG projectId ('awku-mardan') over host GOOGLE_CLOUD_PROJECT unless FIREBASE_PROJECT_ID / VITE_FIREBASE_PROJECT_ID is explicitly set
   const cloudRunGcpProject = resolveFirebaseAdminRuntimeConfig({
     K_REVISION: 'awkum-classhub-00012-abc',
-    GOOGLE_CLOUD_PROJECT: 'custom-gcp-project',
+    GOOGLE_CLOUD_PROJECT: 'host-sandbox-gcp-project',
   });
   assert.equal(cloudRunGcpProject.isCloudRun, true);
   assert.equal(cloudRunGcpProject.useAdminFirestore, true);
   assert.equal(cloudRunGcpProject.credentialSource, 'cloud_run_adc');
-  assert.equal(cloudRunGcpProject.projectId, 'custom-gcp-project');
+  assert.equal(cloudRunGcpProject.projectId, 'awku-mardan');
+
+  const cloudRunExplicitViteProject = resolveFirebaseAdminRuntimeConfig({
+    K_REVISION: 'awkum-classhub-00012-abc',
+    GOOGLE_CLOUD_PROJECT: 'host-sandbox-gcp-project',
+    VITE_FIREBASE_PROJECT_ID: 'custom-firebase-project',
+  });
+  assert.equal(cloudRunExplicitViteProject.projectId, 'custom-firebase-project');
 
   // 3. Local development without ADC / credentials preserves REST fallback
   const localRestCfg = resolveFirebaseAdminRuntimeConfig({
@@ -280,8 +289,8 @@ test('Task 3: Production forbids ephemeral VAPID keys, validates persistent env 
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-test-admin': '1' },
       body: JSON.stringify({
-        category: 'announcements',
-        title: 'Test Notice',
+        category: 'assignments',
+        title: 'Assignment Posted',
         body: 'Testing missing production VAPID failure.',
       }),
     });
@@ -376,4 +385,120 @@ test('Task 5: Single root-scoped service worker public/sw.js is preserved withou
     false,
     'Avoid unsupported pushsubscriptionchange handler in public/sw.js'
   );
+});
+
+test('Task 6: Genuine bounded Admin Firestore connectivity check distinguishes verified, PERMISSION_DENIED, UNAVAILABLE, RESOURCE_EXHAUSTED, and DEADLINE_EXCEEDED on /api/health', async () => {
+  // 1. Direct unit checks for error classification (with PII redaction)
+  const permClass = classifyAdminFirestoreError(
+    Object.assign(new Error('7 PERMISSION_DENIED: Missing or insufficient permissions for user@awkum.edu.pk'), { code: 7 })
+  );
+  assert.equal(permClass.status, 'permission_denied');
+  assert.equal(permClass.firebaseErrorCode, 'PERMISSION_DENIED');
+  assert.equal(permClass.rawErrorCode, 7);
+  assert.equal(permClass.message.includes('user@awkum.edu.pk'), false);
+
+  const unavailClass = classifyAdminFirestoreError(
+    Object.assign(new Error('14 UNAVAILABLE: Name resolution failed'), { code: 14 })
+  );
+  assert.equal(unavailClass.status, 'unavailable');
+  assert.equal(unavailClass.firebaseErrorCode, 'UNAVAILABLE');
+
+  const quotaClass = classifyAdminFirestoreError(
+    Object.assign(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded'), { code: 8 })
+  );
+  assert.equal(quotaClass.status, 'resource_exhausted');
+  assert.equal(quotaClass.firebaseErrorCode, 'RESOURCE_EXHAUSTED');
+
+  // 2. Bounded timeout enforcement on hung Firestore probe
+  const timeoutProbe = await verifyAdminFirestoreConnectivity({
+    sdkInitialized: true,
+    timeoutMs: 220,
+    probeFn: () => new Promise(() => {}),
+  });
+  assert.equal(timeoutProbe.sdkInitialized, true);
+  assert.equal(timeoutProbe.firestoreConnected, false);
+  assert.equal(timeoutProbe.firestoreHealthy, false);
+  assert.equal(timeoutProbe.status, 'deadline_exceeded');
+  assert.equal(timeoutProbe.firebaseErrorCode, 'DEADLINE_EXCEEDED');
+
+  // 3. HTTP /api/health reflects verified vs failed Admin Firestore probe accurately
+  let probeBehavior: 'ok' | 'permission_denied' | 'unavailable' | 'resource_exhausted' = 'ok';
+  const srv = await startTestServer({
+    isProductionOverride: true,
+    notificationHasAdminDbOverride: true,
+    adminFirestoreHealthCheckOverride: async () => {
+      if (probeBehavior === 'permission_denied') {
+        throw Object.assign(new Error('7 PERMISSION_DENIED: Missing or insufficient permissions.'), { code: 7 });
+      }
+      if (probeBehavior === 'unavailable') {
+        throw Object.assign(new Error('14 UNAVAILABLE: Firestore backend unavailable.'), { code: 14 });
+      }
+      if (probeBehavior === 'resource_exhausted') {
+        throw Object.assign(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.'), { code: 8 });
+      }
+      return {
+        lastSuccessfulSchedulerTickAt: '2026-11-30T10:00:00.000Z',
+        lastSchedulerTickStatus: 'ok',
+        pendingSchedulerWorkCount: 0,
+        lastSchedulerProcessingDurationMs: 42,
+      };
+    },
+  });
+
+  try {
+    // Verified Admin Firestore access -> healthy
+    const okRes = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(okRes.status, 200);
+    const okJson: any = await okRes.json();
+    assert.equal(okJson.status, 'healthy');
+    assert.equal(okJson.firebaseAdmin.initialized, true);
+    assert.equal(okJson.firebaseAdmin.firestoreMode, 'admin_sdk');
+    assert.equal(okJson.firebaseAdmin.firestoreConnected, true);
+    assert.equal(okJson.firebaseAdmin.firestoreHealthy, true);
+    assert.equal(okJson.firebaseAdmin.firestoreStatus, 'verified');
+    assert.equal(okJson.firebaseAdmin.firestoreErrorCode, null);
+    assert.equal(okJson.firebaseAdmin.lastError, null);
+
+    // PERMISSION_DENIED -> degraded (must NOT report Firestore healthy)
+    probeBehavior = 'permission_denied';
+    const permRes = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(permRes.status, 200);
+    const permJson: any = await permRes.json();
+    assert.equal(permJson.status, 'degraded');
+    assert.equal(permJson.firebaseAdmin.initialized, true);
+    assert.equal(permJson.firebaseAdmin.firestoreConnected, false);
+    assert.equal(permJson.firebaseAdmin.firestoreHealthy, false);
+    assert.equal(permJson.firebaseAdmin.firestoreStatus, 'permission_denied');
+    assert.equal(permJson.firebaseAdmin.firestoreErrorCode, 'PERMISSION_DENIED');
+    assert.equal(permJson.firebaseAdmin.lastError?.firebaseErrorCode, 'PERMISSION_DENIED');
+
+    // UNAVAILABLE -> degraded
+    probeBehavior = 'unavailable';
+    const unavailRes = await fetch(`${srv.baseUrl}/api/health`);
+    const unavailJson: any = await unavailRes.json();
+    assert.equal(unavailJson.status, 'degraded');
+    assert.equal(unavailJson.firebaseAdmin.firestoreStatus, 'unavailable');
+    assert.equal(unavailJson.firebaseAdmin.firestoreErrorCode, 'UNAVAILABLE');
+    assert.equal(unavailJson.firebaseAdmin.firestoreHealthy, false);
+
+    // RESOURCE_EXHAUSTED -> degraded
+    probeBehavior = 'resource_exhausted';
+    const quotaRes = await fetch(`${srv.baseUrl}/api/health`);
+    const quotaJson: any = await quotaRes.json();
+    assert.equal(quotaJson.status, 'degraded');
+    assert.equal(quotaJson.firebaseAdmin.firestoreStatus, 'resource_exhausted');
+    assert.equal(quotaJson.firebaseAdmin.firestoreErrorCode, 'RESOURCE_EXHAUSTED');
+    assert.equal(quotaJson.firebaseAdmin.firestoreHealthy, false);
+
+    // Recovery back to verified -> healthy again
+    probeBehavior = 'ok';
+    const recoveredRes = await fetch(`${srv.baseUrl}/api/health`);
+    const recoveredJson: any = await recoveredRes.json();
+    assert.equal(recoveredJson.status, 'healthy');
+    assert.equal(recoveredJson.firebaseAdmin.firestoreConnected, true);
+    assert.equal(recoveredJson.firebaseAdmin.firestoreHealthy, true);
+    assert.equal(recoveredJson.firebaseAdmin.firestoreStatus, 'verified');
+  } finally {
+    await srv.close();
+  }
 });

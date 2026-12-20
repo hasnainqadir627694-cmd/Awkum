@@ -254,8 +254,9 @@ export const CRAssignAssistantModal: React.FC<CRAssignAssistantModalProps> = ({
           </div>
           <button
             type="button"
+            disabled={isSubmitting || isRevoking}
             onClick={onClose}
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl hover:bg-white/10 text-[#E6D8C7] hover:text-white transition-colors cursor-pointer"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl hover:bg-white/10 text-[#E6D8C7] hover:text-white transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             aria-label="Close modal"
           >
             <X className="w-5 h-5" />
@@ -612,8 +613,9 @@ export const CRAssignAssistantModal: React.FC<CRAssignAssistantModalProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
+              disabled={isSubmitting || isRevoking}
               onClick={onClose}
-              className="min-h-[44px] px-4 py-2 rounded-xl text-xs font-bold text-[#5C4B3B] hover:bg-[#EFE3D3] transition-colors cursor-pointer"
+              className="min-h-[44px] px-4 py-2 rounded-xl text-xs font-bold text-[#5C4B3B] hover:bg-[#EFE3D3] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               Cancel
             </button>

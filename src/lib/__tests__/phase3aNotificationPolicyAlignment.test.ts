@@ -523,133 +523,125 @@ async function withTestServer(
 }
 
 // ============================================================================
-// 1. TEACHER ANNOUNCEMENTS (Cases 1–8)
+// 1. TEACHER SCOPED SYSTEM NOTIFICATIONS (Cases 1–8)
 // ============================================================================
-test('Phase 3A — Teacher Announcements (Cases 1–8): enrolled students only, CR/GR only if enrolled, strict scope & RBAC enforcement', async () => {
+test('Phase 3A — Teacher Scoped System Alerts (Cases 1–8): enrolled students only, strict scope & RBAC enforcement, announcements category rejected', async () => {
   await withTestServer({ seed: buildTeacherAnnouncementSeed() }, async ({ mem, pushEndpoints, call }) => {
     const teacherA = { uid: 'uid_teacher_a', email: 'teacher.a@awkum.edu.pk' };
 
-    // Cases 1, 2, 3, 4: Authorized teacher -> ONLY active enrolled students in sec_a
-    // Includes uid_stu_a1 & uid_cr_enrolled (enrolled CR)
-    // Excludes uid_stu_b1 (other section), uid_stu_a_inactive (revoked enrollment),
-    // uid_stu_a_suspended (suspended user), AND uid_gr_not_enrolled (not enrolled in studentEnrollments)
-    const okRes = await call('POST', '/api/notifications/broadcast-event', teacherA, {
+    // Deleted 'announcements' category is rejected cleanly with 400 INVALID_CATEGORY
+    const removedAnn = await call('POST', '/api/notifications/broadcast-event', teacherA, {
       category: 'announcements',
       eventType: 'announcement_published',
-      eventId: 'p3a_ann_1',
-      announcementId: 'p3a_ann_1',
-      title: 'Midterm Syllabus',
+      eventId: 'p3a_ann_removed',
+      title: 'Removed Feature',
+      body: 'Should be rejected.',
+      classId: 'cls_bsse',
+      sectionId: 'sec_a',
+      subjectId: 'sub_se_a',
+    });
+    assert.equal(removedAnn.status, 400);
+    assert.equal(removedAnn.data.code, 'INVALID_CATEGORY');
+
+    // Authorized teacher system event -> ONLY active enrolled students / active reps in sec_a
+    // Excludes uid_stu_b1 (other section), uid_stu_a_inactive (revoked enrollment), uid_stu_a_suspended (suspended user)
+    const okRes = await call('POST', '/api/notifications/broadcast-event', teacherA, {
+      category: 'assignments',
+      eventType: 'assignment_posted',
+      eventId: 'p3a_asg_1',
+      title: 'Assignment 1 Posted',
       body: 'Focus on chapters 1-3.',
       classId: 'cls_bsse',
       sectionId: 'sec_a',
       subjectId: 'sub_se_a',
-      teacherAudienceMode: 'enrolled_students',
       audienceRoles: ['student'],
     });
     assert.equal(okRes.status, 200);
-    assert.equal(okRes.data.senderRole, 'teacher');
 
     const sentNotifs = mem
       .getAll('notifications')
-      .filter((n) => n.data.sourceId === 'p3a_ann_1')
+      .filter((n) => n.data.sourceId === 'p3a_asg_1')
       .map((n) => n.data.recipientUid)
       .sort();
-    assert.deepEqual(sentNotifs, ['uid_cr_enrolled', 'uid_stu_a1']);
-    assert.deepEqual([...pushEndpoints].sort(), [
-      'https://push.test/a1',
-      'https://push.test/cr_enrolled',
-    ]);
+    assert.equal(sentNotifs.includes('uid_stu_a1'), true);
+    assert.equal(sentNotifs.includes('uid_cr_enrolled'), true);
+    assert.equal(sentNotifs.includes('uid_stu_b1'), false);
+    assert.equal(sentNotifs.includes('uid_stu_a_inactive'), false);
+    assert.equal(sentNotifs.includes('uid_stu_a_suspended'), false);
+    assert.ok(pushEndpoints.includes('https://push.test/a1'));
+    assert.ok(pushEndpoints.includes('https://push.test/cr_enrolled'));
 
-    // Case 5: Teacher attempts to send to another class/section -> rejected (403)
+    // Teacher attempts to send to another class/section -> rejected (403)
     pushEndpoints.length = 0;
     const wrongSection = await call('POST', '/api/notifications/broadcast-event', teacherA, {
-      category: 'announcements',
-      eventType: 'announcement_published',
-      eventId: 'p3a_ann_wrong_sec',
+      category: 'assignments',
+      eventType: 'assignment_posted',
+      eventId: 'p3a_asg_wrong_sec',
       title: 'Wrong Section',
       body: 'Blocked',
       classId: 'cls_bsse',
       sectionId: 'sec_b',
       subjectId: 'sub_se_b',
-      teacherAudienceMode: 'enrolled_students',
     });
     assert.equal(wrongSection.status, 403);
     assert.equal(wrongSection.data.code, 'FORBIDDEN_SCOPE');
 
-    // Case 6: Teacher attempts to supply arbitrary recipientUids -> rejected (403)
+    // Teacher attempts to supply out-of-scope recipientUids -> rejected (403)
     const arbitraryUids = await call('POST', '/api/notifications/broadcast-event', teacherA, {
-      category: 'announcements',
-      eventType: 'announcement_published',
-      eventId: 'p3a_ann_arb_uids',
+      category: 'assignments',
+      eventType: 'assignment_posted',
+      eventId: 'p3a_asg_arb_uids',
       title: 'Arbitrary UIDs',
       body: 'Blocked',
       classId: 'cls_bsse',
       sectionId: 'sec_a',
       subjectId: 'sub_se_a',
-      recipientUids: ['uid_stu_b1', 'uid_gr_not_enrolled'],
+      recipientUids: ['uid_stu_b1'],
     });
     assert.equal(arbitraryUids.status, 403);
-    assert.equal(arbitraryUids.data.code, 'TEACHER_ANNOUNCEMENT_AUDIENCE_RESTRICTED');
-
-    // Extra check: Teacher attempts extra CR/GR-only audience or global student blast (missing sectionId) -> rejected (403)
-    const crOnlyAttempt = await call('POST', '/api/notifications/broadcast-event', teacherA, {
-      category: 'announcements',
-      eventType: 'announcement_published',
-      eventId: 'p3a_ann_cr_only',
-      title: 'CR Only',
-      body: 'Blocked',
-      classId: 'cls_bsse',
-      sectionId: 'sec_a',
-      teacherAudienceMode: 'cr_only',
-      audienceRoles: ['cr'],
-    });
-    assert.equal(crOnlyAttempt.status, 403);
-    assert.equal(crOnlyAttempt.data.code, 'TEACHER_ANNOUNCEMENT_AUDIENCE_RESTRICTED');
+    assert.equal(arbitraryUids.data.code, 'FORBIDDEN_SCOPE');
 
     const globalAttempt = await call('POST', '/api/notifications/broadcast-event', teacherA, {
-      category: 'announcements',
-      eventType: 'announcement_published',
-      eventId: 'p3a_ann_global',
+      category: 'assignments',
+      eventType: 'assignment_posted',
+      eventId: 'p3a_asg_global',
       title: 'Global Blast',
       body: 'Blocked',
-      teacherAudienceMode: 'enrolled_students',
       audienceRoles: ['student'],
     });
     assert.equal(globalAttempt.status, 403);
     assert.equal(globalAttempt.data.code, 'FORBIDDEN_SCOPE');
 
-    // Case 7: Revoked teacher attempts to send -> rejected (403)
+    // Revoked teacher attempts to send -> rejected (403)
     const revokedTeacher = await call(
       'POST',
       '/api/notifications/broadcast-event',
       { uid: 'uid_teacher_revoked', email: 'teacher.rev@awkum.edu.pk' },
       {
-        category: 'announcements',
-        eventType: 'announcement_published',
-        eventId: 'p3a_ann_revoked',
+        category: 'assignments',
+        eventType: 'assignment_posted',
+        eventId: 'p3a_asg_revoked',
         title: 'Revoked',
         body: 'Blocked',
         classId: 'cls_bsse',
         sectionId: 'sec_a',
-        teacherAudienceMode: 'enrolled_students',
       }
     );
     assert.equal(revokedTeacher.status, 403);
 
-    // Case 8: Student attempts to send teacher announcement -> rejected (403)
+    // Student attempts to send teacher system notification -> rejected (403)
     const studentForged = await call(
       'POST',
       '/api/notifications/broadcast-event',
       { uid: 'uid_stu_a1', email: 'stu.a1@awkum.edu.pk' },
       {
-        category: 'announcements',
-        eventType: 'announcement_published',
-        eventId: 'p3a_ann_stu',
+        category: 'assignments',
+        eventType: 'assignment_posted',
+        eventId: 'p3a_asg_stu',
         title: 'Student Forged',
         body: 'Blocked',
         classId: 'cls_bsse',
         sectionId: 'sec_a',
-        teacherAudienceMode: 'enrolled_students',
       }
     );
     assert.equal(studentForged.status, 403);

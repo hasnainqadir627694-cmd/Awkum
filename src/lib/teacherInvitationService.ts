@@ -11,15 +11,23 @@ import {
   limit,
   onSnapshot,
   serverTimestamp,
+  writeBatch,
 } from 'firebase/firestore';
+import { createSharedSubscription } from './firestoreSharedCache';
+import { isSnapshotFromCache, recordListenerStart } from './clientFirestoreMetrics';
 import { createUserWithEmailAndPassword, sendEmailVerification, signInWithEmailAndPassword } from 'firebase/auth';
 import { MASTER_ADMIN_EMAIL } from './authService';
 import { updateSubjectInCache } from './subjectService';
 import {
   DEFAULT_INSTITUTION_NAME,
+  INVITATION_CODE_ALPHABET,
+  INVITATION_PASSWORD_ALPHABET,
   InvitationMetadataPreview,
+  areInvitationCredentialsDistinct,
   buildAssignmentScopeKey,
   computeEffectiveInvitationStatus,
+  isStandardInvitationCode,
+  isStandardInvitationPassword,
   isTeacherEligibleToRedeem,
   normalizeEmail,
   normalizeInvitationCode,
@@ -76,8 +84,8 @@ async function requireAuthHeaders(): Promise<{ headers: Record<string, string> }
   }
 }
 
-const FALLBACK_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 chars -> zero modulo bias
-const FALLBACK_PASS_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$%';
+const FALLBACK_CODE_ALPHABET = INVITATION_CODE_ALPHABET;
+const FALLBACK_PASS_ALPHABET = INVITATION_PASSWORD_ALPHABET;
 
 function secureWebRandomChars(length: number, alphabet: string): string {
   const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
@@ -120,13 +128,39 @@ function constantTimeHexEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function buildFallbackInvitationCode(subjectCodeOrName: string): string {
-  const cleanPrefix =
-    String(subjectCodeOrName || '')
-      .replace(/[^A-Za-z0-9]/g, '')
-      .toUpperCase()
-      .slice(0, 4) || 'SUBJ';
-  return `${cleanPrefix}-${secureWebRandomChars(6, FALLBACK_CODE_ALPHABET)}`;
+function buildFallbackInvitationCode(_subjectCodeOrName?: string): string {
+  const raw = secureWebRandomChars(8, FALLBACK_CODE_ALPHABET);
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+}
+
+function buildFallbackInvitationPassword(): string {
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const raw = secureWebRandomChars(9, FALLBACK_PASS_ALPHABET);
+    const candidate = `${raw.slice(0, 3)}-${raw.slice(3, 6)}-${raw.slice(6, 9)}`;
+    if (isStandardInvitationPassword(candidate)) {
+      return candidate;
+    }
+  }
+  const upperChars = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lowerChars = 'abcdefghjkmnpqrstuvwxyz';
+  const digitChars = '23456789';
+  const chars = [
+    secureWebRandomChars(1, upperChars),
+    secureWebRandomChars(1, lowerChars),
+    secureWebRandomChars(1, digitChars),
+    ...secureWebRandomChars(6, FALLBACK_PASS_ALPHABET).split(''),
+  ];
+  const cryptoObj = globalThis.crypto;
+  for (let i = chars.length - 1; i > 0; i--) {
+    const randArr = new Uint32Array(1);
+    cryptoObj.getRandomValues(randArr);
+    const j = randArr[0] % (i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  const raw = chars.join('');
+  return `${raw.slice(0, 3)}-${raw.slice(3, 6)}-${raw.slice(6, 9)}`;
 }
 
 interface ParsedApiResponse {
@@ -416,8 +450,43 @@ async function createInvitationViaFirestoreFallback(payload: {
 
     const resolvedName = String(subjectDoc.name || payload.subjectName || '');
     const resolvedCode = String(subjectDoc.code || payload.subjectCode || '');
-    const invitationCode = buildFallbackInvitationCode(resolvedCode || resolvedName);
-    const invitationPassword = secureWebRandomChars(12, FALLBACK_PASS_ALPHABET);
+
+    let invitationCode = '';
+    for (let attempt = 0; attempt < 25; attempt++) {
+      const candidate = normalizeInvitationCode(buildFallbackInvitationCode(resolvedCode || resolvedName));
+      if (!isStandardInvitationCode(candidate)) continue;
+      const dupSnap = await getDocs(
+        query(collection(db, 'subjectInvitations'), where('invitationCode', '==', candidate), limit(1))
+      ).catch(() => null);
+      if (dupSnap && !dupSnap.empty) continue;
+      invitationCode = candidate;
+      break;
+    }
+    if (!invitationCode) {
+      return {
+        success: false,
+        error: 'Could not allocate a globally unique invitation code. Please try again.',
+      };
+    }
+
+    let invitationPassword = '';
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const candidatePass = buildFallbackInvitationPassword();
+      if (
+        isStandardInvitationPassword(candidatePass) &&
+        areInvitationCredentialsDistinct(invitationCode, candidatePass)
+      ) {
+        invitationPassword = candidatePass;
+        break;
+      }
+    }
+    if (!invitationPassword) {
+      return {
+        success: false,
+        error: 'Could not generate distinct invitation password credentials. Please try again.',
+      };
+    }
+
     const invitationCodeHash = await sha256HexWeb(normalizeInvitationCode(invitationCode));
     const passwordHash = await sha256HexWeb(invitationPassword);
     const invitationId = `inv_${cleanSubjId}_${secureWebRandomChars(8, FALLBACK_CODE_ALPHABET).toLowerCase()}`;
@@ -484,7 +553,8 @@ async function createInvitationViaFirestoreFallback(payload: {
     );
     addDoc(collection(db, 'auditLogs'), {
       action: 'SUBJECT_INVITATION_CREATED',
-      performedBy: auth.currentUser.email || payload.adminEmail,
+      actorUid: auth.currentUser?.uid || null,
+      performedBy: auth.currentUser?.email || payload.adminEmail,
       details: `Generated invitation ${invitationCode} for ${resolvedName} (${parsedScope.displayClass}) · maxUses=${parsedMaxUses}`,
       category: 'security',
       status: 'success',
@@ -787,34 +857,55 @@ export function subscribeToSubjectInvitations(
     };
   }
 
-  try {
-    const unsub = onSnapshot(
-      collection(db, 'subjectInvitations'),
-      (snap) => {
-        const list: SubjectInvitation[] = [];
-        snap.forEach((d) => {
-          if (d.exists()) {
-            list.push(normalizeInvitationData(d.id, d.data()));
-          }
+  const unsubShared = createSharedSubscription<SubjectInvitation[]>(
+    'subjectInvitations:bounded150',
+    (emit) => {
+      try {
+        const tracker = recordListenerStart({
+          collection: 'subjectInvitations',
+          label: 'subject_invitations_bounded_150',
+          source: 'teacherInvitationService.subscribeToSubjectInvitations',
         });
-        list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-        invitationsCache = list;
-        notifySubscribers();
-      },
-      (err) => {
-        console.info('[Invitation Service] All invitations notice:', err.message);
+        const unsub = onSnapshot(
+          query(collection(db, 'subjectInvitations'), limit(150)),
+          (snap) => {
+            tracker.recordSnapshot(snap.size, isSnapshotFromCache(snap));
+            const list: SubjectInvitation[] = [];
+            snap.forEach((d) => {
+              if (d.exists()) {
+                list.push(normalizeInvitationData(d.id, d.data()));
+              }
+            });
+            list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            invitationsCache = list;
+            emit(list);
+          },
+          (err) => {
+            console.info('[Invitation Service] All invitations notice:', err.message);
+          }
+        );
+        return () => {
+          unsub();
+          tracker.recordEnd();
+        };
+      } catch {
+        return () => {};
       }
-    );
+    },
+    (list) => onUpdate([...list]),
+    {
+      metrics: {
+        collection: 'subjectInvitations',
+        label: 'subject_invitations_bounded_150',
+        source: 'teacherInvitationService.subscribeToSubjectInvitations',
+      },
+    }
+  );
 
-    return () => {
-      invitationSubscribers.delete(onUpdate);
-      unsub();
-    };
-  } catch {
-    return () => {
-      invitationSubscribers.delete(onUpdate);
-    };
-  }
+  return () => {
+    invitationSubscribers.delete(onUpdate);
+    unsubShared();
+  };
 }
 
 async function revokeInvitationViaFirestoreFallback(payload: {
@@ -1029,6 +1120,14 @@ async function verifyInvitationViaFirestoreFallback(
         code: 'INVITATION_EXHAUSTED',
       };
     }
+    if (!isStandardInvitationCode(inv.invitationCode || cleanCode)) {
+      return {
+        success: false,
+        error:
+          'This unused legacy invitation uses an outdated format and must be regenerated in the standard XXXX-XXXX format by the Master Administrator.',
+        code: 'LEGACY_INVITATION_REGENERATE_REQUIRED',
+      };
+    }
 
     const currentUser = auth?.currentUser;
     if (currentUser && inv.reservedForUid && inv.reservedForUid !== currentUser.uid && effectiveStatus === 'reserved') {
@@ -1235,13 +1334,25 @@ async function redeemOrClaimInvitationViaFirestoreFallback(
     if (effectiveStatus === 'claimed') {
       return { success: false, error: 'This invitation has already been claimed.', code: 'INVITATION_EXHAUSTED' };
     }
+    if (!isStandardInvitationCode(inv.invitationCode || cleanCode)) {
+      return {
+        success: false,
+        error:
+          'This unused legacy invitation uses an outdated format and must be regenerated in the standard XXXX-XXXX format by the Master Administrator.',
+        code: 'LEGACY_INVITATION_REGENERATE_REQUIRED',
+      };
+    }
     if (inv.boundTeacherEmail && normalizeEmail(inv.boundTeacherEmail) !== callerEmail) {
       return { success: false, error: 'This invitation is bound to a different email.', code: 'INVITATION_EMAIL_MISMATCH' };
     }
 
     const subjectId = String(inv.subjectId || '');
-    const subjSnap = await getDoc(doc(db, 'subjects', subjectId));
-    const subjectDoc = subjSnap.exists() ? subjSnap.data() : null;
+    const publicSubjSnap = await getDoc(doc(db, 'publicSubjectOfferings', subjectId)).catch(() => null);
+    const subjSnap =
+      publicSubjSnap && publicSubjSnap.exists()
+        ? publicSubjSnap
+        : await getDoc(doc(db, 'subjects', subjectId)).catch(() => null);
+    const subjectDoc = subjSnap && subjSnap.exists() ? subjSnap.data() : null;
     if (
       !subjectDoc ||
       subjectDoc.isArchived === true ||
@@ -1396,7 +1507,8 @@ async function redeemOrClaimInvitationViaFirestoreFallback(
       String(subjectDoc.status || 'Unassigned').toLowerCase() === 'unassigned';
 
     if (isSubjectCurrentlyUnassigned) {
-      await setDoc(
+      const assignBatch = writeBatch(db);
+      assignBatch.set(
         doc(db, 'subjects', subjectId),
         {
           assignedTeacher: teacherDisplayName,
@@ -1415,6 +1527,24 @@ async function redeemOrClaimInvitationViaFirestoreFallback(
         },
         { merge: true }
       );
+      assignBatch.set(
+        doc(db, 'publicSubjectOfferings', subjectId),
+        {
+          id: subjectId,
+          name: String(subjectDoc.name || 'Subject'),
+          code: String(subjectDoc.code || ''),
+          creditHours: Number(subjectDoc.creditHours) || 3,
+          ...(subjectDoc.assignedClass ? { assignedClass: subjectDoc.assignedClass } : {}),
+          ...(subjectDoc.classId ? { classId: subjectDoc.classId } : {}),
+          ...(subjectDoc.sectionId ? { sectionId: subjectDoc.sectionId } : {}),
+          assignedTeacher: teacherDisplayName,
+          teacherUid: caller.uid,
+          status: 'Assigned',
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      await assignBatch.commit();
     }
 
     const mergePreservingExisting = (existing: unknown, additions: Array<string | undefined | null>): string[] => {
@@ -1579,7 +1709,7 @@ export async function validateInvitationCredentials(
   error?: string;
   code?: string;
 }> {
-  const cleanCode = (code || '').trim().toUpperCase();
+  const cleanCode = normalizeInvitationCode(code);
   const rawPassword = typeof password === 'string' ? password : '';
 
   if (!cleanCode || !rawPassword) {
@@ -1869,6 +1999,7 @@ export async function verifyTeacherInvitation(payload: {
     assignedClass?: string;
   };
   error?: string;
+  code?: string;
 }> {
   const result = await validateInvitationCredentials(payload.invitationCode, payload.invitationPassword);
   if (result.success && (result.preview || result.invitation)) {
@@ -1889,7 +2020,11 @@ export async function verifyTeacherInvitation(payload: {
       },
     };
   }
-  return { success: false, error: result.error || 'Verification failed.' };
+  return {
+    success: false,
+    error: result.error || 'Verification failed.',
+    code: result.code,
+  };
 }
 
 export async function reserveTeacherInvitation(payload: {
@@ -2176,62 +2311,27 @@ export async function resolveTeacherForSubject(params: {
 
   try {
     if (cleanSubjId) {
-      const staQ = query(
-        collection(db, 'subjectTeacherAssignments'),
-        where('subjectId', '==', cleanSubjId),
-        where('status', '==', 'active')
-      );
-      const staSnap = await getDocs(staQ);
-      if (!staSnap.empty) {
-        const sta = staSnap.docs[0].data();
-        let whatsapp = sta.teacherWhatsappNumber || sta.teacherWhatsApp || sta.whatsappNumber || '';
-        if (!whatsapp && sta.teacherUid) {
-          try {
-            const uSnap = await getDoc(doc(db, 'users', sta.teacherUid));
-            if (uSnap.exists()) {
-              whatsapp =
-                uSnap.data().whatsappNumber ||
-                uSnap.data().teacherWhatsappNumber ||
-                uSnap.data().phoneNumber ||
-                '';
-            }
-          } catch {
-            // ignore optional whatsapp lookup
-          }
-        }
-        return {
-          teacherName: sta.teacherName || 'Faculty Instructor',
-          teacherEmail: sta.teacherEmail || '',
-          teacherUid: sta.teacherUid || '',
-          whatsappNumber: whatsapp,
-        };
-      }
-
-      const subjSnap = await getDoc(doc(db, 'subjects', cleanSubjId));
-      if (subjSnap.exists()) {
-        const sData = subjSnap.data();
+      const pubSnap = await getDoc(doc(db, 'publicSubjectOfferings', cleanSubjId)).catch(() => null);
+      if (pubSnap?.exists()) {
+        const sData = pubSnap.data();
         if (sData.assignedTeacher) {
           return {
             teacherName: sData.assignedTeacher,
-            teacherEmail: sData.teacherEmail || '',
             teacherUid: sData.teacherUid || '',
-            whatsappNumber: sData.teacherWhatsappNumber || sData.teacherWhatsApp || '',
           };
         }
       }
     }
 
     if (cleanCode) {
-      const codeQ = query(collection(db, 'subjects'), where('code', '==', cleanCode), limit(1));
+      const codeQ = query(collection(db, 'publicSubjectOfferings'), where('code', '==', cleanCode), limit(1));
       const codeSnap = await getDocs(codeQ);
       if (!codeSnap.empty) {
         const sData = codeSnap.docs[0].data();
         if (sData.assignedTeacher) {
           return {
             teacherName: sData.assignedTeacher,
-            teacherEmail: sData.teacherEmail || '',
             teacherUid: sData.teacherUid || '',
-            whatsappNumber: sData.teacherWhatsappNumber || sData.teacherWhatsApp || '',
           };
         }
       }

@@ -197,6 +197,18 @@ export type CatalogSubjectMatchResult =
  * - code_conflict: Same code with a DIFFERENT subject name -> reject (prevent silent merge).
  * - name_conflict: Same name with a DIFFERENT subject code -> reject (prevent silent merge).
  */
+function namesAreSimilar(a: string, b: string): boolean {
+  const wordsA = new Set(a.toLowerCase().split(/[^a-z0-9]+/g).filter((w) => w.length > 2));
+  const wordsB = new Set(b.toLowerCase().split(/[^a-z0-9]+/g).filter((w) => w.length > 2));
+  if (wordsA.size === 0 || wordsB.size === 0) return a === b;
+  let matches = 0;
+  for (const w of wordsA) {
+    if (wordsB.has(w)) matches++;
+  }
+  const overlapRatio = matches / Math.min(wordsA.size, wordsB.size);
+  return overlapRatio >= 0.5 || a.includes(b) || b.includes(a) || b.toLowerCase().replace(/[^a-z0-9]/g, '') === a.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
 export function classifyCatalogSubjectConflict(
   existing: SubjectCatalogItem[],
   candidate: { name: string; code: string },
@@ -214,11 +226,16 @@ export function classifyCatalogSubjectConflict(
     const itemCode = normalizeAcademicCode(item.code);
     const itemName = normalizeAcademicKey(item.name);
 
+    if (candCode && itemCode === candCode) {
+      if (namesAreSimilar(candidate.name, item.name)) {
+        return { kind: 'exact_match', item };
+      }
+      if (!codeMatch) {
+        codeMatch = item;
+      }
+    }
     if (candCode && itemCode === candCode && candName && itemName === candName) {
       return { kind: 'exact_match', item };
-    }
-    if (!codeMatch && candCode && itemCode === candCode) {
-      codeMatch = item;
     }
     if (!nameMatch && candName && itemName === candName) {
       nameMatch = item;
@@ -603,9 +620,41 @@ export function doesStudentBelongToSection(params: {
   if (activeEnrollment && activeEnrollment.status === 'active') {
     const enrSecId = String(activeEnrollment.sectionId || '').trim();
     if (cleanTargetSectionId && enrSecId) {
-      return enrSecId === cleanTargetSectionId;
+      if (enrSecId === cleanTargetSectionId) return true;
+      // If synthetic vs Firestore custom doc ID representations differ, check canonical section labels
+      if (
+        doCanonicalSectionLabelsMatch(
+          {
+            assignedClass: activeEnrollment.assignedClass,
+            className: activeEnrollment.className,
+            sectionName: activeEnrollment.sectionName,
+          },
+          targetSection
+        )
+      ) {
+        return true;
+      }
+      return false;
     }
+    // Critical safeguard: If target section has sectionId, but enrollment record was created without sectionId,
+    // match by canonical section labels or user profile sectionId to prevent enrolled students from vanishing
     if (cleanTargetSectionId && !enrSecId) {
+      if (
+        doCanonicalSectionLabelsMatch(
+          {
+            assignedClass: activeEnrollment.assignedClass,
+            className: activeEnrollment.className,
+            sectionName: activeEnrollment.sectionName,
+          },
+          targetSection
+        )
+      ) {
+        return true;
+      }
+      const cleanUserSecId = String(user?.sectionId || '').trim();
+      if (cleanUserSecId && cleanUserSecId === cleanTargetSectionId) {
+        return true;
+      }
       return false;
     }
     return doCanonicalSectionLabelsMatch(
@@ -744,7 +793,18 @@ export function isStudentEligibleForSectionRepresentative(
         reason: `Student enrollment is currently "${enrollment.status}" and not active in this section.`,
       };
     }
-    if (enrollment.sectionId !== cleanSecId) {
+    const cleanEnrSecId = String(enrollment.sectionId || '').trim();
+    if (cleanEnrSecId !== cleanSecId) {
+      if (
+        targetSectionDisplayLabel &&
+        doesStudentBelongToSection({
+          user,
+          activeEnrollment: enrollment as StudentEnrollment,
+          targetSection: { sectionLabel: targetSectionDisplayLabel, sectionId: cleanSecId },
+        })
+      ) {
+        return { eligible: true };
+      }
       return {
         eligible: false,
         reason: `Student is enrolled in a different section and cannot be appointed ${repLabel} for this section.`,

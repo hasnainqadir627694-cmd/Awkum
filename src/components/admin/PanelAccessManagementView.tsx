@@ -18,6 +18,7 @@ import {
   FileText,
 } from 'lucide-react';
 import {
+  AcademicSection,
   AdminUser,
   ClassSection,
   SubjectConfig,
@@ -27,7 +28,14 @@ import {
   normalizeStudentGender,
 } from '../../data/adminData';
 import { grantCRAccess, revokeCRAccess, grantTeacherAccess, revokeTeacherAccess } from '../../lib/authService';
-import { revokeSectionGR } from '../../lib/academicStructureService';
+import {
+  appointSectionCR,
+  appointSectionGR,
+  resolveSectionIdForRepresentative,
+  revokeSectionGR,
+  subscribeToAcademicSections,
+} from '../../lib/academicStructureService';
+import { normalizeAcademicKey } from '../../lib/academicStructurePolicy';
 import { subscribeToClasses } from '../../lib/classService';
 import {
   revokeSingleSubjectAssignment,
@@ -63,6 +71,7 @@ export const PanelAccessManagementView: React.FC<PanelAccessManagementViewProps>
     : [];
 
   const [classesList, setClassesList] = useState<ClassSection[]>([]);
+  const [academicSections, setAcademicSections] = useState<AcademicSection[]>([]);
   const [curriculumSubjects, setCurriculumSubjects] = useState<SubjectConfig[]>([]);
   const [allSubjectAssignments, setAllSubjectAssignments] = useState<SubjectTeacherAssignment[]>([]);
 
@@ -73,6 +82,9 @@ export const PanelAccessManagementView: React.FC<PanelAccessManagementViewProps>
         setCrClass((prev) => prev || `${cls[0].class} ${cls[0].section}`);
         setSelectedClass((prev) => prev || `${cls[0].class} ${cls[0].section}`);
       }
+    });
+    const unsubSec = subscribeToAcademicSections((secs) => {
+      setAcademicSections(secs.filter((s) => s.status !== 'Archived'));
     });
     const unsubS = subscribeToCurriculumSubjects((subs) => {
       setCurriculumSubjects(subs);
@@ -85,6 +97,7 @@ export const PanelAccessManagementView: React.FC<PanelAccessManagementViewProps>
     });
     return () => {
       unsubC();
+      unsubSec();
       unsubS();
       unsubAllAssignments();
     };
@@ -190,17 +203,49 @@ export const PanelAccessManagementView: React.FC<PanelAccessManagementViewProps>
     setIsSubmitting(true);
     try {
       if (panelType === 'cr') {
-        if (normalizeStudentGender(selectedUser.gender, 'male') === 'female') {
-          showToast('Female students must be appointed via Admin → Girl Representatives (GR).');
-          setIsSubmitting(false);
-          return;
-        }
-        const res = await grantCRAccess(adminEmail, selectedUser.email, crClass, selectedUser.uid);
-        if (res.success) {
-          showToast(`Successfully granted CR Panel access for ${crClass} to ${selectedUser.email}`);
-          onRefreshUsers();
+        const targetGender = normalizeStudentGender(selectedUser.gender, 'male');
+        const targetClassKey = normalizeAcademicKey(crClass).replace(/\s+/g, '');
+        const matchedSection = academicSections.find(
+          (s) =>
+            normalizeAcademicKey(s.label).replace(/\s+/g, '') === targetClassKey ||
+            normalizeAcademicKey(`${s.className} ${s.name}`).replace(/\s+/g, '') === targetClassKey
+        );
+        const studentUid = String(selectedUser.uid || selectedUser.id || '').trim();
+
+        if (targetGender === 'female') {
+          if (!matchedSection) {
+            showToast(`Could not find an active section matching "${crClass}" to appoint GR.`);
+            setIsSubmitting(false);
+            return;
+          }
+          if (!studentUid) {
+            showToast('Selected female student does not have a valid account UID.');
+            setIsSubmitting(false);
+            return;
+          }
+          const res = await appointSectionGR(matchedSection.id, studentUid);
+          if (res.success) {
+            showToast(`Successfully granted GR (Girls) Panel access for ${crClass} to ${selectedUser.email}`);
+            onRefreshUsers();
+          } else {
+            showToast(res.error || 'Failed to appoint section GR.');
+          }
+        } else if (matchedSection && studentUid) {
+          const res = await appointSectionCR(matchedSection.id, studentUid);
+          if (res.success) {
+            showToast(`Successfully granted CR (Boys) Panel access for ${crClass} to ${selectedUser.email}`);
+            onRefreshUsers();
+          } else {
+            showToast(res.error || 'Failed to appoint section CR.');
+          }
         } else {
-          showToast(res.error || 'Failed to grant CR access.');
+          const res = await grantCRAccess(adminEmail, selectedUser.email, crClass, selectedUser.uid);
+          if (res.success) {
+            showToast(`Successfully granted CR Panel access for ${crClass} to ${selectedUser.email}`);
+            onRefreshUsers();
+          } else {
+            showToast(res.error || 'Failed to grant CR access.');
+          }
         }
       } else {
         if (selectedSubjects.length === 0) {
@@ -269,9 +314,28 @@ export const PanelAccessManagementView: React.FC<PanelAccessManagementViewProps>
           showToast(errMsg);
         }
       } else if (type === 'gr') {
-        const targetSectionId = user.sectionId;
+        const userUid = String(user.uid || user.id || '').trim();
+        const emailKey = normalizeAcademicKey(user.email);
+        const classKey = normalizeAcademicKey(user.assignedClass).replace(/\s+/g, '');
+        const matchedLocalSection = academicSections.find(
+          (s) =>
+            (userUid && s.assignedGRUid === userUid) ||
+            (emailKey && normalizeAcademicKey(s.assignedGREmail) === emailKey) ||
+            (classKey &&
+              (normalizeAcademicKey(s.label).replace(/\s+/g, '') === classKey ||
+                normalizeAcademicKey(`${s.className} ${s.name}`).replace(/\s+/g, '') === classKey))
+        );
+        const targetSectionId =
+          user.sectionId ||
+          matchedLocalSection?.id ||
+          (await resolveSectionIdForRepresentative({
+            uid: userUid,
+            email: user.email,
+            assignedClass: user.assignedClass,
+            repRole: 'gr',
+          }));
         if (!targetSectionId) {
-          const errMsg = 'Section ID missing on GR profile. Revoke from Admin → Girl Representatives.';
+          const errMsg = 'Section ID could not be resolved for this GR. Revoke from Admin → CR & GR Representatives.';
           setRevokeError(errMsg);
           showToast(errMsg);
           return;
@@ -499,7 +563,7 @@ export const PanelAccessManagementView: React.FC<PanelAccessManagementViewProps>
                     }`}
                   >
                     <UserCheck className="w-4 h-4" />
-                    <span>Class Representative (CR) Panel</span>
+                    <span>Section Rep (CR / GR) Panel</span>
                   </button>
                   <button
                     type="button"
@@ -520,8 +584,8 @@ export const PanelAccessManagementView: React.FC<PanelAccessManagementViewProps>
               {panelType === 'cr' ? (
                 <div className="space-y-3 p-4 bg-white border border-[#E6D8C7] rounded-2xl">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-[#38271C]">Assign Authorized Class & Section</span>
-                    <span className="text-[10px] text-[#806A56]">One active CR per class</span>
+                    <span className="text-xs font-bold text-[#38271C]">Assign Authorized Class &amp; Section</span>
+                    <span className="text-[10px] text-[#806A56]">1 CR (Boys) + 1 GR (Girls) per section</span>
                   </div>
                   <select
                     value={crClass}
@@ -539,7 +603,9 @@ export const PanelAccessManagementView: React.FC<PanelAccessManagementViewProps>
                     )}
                   </select>
                   <p className="text-[11px] text-[#806A56]">
-                    Granting CR access adds the CR Panel button to this student's top bar while preserving their normal Student Portal access.
+                    {normalizeStudentGender(selectedUser.gender, 'male') === 'female'
+                      ? 'This female student will be appointed as Section GR (Girls attendance only) while retaining Student Portal access.'
+                      : 'This male student will be appointed as Section CR (Boys attendance only) while retaining Student Portal access.'}
                   </p>
                 </div>
               ) : (

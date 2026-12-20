@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   User,
   Mail,
@@ -22,6 +22,8 @@ import {
   Activity,
   RefreshCw,
   Camera,
+  HardDrive,
+  Trash2,
 } from 'lucide-react';
 import { StudentProfile } from '../../data/portalData';
 import { AdminUser, ProfileImageMetadata } from '../../data/adminData';
@@ -30,6 +32,15 @@ import { FIREBASE_CONFIG } from '../../lib/firebaseConfig';
 import { UserAvatar } from '../common/UserAvatar';
 import { ProfileImageModal } from './ProfileImageModal';
 import { PwaNotificationSetupCard } from '../common/PwaNotificationSetupCard';
+import { changeAuthenticatedUserPassword } from '../../lib/authService';
+import {
+  OFFLINE_NOTES_MAX_BYTES,
+  clearDownloadedNotesFromSW,
+  formatBytesCompact,
+  listDownloadedNotesFromSW,
+  removeDownloadedNoteFromSW,
+  type OfflineNotesUsageSummary,
+} from '../../lib/offlineCacheService';
 
 interface ProfileScreenProps {
   student: StudentProfile;
@@ -40,6 +51,8 @@ interface ProfileScreenProps {
   isGR?: boolean;
   assignedClass?: string;
   onOpenCRPanel?: () => void;
+  isOffline?: boolean;
+  offlineCacheVersion?: number;
 }
 
 export const ProfileScreen: React.FC<ProfileScreenProps> = ({
@@ -51,18 +64,47 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   isGR,
   assignedClass,
   onOpenCRPanel,
+  isOffline = false,
+  offlineCacheVersion = 0,
 }) => {
   const hasRepAccess = Boolean(isCR || isGR);
   const repShortLabel = isGR && !isCR ? 'GR' : 'CR';
   const repFullLabel = isGR && !isCR ? 'Girl Representative' : 'Class Representative';
   const [activeModal, setActiveModal] = useState<
-    'edit' | 'password' | 'notifications' | 'help' | 'firebase' | null
+    'edit' | 'password' | 'notifications' | 'offline-storage' | 'help' | 'firebase' | null
   >(null);
   const [isPhotoModalOpen, setIsPhotoModalOpen] = useState(false);
   const [photoNotice, setPhotoNotice] = useState<{ text: string; tone: 'success' | 'warning' } | null>(null);
 
   const [healthResult, setHealthResult] = useState<HealthCheckResult | null>(null);
   const [isCheckingHealth, setIsCheckingHealth] = useState(false);
+
+  const effectiveStorageUid = String(student.uid || viewer?.uid || '').trim();
+  const [offlineNotesSummary, setOfflineNotesSummary] = useState<OfflineNotesUsageSummary>({
+    entries: [],
+    usedBytes: 0,
+    maxBytes: OFFLINE_NOTES_MAX_BYTES,
+    count: 0,
+  });
+  const [isLoadingOfflineNotes, setIsLoadingOfflineNotes] = useState(false);
+  const [removingOfflineDocId, setRemovingOfflineDocId] = useState<string | null>(null);
+  const [isClearingOfflineNotes, setIsClearingOfflineNotes] = useState(false);
+  const [confirmClearAllOffline, setConfirmClearAllOffline] = useState(false);
+
+  const refreshOfflineStorageSummary = useCallback(async () => {
+    if (!effectiveStorageUid) return;
+    setIsLoadingOfflineNotes(true);
+    try {
+      const summary = await listDownloadedNotesFromSW(effectiveStorageUid);
+      setOfflineNotesSummary(summary);
+    } finally {
+      setIsLoadingOfflineNotes(false);
+    }
+  }, [effectiveStorageUid]);
+
+  useEffect(() => {
+    void refreshOfflineStorageSummary();
+  }, [refreshOfflineStorageSummary, offlineCacheVersion]);
 
   const ownerViewer: Partial<AdminUser> = viewer || {
     uid: student.uid,
@@ -86,6 +128,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   const [confirmPass, setConfirmPass] = useState('');
   const [passError, setPassError] = useState('');
   const [passSuccess, setPassSuccess] = useState(false);
+  const [isSavingPassword, setIsSavingPassword] = useState(false);
 
   const handleSaveProfile = (e: React.FormEvent) => {
     e.preventDefault();
@@ -101,9 +144,11 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
     }, 1200);
   };
 
-  const handleSavePassword = (e: React.FormEvent) => {
+  const handleSavePassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingPassword) return;
     setPassError('');
+    setPassSuccess(false);
 
     if (!currentPass) {
       setPassError('Please enter your current password.');
@@ -118,14 +163,30 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       return;
     }
 
-    setPassSuccess(true);
-    setTimeout(() => {
-      setPassSuccess(false);
+    setIsSavingPassword(true);
+    try {
+      const result = await changeAuthenticatedUserPassword({
+        currentPassword: currentPass,
+        newPassword: newPass,
+      });
+      if (!result.success) {
+        setPassError(result.error || 'Unable to update password right now.');
+        return;
+      }
+
+      setPassSuccess(true);
       setCurrentPass('');
       setNewPass('');
       setConfirmPass('');
-      setActiveModal(null);
-    }, 1200);
+      setTimeout(() => {
+        setPassSuccess(false);
+        setActiveModal(null);
+      }, 1200);
+    } catch {
+      setPassError('Unable to update password right now. Please try again later.');
+    } finally {
+      setIsSavingPassword(false);
+    }
   };
 
   // Sub-renderers for clean zero-regression responsive structure
@@ -300,6 +361,27 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       </button>
 
       <button
+        type="button"
+        onClick={() => {
+          setConfirmClearAllOffline(false);
+          setActiveModal('offline-storage');
+          void refreshOfflineStorageSummary();
+        }}
+        className="w-full flex items-center justify-between p-3 rounded-xl hover:bg-white text-xs font-semibold text-[#38271C] transition-colors cursor-pointer"
+      >
+        <div className="flex items-center gap-3">
+          <HardDrive className="w-4 h-4 text-[#493222]" />
+          <div className="text-left">
+            <span>Offline Notes &amp; Storage</span>
+            <span className="block text-[10px] text-[#668064] font-medium">
+              {formatBytesCompact(offlineNotesSummary.usedBytes)} / 100 MB · {offlineNotesSummary.count} saved
+            </span>
+          </div>
+        </div>
+        <ChevronRight className="w-4 h-4 text-[#806A56]" />
+      </button>
+
+      <button
         onClick={() => {
           setActiveModal('firebase');
           if (!healthResult && !isCheckingHealth) {
@@ -349,8 +431,8 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
 
   return (
     <>
-      {/* Mobile Layout (< 1024px) - 100% exact match to original */}
-      <div className="space-y-4 pb-20 lg:hidden">
+      {/* Mobile Layout (< 768px) */}
+      <div className="space-y-4 pb-20 md:hidden">
         {/* Screen Title */}
         <div className="flex items-center justify-between pt-1">
           <div>
@@ -368,8 +450,8 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
         {renderSettingsCard()}
       </div>
 
-      {/* Desktop Layout (>= 1024px) - Balanced 2-column layout */}
-      <div className="hidden lg:block space-y-6 pb-8">
+      {/* Desktop Layout (>= 768px) - Balanced 2-column layout */}
+      <div className="hidden md:block space-y-6 pb-8">
         <div className="flex items-center justify-between pb-1">
           <div>
             <h2 className="text-2xl font-bold tracking-tight text-[#38271C]">
@@ -381,11 +463,11 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-12 gap-5 items-start">
-          <div className="col-span-5 space-y-5">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          <div className="lg:col-span-5 space-y-5">
             {renderStudentCard()}
           </div>
-          <div className="col-span-7 space-y-5">
+          <div className="lg:col-span-7 space-y-5">
             {renderEnrollmentCard()}
             {renderSettingsCard()}
           </div>
@@ -514,8 +596,9 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                     type="password"
                     value={currentPass}
                     onChange={(e) => setCurrentPass(e.target.value)}
+                    disabled={isSavingPassword}
                     placeholder="••••••••"
-                    className="w-full px-3 py-2 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] outline-none focus:border-[#493222]"
+                    className="w-full px-3 py-2 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] outline-none focus:border-[#493222] disabled:opacity-60"
                   />
                 </div>
 
@@ -527,8 +610,9 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                     type="password"
                     value={newPass}
                     onChange={(e) => setNewPass(e.target.value)}
+                    disabled={isSavingPassword}
                     placeholder="Minimum 6 characters"
-                    className="w-full px-3 py-2 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] outline-none focus:border-[#493222]"
+                    className="w-full px-3 py-2 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] outline-none focus:border-[#493222] disabled:opacity-60"
                   />
                 </div>
 
@@ -540,24 +624,27 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                     type="password"
                     value={confirmPass}
                     onChange={(e) => setConfirmPass(e.target.value)}
+                    disabled={isSavingPassword}
                     placeholder="Re-enter new password"
-                    className="w-full px-3 py-2 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] outline-none focus:border-[#493222]"
+                    className="w-full px-3 py-2 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] outline-none focus:border-[#493222] disabled:opacity-60"
                   />
                 </div>
 
                 <div className="flex justify-end gap-2 pt-2">
                   <button
                     type="button"
+                    disabled={isSavingPassword}
                     onClick={() => setActiveModal(null)}
-                    className="px-3 py-1.5 text-xs font-semibold text-[#806A56]"
+                    className="px-3 py-1.5 text-xs font-semibold text-[#806A56] disabled:opacity-50"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    className="px-4 py-1.5 bg-[#493222] text-[#FFF9F1] text-xs font-bold rounded-xl"
+                    disabled={isSavingPassword}
+                    className="px-4 py-1.5 bg-[#493222] text-[#FFF9F1] text-xs font-bold rounded-xl disabled:opacity-60"
                   >
-                    Update Password
+                    {isSavingPassword ? 'Updating...' : 'Update Password'}
                   </button>
                 </div>
               </form>
@@ -624,9 +711,10 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 max-w-sm w-full shadow-2xl animate-in zoom-in-95">
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-bold text-sm text-[#38271C]">
-                Department Help & Desk
+                Department Help &amp; Desk
               </h3>
               <button
+                type="button"
                 onClick={() => setActiveModal(null)}
                 className="p-1 text-[#806A56] hover:text-[#38271C]"
               >
@@ -636,38 +724,37 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
 
             <div className="space-y-2.5 text-xs text-[#38271C] mb-4">
               <div className="p-3 bg-white border border-[#E6D8C7] rounded-xl">
-                <span className="text-[10px] font-bold text-[#806A56] block">
-                  Department Coordinator
+                <span className="text-[10px] font-bold text-[#806A56] block uppercase">
+                  Department Support
                 </span>
                 <span className="font-semibold block mt-0.5">
-                  Prof. Dr. Tariq Shah
+                  {student.department || 'Academic Department'}
                 </span>
-                <span className="text-[11px] text-[#806A56]">
-                  cs.coordinator@awkum.edu.pk · Ext: 402
+                <span className="text-[11px] text-[#806A56] block mt-0.5 leading-relaxed">
+                  Verified coordinator contact details are not configured in ClassHub yet. Please contact your Department Office or course instructor directly through official university channels.
                 </span>
               </div>
 
               <div className="p-3 bg-white border border-[#E6D8C7] rounded-xl">
-                <span className="text-[10px] font-bold text-[#806A56] block">
+                <span className="text-[10px] font-bold text-[#806A56] block uppercase">
                   {isGR && !isCR ? 'Girl Representative (GR)' : 'Class / Girl Representative (CR / GR)'}
                 </span>
                 <span className="font-semibold block mt-0.5">
-                  Usman Khan (BS SE 3rd Sem)
+                  {assignedClass ||
+                    viewer?.assignedClass ||
+                    (student.section ? `${student.program || ''} ${student.section}`.trim() : 'Enrolled Section')}
                 </span>
-                <span className="text-[11px] text-[#806A56]">
-                  +92 333 5556677
+                <span className="text-[11px] text-[#806A56] block mt-0.5 leading-relaxed">
+                  Official section updates, schedule notices, and representative alerts appear in your ClassHub class stream and notifications feed.
                 </span>
               </div>
 
               <div className="p-3 bg-white border border-[#E6D8C7] rounded-xl">
-                <span className="text-[10px] font-bold text-[#806A56] block">
-                  IT & ClassHub Portal Support
+                <span className="text-[10px] font-bold text-[#806A56] block uppercase">
+                  Account &amp; Enrollment Assistance
                 </span>
-                <span className="font-semibold block mt-0.5">
-                  AWKUM IT Center Garden Campus
-                </span>
-                <span className="text-[11px] text-[#806A56]">
-                  support.classhub@awkum.edu.pk
+                <span className="text-[11px] text-[#806A56] block mt-0.5 leading-relaxed">
+                  For enrollment transfers, role permissions, or login access issues, reach out to your Department Admin / Master Administrator through official AWKUM channels.
                 </span>
               </div>
             </div>
@@ -815,20 +902,184 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
         </div>
       )}
 
-      {/* MODAL 6: PRIVATE PROFILE IMAGE EDITOR */}
+      {/* MODAL 6: OFFLINE NOTES & STORAGE */}
+      {activeModal === 'offline-storage' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 max-w-md w-full max-h-[90vh] overflow-y-auto shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-[#F8F0E5] rounded-xl text-[#493222] border border-[#E6D8C7]">
+                  <HardDrive className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-[#38271C]">
+                    Offline Notes &amp; Storage
+                  </h3>
+                  <p className="text-[11px] text-[#806A56]">
+                    {isOffline ? 'Offline mode · Cached study files remain readable' : 'Auto-cleaned LRU cache up to 100 MB'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmClearAllOffline(false);
+                  setActiveModal(null);
+                }}
+                aria-label="Close offline storage manager"
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center text-[#806A56] hover:text-[#38271C] rounded-full hover:bg-[#F3E9DD] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Quota progress meter */}
+            <div className="p-3.5 bg-white border border-[#E6D8C7] rounded-xl space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-[#38271C]">
+                  Used: {formatBytesCompact(offlineNotesSummary.usedBytes)}
+                </span>
+                <span className="font-mono text-[#806A56]">
+                  100.0 MB limit · {offlineNotesSummary.count} {offlineNotesSummary.count === 1 ? 'file' : 'files'}
+                </span>
+              </div>
+              <div className="h-2 w-full bg-[#EFE3D3] rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[#668064] transition-all"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round((offlineNotesSummary.usedBytes / OFFLINE_NOTES_MAX_BYTES) * 100)
+                    )}%`,
+                  }}
+                />
+              </div>
+              <p className="text-[11px] text-[#806A56] leading-relaxed">
+                Notes you open or save offline are stored on this device. Unpinned auto-cached files rotate automatically before exceeding 100 MB.
+              </p>
+            </div>
+
+            {/* Cached files list */}
+            {isLoadingOfflineNotes ? (
+              <div className="p-4 text-center text-xs text-[#806A56]">
+                Checking saved offline notes...
+              </div>
+            ) : offlineNotesSummary.entries.length === 0 ? (
+              <div className="p-5 bg-white border border-[#E6D8C7] rounded-xl text-center space-y-1.5">
+                <p className="text-xs font-bold text-[#38271C]">No Offline Notes Cached</p>
+                <p className="text-[11px] text-[#806A56] leading-relaxed">
+                  Open a course document or tap Save Offline in My Classes to make notes readable without internet.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-60 overflow-y-auto pr-0.5">
+                {offlineNotesSummary.entries.map((entry) => (
+                  <div
+                    key={entry.noteKey}
+                    className="p-3 bg-white border border-[#E6D8C7] rounded-xl flex items-center justify-between gap-2.5"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[#38271C] truncate">{entry.title}</p>
+                      <p className="text-[10px] text-[#806A56] truncate mt-0.5">
+                        {entry.subjectName || 'Course Material'} · {formatBytesCompact(entry.fileSizeBytes)} ·{' '}
+                        <span className={entry.pinnedOffline ? 'text-[#668064] font-semibold' : ''}>
+                          {entry.pinnedOffline ? 'Pinned offline' : 'Auto-cached'}
+                        </span>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={removingOfflineDocId === entry.docId}
+                      onClick={async () => {
+                        if (!effectiveStorageUid) return;
+                        setRemovingOfflineDocId(entry.docId);
+                        try {
+                          const updated = await removeDownloadedNoteFromSW(effectiveStorageUid, entry.docId);
+                          if (updated) setOfflineNotesSummary(updated);
+                        } finally {
+                          setRemovingOfflineDocId(null);
+                        }
+                      }}
+                      className="min-w-[36px] min-h-[36px] px-2.5 py-1 rounded-lg border border-[#E6D8C7] hover:bg-[#FDE8E4] text-[#C84B31] text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+                      aria-label={`Remove ${entry.title} from offline cache`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Remove</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Footer actions */}
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#E6D8C7]">
+              {offlineNotesSummary.entries.length > 0 ? (
+                confirmClearAllOffline ? (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isClearingOfflineNotes}
+                      onClick={async () => {
+                        if (!effectiveStorageUid) return;
+                        setIsClearingOfflineNotes(true);
+                        try {
+                          const cleared = await clearDownloadedNotesFromSW(effectiveStorageUid);
+                          if (cleared) setOfflineNotesSummary(cleared);
+                          setConfirmClearAllOffline(false);
+                        } finally {
+                          setIsClearingOfflineNotes(false);
+                        }
+                      }}
+                      className="min-h-[36px] px-3 py-1.5 bg-[#C84B31] hover:bg-[#A73B24] text-white text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50"
+                    >
+                      {isClearingOfflineNotes ? 'Clearing...' : 'Confirm Clear All'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearAllOffline(false)}
+                      className="min-h-[36px] px-2.5 py-1.5 text-xs font-semibold text-[#806A56] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearAllOffline(true)}
+                    className="min-h-[36px] px-3 py-1.5 text-xs font-bold text-[#C84B31] hover:bg-[#FDE8E4] rounded-xl cursor-pointer transition-colors"
+                  >
+                    Clear All Notes
+                  </button>
+                )
+              ) : (
+                <span />
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmClearAllOffline(false);
+                  setActiveModal(null);
+                }}
+                className="min-h-[36px] px-4 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl cursor-pointer transition-colors"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 7: PRIVATE PROFILE IMAGE EDITOR */}
       <ProfileImageModal
         isOpen={isPhotoModalOpen}
         onClose={() => setIsPhotoModalOpen(false)}
         studentName={student.name}
         currentProfileImage={student.profileImage ?? null}
         viewer={ownerViewer}
-        onSaved={(metadata: ProfileImageMetadata, cleanupWarning?: string) => {
+        onSaved={(metadata: ProfileImageMetadata) => {
           onUpdateStudent({ profileImage: metadata, avatarUrl: '' });
-          setPhotoNotice({
-            text: cleanupWarning || 'Your profile photo has been updated successfully.',
-            tone: cleanupWarning ? 'warning' : 'success',
-          });
-          setTimeout(() => setPhotoNotice(null), 5000);
+          setPhotoNotice(null);
         }}
         onRemoved={(cleanupWarning?: string) => {
           onUpdateStudent({ profileImage: null, avatarUrl: '' });

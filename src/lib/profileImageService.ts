@@ -1,4 +1,5 @@
 import { db, auth } from './firebase';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   doc,
   getDoc,
@@ -11,9 +12,12 @@ import { AdminUser, ProfileImageMetadata } from '../data/adminData';
 import {
   AllowedOutputMimeType,
   AvatarPortalContext,
+  HIGH_QUALITY_WEBP_QUALITIES,
   MAX_OPTIMIZED_IMAGE_BYTES,
   TARGET_AVATAR_DIMENSION,
   TeacherScopeSubject,
+  buildProfileImageCloudinaryTarget,
+  computeAvatarOutputDimension,
   evaluateProfileImageVisibility,
   extractProfileImageOwnerUid,
   isNextVersionValid,
@@ -99,25 +103,361 @@ interface CacheEntry {
   accessedAt: number;
 }
 
+interface OptimisticAvatarEntry {
+  objectUrl: string;
+  version: number;
+  publicId: string;
+  opSeq: number;
+  previousProfileImage: ProfileImageMetadata | null;
+}
+
+export interface PersistedAvatarBlobRecord {
+  cacheKey: string;
+  viewerUid: string;
+  targetUid: string;
+  version: number;
+  publicId: string;
+  contentType: string;
+  blob: Blob;
+  savedAt: number;
+}
+
+export interface BackgroundUploadNotice {
+  id: string;
+  uid: string;
+  status: 'success' | 'error';
+  message: string;
+  createdAt: number;
+}
+
+export interface ProfileImageSyncEvent {
+  uid: string;
+  profileImage: ProfileImageMetadata | null;
+  isOptimistic: boolean;
+  reverted?: boolean;
+  cleanupWarning?: string;
+}
+
 const MAX_CACHE_ENTRIES = 160;
+const MAX_PERSISTENT_CACHE_ENTRIES = 80;
+const PERSISTENT_AVATAR_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const AVATAR_IDB_NAME = 'awkum_avatar_blob_cache_v1';
+const AVATAR_IDB_VERSION = 1;
+const AVATAR_IDB_STORE = 'avatars';
 const SIGNATURE_TIMEOUT_MS = 10_000;
 const UPLOAD_TIMEOUT_MS = 25_000;
 const FIRESTORE_TIMEOUT_MS = 15_000;
 const VIEW_FETCH_TIMEOUT_MS = 15_000;
-const TARGET_OPTIMIZED_SOFT_BYTES = 300 * 1024; // 300 KB soft target
+const AUTH_READY_WAIT_MS = 3_500;
 
 const avatarBlobCache = new Map<string, CacheEntry>();
 const inFlightFetches = new Map<string, Promise<AvatarResolveResult>>();
-let lastAuthenticatedViewerKey: string | null = null;
+const optimisticAvatarMap = new Map<string, OptimisticAvatarEntry>();
+const activeUploadControllers = new Map<string, AbortController>();
+const latestOpSeqByUid = new Map<string, number>();
 
-function makeCacheKey(uid: string, version: number, publicId: string): string {
-  return `${uid}::v${version}::${publicId}`;
+const avatarSubscribers = new Set<() => void>();
+const noticeSubscribers = new Set<(notice: BackgroundUploadNotice) => void>();
+const profileSyncSubscribers = new Set<(event: ProfileImageSyncEvent) => void>();
+
+let lastAuthenticatedViewerKey: string | null = null;
+let authWatcherInitialized = false;
+let lastObservedAuthUid: string | null = null;
+let avatarIdbPromise: Promise<IDBDatabase | null> | null = null;
+
+function makeCacheKey(
+  viewerUid: string,
+  targetUid: string,
+  version: number,
+  publicId: string
+): string {
+  return `${viewerUid || 'anon'}::${targetUid}::v${version}::${publicId}`;
 }
 
 function nowMs(): number {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()
     : Date.now();
+}
+
+export function notifyAvatarSubscribers(): void {
+  avatarSubscribers.forEach((cb) => {
+    try {
+      cb();
+    } catch {}
+  });
+}
+
+export function subscribeToAvatarUpdates(listener: () => void): () => void {
+  ensureAuthAndNetworkWatchers();
+  avatarSubscribers.add(listener);
+  return () => {
+    avatarSubscribers.delete(listener);
+  };
+}
+
+export function subscribeToBackgroundUploadNotices(
+  listener: (notice: BackgroundUploadNotice) => void
+): () => void {
+  noticeSubscribers.add(listener);
+  return () => {
+    noticeSubscribers.delete(listener);
+  };
+}
+
+export function subscribeToProfileImageSync(
+  listener: (event: ProfileImageSyncEvent) => void
+): () => void {
+  profileSyncSubscribers.add(listener);
+  return () => {
+    profileSyncSubscribers.delete(listener);
+  };
+}
+
+function emitBackgroundNotice(notice: BackgroundUploadNotice): void {
+  noticeSubscribers.forEach((cb) => {
+    try {
+      cb(notice);
+    } catch {}
+  });
+}
+
+function emitProfileImageSync(event: ProfileImageSyncEvent): void {
+  profileSyncSubscribers.forEach((cb) => {
+    try {
+      cb(event);
+    } catch {}
+  });
+}
+
+function ensureAuthAndNetworkWatchers(): void {
+  if (authWatcherInitialized || typeof window === 'undefined') return;
+  authWatcherInitialized = true;
+
+  if (auth) {
+    lastObservedAuthUid = auth.currentUser?.uid || null;
+    try {
+      onAuthStateChanged(auth, (user) => {
+        const nextUid = user?.uid || null;
+        if (nextUid !== lastObservedAuthUid) {
+          lastObservedAuthUid = nextUid;
+          if (nextUid) {
+            notifyAvatarSubscribers();
+          }
+        }
+      });
+    } catch {}
+  }
+
+  try {
+    window.addEventListener('online', () => {
+      notifyAvatarSubscribers();
+    });
+  } catch {}
+}
+
+export async function waitForAuthReadiness(timeoutMs: number = AUTH_READY_WAIT_MS): Promise<User | null> {
+  if (!auth) return null;
+  if (auth.currentUser) return auth.currentUser;
+
+  ensureAuthAndNetworkWatchers();
+
+  // Prefer Firebase v10+ authStateReady() when available
+  const authAny = auth as unknown as { authStateReady?: () => Promise<void> };
+  if (typeof authAny.authStateReady === 'function') {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        authAny.authStateReady(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } catch {
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (auth.currentUser) return auth.currentUser;
+  }
+
+  return new Promise<User | null>((resolve) => {
+    let settled = false;
+    let unsub: (() => void) | null = null;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        unsub?.();
+      } catch {}
+      resolve(auth?.currentUser || null);
+    }, timeoutMs);
+
+    try {
+      unsub = onAuthStateChanged(auth!, (user) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          unsub?.();
+        } catch {}
+        resolve(user || null);
+      });
+    } catch {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(auth?.currentUser || null);
+      }
+    }
+  });
+}
+
+function openPersistentAvatarDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || typeof window.indexedDB === 'undefined') {
+    return Promise.resolve(null);
+  }
+  if (avatarIdbPromise) return avatarIdbPromise;
+
+  avatarIdbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    try {
+      const request = window.indexedDB.open(AVATAR_IDB_NAME, AVATAR_IDB_VERSION);
+      request.onupgradeneeded = () => {
+        const database = request.result;
+        if (!database.objectStoreNames.contains(AVATAR_IDB_STORE)) {
+          const store = database.createObjectStore(AVATAR_IDB_STORE, { keyPath: 'cacheKey' });
+          store.createIndex('byTargetUid', 'targetUid', { unique: false });
+          store.createIndex('bySavedAt', 'savedAt', { unique: false });
+        }
+      };
+      request.onsuccess = () => {
+        const database = request.result;
+        database.onversionchange = () => {
+          database.close();
+          avatarIdbPromise = null;
+        };
+        resolve(database);
+      };
+      request.onerror = () => {
+        avatarIdbPromise = null;
+        resolve(null);
+      };
+    } catch {
+      avatarIdbPromise = null;
+      resolve(null);
+    }
+  });
+
+  return avatarIdbPromise;
+}
+
+async function readPersistedAvatarBlob(
+  cacheKey: string,
+  nowFn: () => number = Date.now
+): Promise<PersistedAvatarBlobRecord | null> {
+  const database = await openPersistentAvatarDb();
+  if (!database) return null;
+
+  return new Promise<PersistedAvatarBlobRecord | null>((resolve) => {
+    try {
+      const tx = database.transaction(AVATAR_IDB_STORE, 'readonly');
+      const req = tx.objectStore(AVATAR_IDB_STORE).get(cacheKey);
+      req.onsuccess = () => {
+        const record = req.result as PersistedAvatarBlobRecord | undefined;
+        if (!record || !record.blob || record.blob.size <= 0) {
+          resolve(null);
+          return;
+        }
+        if (nowFn() - Number(record.savedAt || 0) > PERSISTENT_AVATAR_MAX_AGE_MS) {
+          resolve(null);
+          return;
+        }
+        resolve(record);
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function writePersistedAvatarBlob(record: PersistedAvatarBlobRecord): Promise<void> {
+  const database = await openPersistentAvatarDb();
+  if (!database) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = database.transaction(AVATAR_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(AVATAR_IDB_STORE);
+      store.put(record);
+
+      // Keep persistent cache bounded using savedAt LRU eviction
+      const getAllReq = store.getAll();
+      getAllReq.onsuccess = () => {
+        const items = Array.isArray(getAllReq.result)
+          ? (getAllReq.result as PersistedAvatarBlobRecord[])
+          : [];
+        if (items.length > MAX_PERSISTENT_CACHE_ENTRIES) {
+          items.sort((a, b) => Number(a.savedAt || 0) - Number(b.savedAt || 0));
+          const excess = items.length - MAX_PERSISTENT_CACHE_ENTRIES;
+          for (let i = 0; i < excess; i++) {
+            if (items[i]?.cacheKey && items[i].cacheKey !== record.cacheKey) {
+              store.delete(items[i].cacheKey);
+            }
+          }
+        }
+      };
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function invalidatePersistedAvatarForTarget(
+  targetUid: string,
+  preserveKey?: string
+): Promise<void> {
+  const database = await openPersistentAvatarDb();
+  if (!database || !targetUid) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = database.transaction(AVATAR_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(AVATAR_IDB_STORE);
+      const index = store.index('byTargetUid');
+      const req = index.getAllKeys(targetUid);
+      req.onsuccess = () => {
+        const keys = Array.isArray(req.result) ? req.result : [];
+        for (const key of keys) {
+          if (String(key) !== preserveKey) {
+            store.delete(key);
+          }
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function clearPersistedAvatarCache(): Promise<void> {
+  const database = await openPersistentAvatarDb();
+  if (!database) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = database.transaction(AVATAR_IDB_STORE, 'readwrite');
+      tx.objectStore(AVATAR_IDB_STORE).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
 }
 
 async function withTimeout<T>(
@@ -161,10 +501,26 @@ async function withTimeout<T>(
 }
 
 /**
- * Revokes cached ObjectURLs and clears in-memory avatar cache.
+ * Revokes cached ObjectURLs, cancels pending background uploads, and clears
+ * both in-memory and persistent IndexedDB avatar caches.
  * Must be called on logout and authenticated account switches.
  */
 export function clearProfileImageCache(): void {
+  activeUploadControllers.forEach((controller) => {
+    try {
+      controller.abort();
+    } catch {}
+  });
+  activeUploadControllers.clear();
+  latestOpSeqByUid.clear();
+
+  optimisticAvatarMap.forEach((entry) => {
+    try {
+      URL.revokeObjectURL(entry.objectUrl);
+    } catch {}
+  });
+  optimisticAvatarMap.clear();
+
   avatarBlobCache.forEach((entry) => {
     try {
       URL.revokeObjectURL(entry.objectUrl);
@@ -173,21 +529,25 @@ export function clearProfileImageCache(): void {
   avatarBlobCache.clear();
   inFlightFetches.clear();
   lastAuthenticatedViewerKey = null;
+
+  void clearPersistedAvatarCache().catch(() => {});
 }
 
 /**
- * Invalidates cached entries belonging to a specific student UID (optionally preserving one key).
+ * Invalidates cached entries belonging to a specific user UID (optionally preserving one key).
  */
 export function invalidateProfileImageCacheForUid(uid: string, preserveKey?: string): void {
-  const prefix = `${uid}::`;
+  if (!uid) return;
+  const targetMarker = `::${uid}::`;
   for (const [key, entry] of avatarBlobCache.entries()) {
-    if (key.startsWith(prefix) && key !== preserveKey) {
+    if ((key.includes(targetMarker) || key.startsWith(`${uid}::`)) && key !== preserveKey) {
       try {
         URL.revokeObjectURL(entry.objectUrl);
       } catch {}
       avatarBlobCache.delete(key);
     }
   }
+  void invalidatePersistedAvatarForTarget(uid, preserveKey).catch(() => {});
 }
 
 function evictOldestIfNeeded(): void {
@@ -209,6 +569,37 @@ function evictOldestIfNeeded(): void {
     }
     avatarBlobCache.delete(oldestKey);
   }
+}
+
+/**
+ * Synchronously checks optimistic preview and in-memory ObjectURL cache for zero-flicker renders.
+ */
+export function peekCachedAvatarUrl(params: {
+  viewerUid?: string | null;
+  targetUid?: string | null;
+  publicId?: string | null;
+  version?: number | null;
+  isOwner?: boolean;
+}): string | null {
+  const viewerUid = (params.viewerUid || '').trim();
+  const targetUid = (params.targetUid || '').trim();
+  if (!targetUid) return null;
+
+  if (params.isOwner) {
+    const opt = optimisticAvatarMap.get(targetUid);
+    if (opt?.objectUrl) {
+      return opt.objectUrl;
+    }
+  }
+
+  if (!params.publicId) return null;
+  const cacheKey = makeCacheKey(viewerUid || targetUid, targetUid, params.version || 1, params.publicId);
+  const cached = avatarBlobCache.get(cacheKey);
+  if (cached) {
+    cached.accessedAt = Date.now();
+    return cached.objectUrl;
+  }
+  return null;
 }
 
 /**
@@ -388,95 +779,92 @@ function canvasToBlob(canvas: HTMLCanvasElement, mimeType: string, quality: numb
 }
 
 /**
- * Renders the cropped square 512x512 avatar and compresses in a fast WebP-first pass (80-85% quality).
- * Preserves alpha transparency for WebP output and composites cleanly on #FFF9F1 only for JPEG fallback.
+ * Renders the cropped square avatar up to 1024x1024 and compresses primarily as high-quality .webp (90-92% quality)
+ * to preserve original visual sharpness while staying safely within the 512 KB upload ceiling.
+ * Preserves alpha transparency for WebP output and composites cleanly on #FFF9F1 only for legacy JPEG fallback.
  */
 export async function renderOptimizedAvatarBlob(
   decoded: DecodedImageSource,
   crop: CropParams
 ): Promise<PreparedAvatarResult> {
   const startedAt = nowMs();
+  const { sx, sy, sSize } = computeSquareCropRect(decoded.width, decoded.height, crop);
+  const primaryDim = computeAvatarOutputDimension(sSize, TARGET_AVATAR_DIMENSION);
+
   const canvas = document.createElement('canvas');
-  canvas.width = TARGET_AVATAR_DIMENSION;
-  canvas.height = TARGET_AVATAR_DIMENSION;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     throw new Error('Image could not be prepared. Please select another image.');
   }
 
-  const { sx, sy, sSize } = computeSquareCropRect(decoded.width, decoded.height, crop);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  // Keep transparent background intact for WebP encoding (supports PNG alpha cleanly)
-  ctx.clearRect(0, 0, TARGET_AVATAR_DIMENSION, TARGET_AVATAR_DIMENSION);
-  ctx.drawImage(
-    decoded.source,
-    sx,
-    sy,
-    sSize,
-    sSize,
-    0,
-    0,
-    TARGET_AVATAR_DIMENSION,
-    TARGET_AVATAR_DIMENSION
-  );
-
-  // Fast single primary pass at 83% WebP
-  const primaryWebp = await canvasToBlob(canvas, 'image/webp', 0.83);
-  if (primaryWebp && primaryWebp.type === 'image/webp' && primaryWebp.size > 0) {
-    if (primaryWebp.size <= TARGET_OPTIMIZED_SOFT_BYTES) {
-      return {
-        blob: primaryWebp,
-        contentType: 'image/webp',
-        format: 'webp',
-        bytes: primaryWebp.size,
-        prepDurationMs: Math.round(nowMs() - startedAt),
-      };
+  const renderAtDimension = (dim: number, opaqueBackground: boolean) => {
+    canvas.width = dim;
+    canvas.height = dim;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (opaqueBackground) {
+      ctx.fillStyle = '#FFF9F1';
+      ctx.fillRect(0, 0, dim, dim);
+    } else {
+      ctx.clearRect(0, 0, dim, dim);
     }
+    ctx.drawImage(decoded.source, sx, sy, sSize, sSize, 0, 0, dim, dim);
+  };
 
-    if (primaryWebp.size <= MAX_OPTIMIZED_IMAGE_BYTES) {
-      const compactWebp = await canvasToBlob(canvas, 'image/webp', 0.74);
-      const chosen =
-        compactWebp && compactWebp.type === 'image/webp' && compactWebp.size > 0 && compactWebp.size < primaryWebp.size
-          ? compactWebp
-          : primaryWebp;
-      return {
-        blob: chosen,
-        contentType: 'image/webp',
-        format: 'webp',
-        bytes: chosen.size,
-        prepDurationMs: Math.round(nowMs() - startedAt),
-      };
-    }
+  renderAtDimension(primaryDim, false);
 
-    const boundedWebp = await canvasToBlob(canvas, 'image/webp', 0.62);
-    if (boundedWebp && boundedWebp.type === 'image/webp' && boundedWebp.size > 0 && boundedWebp.size <= MAX_OPTIMIZED_IMAGE_BYTES) {
-      return {
-        blob: boundedWebp,
-        contentType: 'image/webp',
-        format: 'webp',
-        bytes: boundedWebp.size,
-        prepDurationMs: Math.round(nowMs() - startedAt),
-      };
+  // High-quality WebP pass (92% -> 90% -> 86%) at up to 1024x1024
+  let webpSupported = false;
+  for (const q of HIGH_QUALITY_WEBP_QUALITIES) {
+    const webpBlob = await canvasToBlob(canvas, 'image/webp', q);
+    if (webpBlob && webpBlob.type === 'image/webp' && webpBlob.size > 0) {
+      webpSupported = true;
+      if (webpBlob.size <= MAX_OPTIMIZED_IMAGE_BYTES) {
+        return {
+          blob: webpBlob,
+          contentType: 'image/webp',
+          format: 'webp',
+          bytes: webpBlob.size,
+          prepDurationMs: Math.round(nowMs() - startedAt),
+        };
+      }
+    } else {
+      break;
     }
   }
 
-  // Fallback to JPEG: composite onto solid warm surface so transparent PNG regions never turn black
-  ctx.fillStyle = '#FFF9F1';
-  ctx.fillRect(0, 0, TARGET_AVATAR_DIMENSION, TARGET_AVATAR_DIMENSION);
-  ctx.drawImage(
-    decoded.source,
-    sx,
-    sy,
-    sSize,
-    sSize,
-    0,
-    0,
-    TARGET_AVATAR_DIMENSION,
-    TARGET_AVATAR_DIMENSION
-  );
+  // If ultra-high-entropy 1024px WebP exceeded 512 KB, step dimensions down cleanly while keeping crisp WebP quality
+  if (webpSupported) {
+    const fallbackSteps: Array<{ dim: number; qualities: number[] }> = [
+      ...(primaryDim > 768 ? [{ dim: 768, qualities: [0.9, 0.85] }] : []),
+      { dim: 512, qualities: [0.9, 0.84, 0.74] },
+    ];
+    for (const step of fallbackSteps) {
+      renderAtDimension(step.dim, false);
+      for (const q of step.qualities) {
+        const webpBlob = await canvasToBlob(canvas, 'image/webp', q);
+        if (
+          webpBlob &&
+          webpBlob.type === 'image/webp' &&
+          webpBlob.size > 0 &&
+          webpBlob.size <= MAX_OPTIMIZED_IMAGE_BYTES
+        ) {
+          return {
+            blob: webpBlob,
+            contentType: 'image/webp',
+            format: 'webp',
+            bytes: webpBlob.size,
+            prepDurationMs: Math.round(nowMs() - startedAt),
+          };
+        }
+      }
+    }
+  }
 
-  for (const q of [0.82, 0.7, 0.52]) {
+  // Legacy browser fallback when canvas WebP encoding is unavailable
+  const jpegDim = Math.min(512, primaryDim);
+  renderAtDimension(jpegDim, true);
+  for (const q of [0.9, 0.82, 0.7, 0.56]) {
     const jpegBlob = await canvasToBlob(canvas, 'image/jpeg', q);
     if (jpegBlob && jpegBlob.size > 0 && jpegBlob.size <= MAX_OPTIMIZED_IMAGE_BYTES) {
       return {
@@ -757,7 +1145,7 @@ async function cleanupCloudinaryAsset(
 
 /**
  * Centralized profile image pipeline:
- * 1. Prepares/validates optimized 512x512 WebP/JPEG once.
+ * 1. Prepares/validates optimized up-to-1024px high-quality WebP once.
  * 2. Obtains authenticated signed Cloudinary parameters for the current Firebase UID.
  * 3. Uploads binary multipart FormData directly to Cloudinary with timeout & progress.
  * 4. Validates Cloudinary response and commits canonical metadata atomically in Firestore users/{uid}.
@@ -772,6 +1160,7 @@ export async function uploadProfileImage(
     portalContext?: AvatarPortalContext;
     displayName?: string;
     department?: string;
+    fixedVersion?: number;
     signal?: AbortSignal;
     onStateChange?: (state: ProfileImageOperationState) => void;
     onProgress?: (percent: number) => void;
@@ -784,12 +1173,13 @@ export async function uploadProfileImage(
     portalContext,
     displayName,
     department,
+    fixedVersion,
     signal,
     onStateChange,
     onProgress,
   } = options;
 
-  const liveAuthUser = auth?.currentUser;
+  const liveAuthUser = auth?.currentUser || (await waitForAuthReadiness(2500));
   if (!liveAuthUser?.uid) {
     return {
       success: false,
@@ -855,7 +1245,10 @@ export async function uploadProfileImage(
   onProgress?.(12);
   const uploadStart = nowMs();
 
-  const nextVersion = Math.max(Date.now(), (previousProfileImage?.version || 0) + 1);
+  const nextVersion =
+    typeof fixedVersion === 'number' && Number.isFinite(fixedVersion) && fixedVersion > 0
+      ? Math.floor(fixedVersion)
+      : Math.max(Date.now(), (previousProfileImage?.version || 0) + 1);
   let idToken = '';
   let validatedCloudinary: ValidatedCloudinaryResponse;
 
@@ -1039,8 +1432,8 @@ export async function uploadProfileImage(
     }
   }
 
-  // Step 4: Prime local ObjectURL cache for immediate display across all visible components
-  const newCacheKey = makeCacheKey(authUid, metadata.version, metadata.publicId);
+  // Step 4: Prime local ObjectURL + persistent IndexedDB cache for immediate display across web & PWA
+  const newCacheKey = makeCacheKey(authUid, authUid, metadata.version, metadata.publicId);
   evictOldestIfNeeded();
   try {
     const freshObjectUrl = URL.createObjectURL(prepared.blob);
@@ -1052,6 +1445,16 @@ export async function uploadProfileImage(
     });
   } catch {}
   invalidateProfileImageCacheForUid(authUid, newCacheKey);
+  void writePersistedAvatarBlob({
+    cacheKey: newCacheKey,
+    viewerUid: authUid,
+    targetUid: authUid,
+    version: metadata.version,
+    publicId: metadata.publicId,
+    contentType: prepared.contentType,
+    blob: prepared.blob,
+    savedAt: Date.now(),
+  }).catch(() => {});
 
   onProgress?.(100);
   onStateChange?.('success');
@@ -1087,6 +1490,190 @@ export async function uploadProfileImage(
 export const uploadStudentProfileImage = uploadProfileImage;
 
 /**
+ * Queues a profile photo upload to Cloudinary + Firestore completely in the background
+ * after the editor closes, immediately showing the cropped .webp locally and reverting cleanly on failure.
+ */
+export function enqueueBackgroundProfileImageUpload(params: {
+  prepared: PreparedAvatarResult;
+  uid: string;
+  previousProfileImage?: ProfileImageMetadata | null;
+  portalContext?: AvatarPortalContext;
+  displayName?: string;
+  department?: string;
+  onOptimisticApplied?: (optimisticMetadata: ProfileImageMetadata) => void;
+  onCommitted?: (metadata: ProfileImageMetadata, cleanupWarning?: string) => void;
+  onReverted?: (previousMetadata: ProfileImageMetadata | null, errorMessage: string) => void;
+}): { operationId: number; optimisticMetadata: ProfileImageMetadata } {
+  const cleanUid = (params.uid || auth?.currentUser?.uid || '').trim();
+  const previousMeta = params.previousProfileImage ?? null;
+  const optimisticVersion = Math.max(Date.now(), (previousMeta?.version || 0) + 1);
+
+  if (!cleanUid) {
+    throw new Error('You must be signed in to update your profile photo.');
+  }
+
+  const targetIds = buildProfileImageCloudinaryTarget(cleanUid, optimisticVersion);
+  const optimisticMetadata: ProfileImageMetadata = {
+    publicId: targetIds.fullPublicId,
+    assetId: `pending_${optimisticVersion}`,
+    version: optimisticVersion,
+    format: params.prepared.format,
+    bytes: params.prepared.bytes,
+    storageProvider: 'cloudinary',
+    updatedAt: new Date().toISOString(),
+  };
+
+  // Supersede any earlier active background upload for this account
+  const prevController = activeUploadControllers.get(cleanUid);
+  if (prevController) {
+    try {
+      prevController.abort();
+    } catch {}
+  }
+
+  const controller = new AbortController();
+  activeUploadControllers.set(cleanUid, controller);
+
+  const nextOpSeq = (latestOpSeqByUid.get(cleanUid) || 0) + 1;
+  latestOpSeqByUid.set(cleanUid, nextOpSeq);
+
+  const prevOptimistic = optimisticAvatarMap.get(cleanUid);
+  let optimisticUrl = '';
+  try {
+    optimisticUrl = URL.createObjectURL(params.prepared.blob);
+    optimisticAvatarMap.set(cleanUid, {
+      objectUrl: optimisticUrl,
+      version: optimisticVersion,
+      publicId: targetIds.fullPublicId,
+      opSeq: nextOpSeq,
+      previousProfileImage: previousMeta,
+    });
+  } catch {}
+  if (prevOptimistic?.objectUrl) {
+    try {
+      URL.revokeObjectURL(prevOptimistic.objectUrl);
+    } catch {}
+  }
+
+  // Apply optimistic UI immediately across all portals and mounted avatars
+  params.onOptimisticApplied?.(optimisticMetadata);
+  emitProfileImageSync({
+    uid: cleanUid,
+    profileImage: optimisticMetadata,
+    isOptimistic: true,
+  });
+  notifyAvatarSubscribers();
+
+  // Execute CDN signature, Cloudinary upload, and Firestore commit in background
+  void (async () => {
+    try {
+      const res = await uploadProfileImage(params.prepared, cleanUid, {
+        previousProfileImage: previousMeta,
+        portalContext: params.portalContext,
+        displayName: params.displayName,
+        department: params.department,
+        fixedVersion: optimisticVersion,
+        signal: controller.signal,
+      });
+
+      const isCurrentOp = latestOpSeqByUid.get(cleanUid) === nextOpSeq;
+      const isSignedOutOrSwitched = Boolean(auth?.currentUser?.uid && auth.currentUser.uid !== cleanUid);
+
+      if (!isCurrentOp || controller.signal.aborted || isSignedOutOrSwitched) {
+        return;
+      }
+
+      if (res.success && res.metadata) {
+        activeUploadControllers.delete(cleanUid);
+        const currentOpt = optimisticAvatarMap.get(cleanUid);
+        if (currentOpt && currentOpt.opSeq === nextOpSeq) {
+          optimisticAvatarMap.delete(cleanUid);
+          try {
+            URL.revokeObjectURL(currentOpt.objectUrl);
+          } catch {}
+        }
+
+        params.onCommitted?.(res.metadata, res.cleanupWarning);
+        emitProfileImageSync({
+          uid: cleanUid,
+          profileImage: res.metadata,
+          isOptimistic: false,
+          cleanupWarning: res.cleanupWarning,
+        });
+        notifyAvatarSubscribers();
+        emitBackgroundNotice({
+          id: `notice_${cleanUid}_${nextOpSeq}`,
+          uid: cleanUid,
+          status: 'success',
+          message: res.cleanupWarning || 'Profile photo updated.',
+          createdAt: Date.now(),
+        });
+        return;
+      }
+
+      // Background upload failed -> revert optimistic preview cleanly
+      activeUploadControllers.delete(cleanUid);
+      const currentOpt = optimisticAvatarMap.get(cleanUid);
+      if (currentOpt && currentOpt.opSeq === nextOpSeq) {
+        optimisticAvatarMap.delete(cleanUid);
+        try {
+          URL.revokeObjectURL(currentOpt.objectUrl);
+        } catch {}
+      }
+
+      const errorMessage =
+        res.error || 'Could not upload profile photo. Your previous photo was restored.';
+      params.onReverted?.(previousMeta, errorMessage);
+      emitProfileImageSync({
+        uid: cleanUid,
+        profileImage: previousMeta,
+        isOptimistic: false,
+        reverted: true,
+      });
+      notifyAvatarSubscribers();
+      emitBackgroundNotice({
+        id: `notice_${cleanUid}_${nextOpSeq}`,
+        uid: cleanUid,
+        status: 'error',
+        message: errorMessage,
+        createdAt: Date.now(),
+      });
+    } catch (err: any) {
+      if (latestOpSeqByUid.get(cleanUid) !== nextOpSeq || controller.signal.aborted) {
+        return;
+      }
+      activeUploadControllers.delete(cleanUid);
+      const currentOpt = optimisticAvatarMap.get(cleanUid);
+      if (currentOpt && currentOpt.opSeq === nextOpSeq) {
+        optimisticAvatarMap.delete(cleanUid);
+        try {
+          URL.revokeObjectURL(currentOpt.objectUrl);
+        } catch {}
+      }
+      const errorMessage =
+        err?.message || 'Could not upload profile photo. Your previous photo was restored.';
+      params.onReverted?.(previousMeta, errorMessage);
+      emitProfileImageSync({
+        uid: cleanUid,
+        profileImage: previousMeta,
+        isOptimistic: false,
+        reverted: true,
+      });
+      notifyAvatarSubscribers();
+      emitBackgroundNotice({
+        id: `notice_${cleanUid}_${nextOpSeq}`,
+        uid: cleanUid,
+        status: 'error',
+        message: errorMessage,
+        createdAt: Date.now(),
+      });
+    }
+  })();
+
+  return { operationId: nextOpSeq, optimisticMetadata };
+}
+
+/**
  * Clears the user's profile photo metadata in Firestore first,
  * syncs teacherProfiles/{uid} best-effort for faculty accounts, invalidates local ObjectURL cache,
  * and destroys the removed Cloudinary asset best-effort.
@@ -1096,7 +1683,7 @@ export async function removeProfileImage(params: {
   portalContext?: AvatarPortalContext;
   displayName?: string;
 }): Promise<RemoveProfileImageResult> {
-  const liveAuthUser = auth?.currentUser;
+  const liveAuthUser = auth?.currentUser || (await waitForAuthReadiness(2500));
   if (!liveAuthUser?.uid) {
     return {
       success: false,
@@ -1112,6 +1699,22 @@ export async function removeProfileImage(params: {
   }
 
   const authUid = liveAuthUser.uid;
+  const activeCtrl = activeUploadControllers.get(authUid);
+  if (activeCtrl) {
+    try {
+      activeCtrl.abort();
+    } catch {}
+    activeUploadControllers.delete(authUid);
+  }
+  latestOpSeqByUid.set(authUid, (latestOpSeqByUid.get(authUid) || 0) + 1);
+  const optEntry = optimisticAvatarMap.get(authUid);
+  if (optEntry) {
+    optimisticAvatarMap.delete(authUid);
+    try {
+      URL.revokeObjectURL(optEntry.objectUrl);
+    } catch {}
+  }
+
   const userDocRef = doc(db, 'users', authUid);
   let targetPublicId = params.previousProfileImage?.publicId || null;
   let isTeacherAccount = params.portalContext === 'teacher_portal';
@@ -1183,6 +1786,12 @@ export async function removeProfileImage(params: {
   }
 
   invalidateProfileImageCacheForUid(authUid);
+  emitProfileImageSync({
+    uid: authUid,
+    profileImage: null,
+    isOptimistic: false,
+  });
+  notifyAvatarSubscribers();
 
   if (targetPublicId && isValidProfileImagePublicIdForUid(targetPublicId, authUid)) {
     try {
@@ -1207,8 +1816,9 @@ export async function removeProfileImage(params: {
 export const removeStudentProfileImage = removeProfileImage;
 
 /**
- * Retrieves an authorized private profile image via our RBAC-enforced Cloudinary proxy
- * and returns a cached ObjectURL.
+ * Retrieves an authorized private profile image via optimistic cache, scoped memory cache,
+ * scoped IndexedDB persistent cache (for installed PWA & offline continuity), or our
+ * RBAC-enforced Cloudinary proxy after ensuring Firebase Auth has finished hydrating.
  */
 export async function resolveAuthorizedAvatarUrl(params: {
   viewer: Partial<AdminUser> | null | undefined;
@@ -1250,18 +1860,33 @@ export async function resolveAuthorizedAvatarUrl(params: {
   }
 
   const meta = target.profileImage;
+  const targetUid =
+    target.uid || (meta?.publicId ? extractProfileImageOwnerUid(meta.publicId) : '') || target.id || '';
+
+  // 1. Optimistic local preview for owner while background CDN upload is in flight
+  if (decision.reason === 'owner' && targetUid) {
+    const optimisticEntry = optimisticAvatarMap.get(targetUid);
+    if (optimisticEntry?.objectUrl) {
+      return {
+        status: 'loaded',
+        url: optimisticEntry.objectUrl,
+        version: optimisticEntry.version,
+      };
+    }
+  }
+
   if (!meta?.publicId) {
     return { status: 'empty', url: null };
   }
 
-  const targetUid =
-    target.uid || extractProfileImageOwnerUid(meta.publicId) || target.id || '';
   if (!targetUid) {
     return { status: 'empty', url: null };
   }
 
-  const cacheKey = makeCacheKey(targetUid, meta.version || 1, meta.publicId);
+  const scopeViewerUid = (viewer?.uid || auth?.currentUser?.uid || viewer?.id || '').trim() || targetUid;
+  const cacheKey = makeCacheKey(scopeViewerUid, targetUid, meta.version || 1, meta.publicId);
 
+  // 2. Fast in-memory ObjectURL cache
   const cached = avatarBlobCache.get(cacheKey);
   if (cached) {
     cached.accessedAt = Date.now();
@@ -1273,15 +1898,33 @@ export async function resolveAuthorizedAvatarUrl(params: {
     return existingPromise;
   }
 
-  if (!auth?.currentUser) {
-    return { status: 'error', url: null };
-  }
-
   const fetchPromise = (async (): Promise<AvatarResolveResult> => {
+    // 3. Persistent scoped IndexedDB blob cache (renders immediately on PWA cold launch / offline)
+    const persisted = await readPersistedAvatarBlob(cacheKey);
+    if (persisted?.blob && persisted.blob.size > 0) {
+      try {
+        const persistedUrl = URL.createObjectURL(persisted.blob);
+        evictOldestIfNeeded();
+        avatarBlobCache.set(cacheKey, {
+          objectUrl: persistedUrl,
+          version: meta.version || 1,
+          publicId: meta.publicId,
+          accessedAt: Date.now(),
+        });
+        return { status: 'loaded', url: persistedUrl, version: meta.version };
+      } catch {}
+    }
+
+    // 4. Wait for Firebase Auth cold-boot restoration before falling back to error
+    const liveAuthUser = auth?.currentUser || (await waitForAuthReadiness(AUTH_READY_WAIT_MS));
+    if (!liveAuthUser) {
+      return { status: 'error', url: null };
+    }
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), VIEW_FETCH_TIMEOUT_MS);
     try {
-      const idToken = await auth.currentUser!.getIdToken();
+      const idToken = await liveAuthUser.getIdToken();
       const url = `/api/profile-image/view/${encodeURIComponent(targetUid)}?v=${encodeURIComponent(
         String(meta.version || 1)
       )}&portal=${encodeURIComponent(portalContext)}`;
@@ -1317,6 +1960,17 @@ export async function resolveAuthorizedAvatarUrl(params: {
         accessedAt: Date.now(),
       });
       invalidateProfileImageCacheForUid(targetUid, cacheKey);
+
+      void writePersistedAvatarBlob({
+        cacheKey,
+        viewerUid: liveAuthUser.uid || scopeViewerUid,
+        targetUid,
+        version: meta.version || 1,
+        publicId: meta.publicId,
+        contentType: blob.type || 'image/webp',
+        blob,
+        savedAt: Date.now(),
+      }).catch(() => {});
 
       return { status: 'loaded', url: objectUrl, version: meta.version };
     } catch {

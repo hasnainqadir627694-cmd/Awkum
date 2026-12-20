@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useState } from 'react';
 import {
   ShieldCheck,
   Server,
@@ -11,12 +11,17 @@ import {
   Bell,
   Play,
   AlertTriangle,
+  Camera,
+  Trash2,
 } from 'lucide-react';
 import { runFirebaseHealthCheck, HealthCheckResult } from '../../lib/firebaseHealth';
 import { MASTER_ADMIN_EMAIL } from '../../lib/authService';
-import { AdminUser } from '../../data/adminData';
+import { AdminUser, ProfileImageMetadata } from '../../data/adminData';
 import { MasterAdminEmailVerificationCard } from './MasterAdminEmailVerificationCard';
 import { PwaNotificationSetupCard } from '../common/PwaNotificationSetupCard';
+import { UserAvatar } from '../common/UserAvatar';
+import { ProfileImageModal } from '../screens/ProfileImageModal';
+import { subscribeToProfileImageSync } from '../../lib/profileImageService';
 import {
   AdminSchedulerDiagnosticsResult,
   AdminSchedulerSimulationResult,
@@ -24,8 +29,16 @@ import {
   runAdminSchedulerSimulation,
 } from '../../lib/pwaNotificationService';
 
+const DeveloperProfileManager = lazy(() =>
+  import('./DeveloperProfileManager').then((m) => ({
+    default: m.DeveloperProfileManager,
+  }))
+);
+
 interface SettingsSecurityViewProps {
   currentUser?: AdminUser;
+  focusSection?: 'developer-profile' | 'team-members' | null;
+  focusTick?: number;
 }
 
 function getDefaultKarachiInputs(): { date: string; time: string } {
@@ -81,7 +94,11 @@ function formatSkipReasonLabel(reason: string | null): string {
   }
 }
 
-export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({ currentUser }) => {
+export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({
+  currentUser,
+  focusSection = null,
+  focusTick = 0,
+}) => {
   const [isChecking, setIsChecking] = useState(false);
   const [healthResult, setHealthResult] = useState<HealthCheckResult | null>(null);
 
@@ -96,6 +113,28 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({ curr
   const [isSimulating, setIsSimulating] = useState(false);
   const [simResult, setSimResult] = useState<AdminSchedulerSimulationResult | null>(null);
   const [simError, setSimError] = useState<string | null>(null);
+  const [profileImageOverride, setProfileImageOverride] = useState<
+    ProfileImageMetadata | null | undefined
+  >(undefined);
+  const [isPhotoModalOpen, setIsPhotoModalOpen] = useState(false);
+  const [initialRemoveConfirm, setInitialRemoveConfirm] = useState(false);
+
+  useEffect(() => {
+    setProfileImageOverride(undefined);
+  }, [currentUser?.uid, currentUser?.profileImage?.publicId, currentUser?.profileImage?.version]);
+
+  useEffect(() => {
+    const uid = currentUser?.uid || currentUser?.id;
+    if (!uid) return;
+    return subscribeToProfileImageSync((event) => {
+      if (event.uid !== uid) return;
+      setProfileImageOverride(event.profileImage);
+    });
+  }, [currentUser?.uid, currentUser?.id]);
+
+  const activeAdminProfileImage =
+    profileImageOverride !== undefined ? profileImageOverride : currentUser?.profileImage ?? null;
+  const hasAdminPhoto = Boolean(activeAdminProfileImage?.publicId);
 
   const loadSchedulerDiagnostics = async () => {
     setIsLoadingSchedDiag(true);
@@ -115,6 +154,23 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({ curr
   useEffect(() => {
     void loadSchedulerDiagnostics();
   }, []);
+
+  useEffect(() => {
+    if (!focusSection || focusTick <= 0) return;
+    const timer = window.setTimeout(() => {
+      const targetId =
+        focusSection === 'team-members'
+          ? 'my-team-management'
+          : 'developer-profile-management';
+      const target =
+        document.getElementById(targetId) ||
+        document.getElementById('developer-profile-management');
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 90);
+    return () => window.clearTimeout(timer);
+  }, [focusSection, focusTick]);
 
   const handleRunDiagnostics = async () => {
     setIsChecking(true);
@@ -156,20 +212,82 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({ curr
         </p>
       </div>
 
-      {/* 2. Master Admin Authority Badge */}
-      <div className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl flex items-center justify-between shadow-2xs">
-        <div className="flex items-center gap-3">
-          <div className="p-2.5 bg-[#493222] text-[#FFF9F1] rounded-2xl">
-            <ShieldCheck className="w-5 h-5" />
-          </div>
-          <div>
-            <h3 className="font-bold text-sm text-[#38271C]">Primary Master Administrator</h3>
-            <p className="text-xs text-[#806A56] font-mono">{MASTER_ADMIN_EMAIL}</p>
+      {/* 2. Master Admin Authority Badge & Profile Photo */}
+      <div className="p-4 sm:p-5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl flex flex-wrap items-center justify-between gap-4 shadow-2xs">
+        <div className="flex items-center gap-3.5 min-w-0">
+          {currentUser ? (
+            <button
+              type="button"
+              onClick={() => {
+                setInitialRemoveConfirm(false);
+                setIsPhotoModalOpen(true);
+              }}
+              aria-label={hasAdminPhoto ? 'Change administrator photo' : 'Add administrator photo'}
+              className="relative group shrink-0 rounded-full focus:outline-none focus:ring-2 focus:ring-[#493222] cursor-pointer"
+            >
+              <UserAvatar
+                name={currentUser.name}
+                target={{
+                  uid: currentUser.uid,
+                  id: currentUser.id,
+                  email: currentUser.email,
+                  profileImage: activeAdminProfileImage,
+                }}
+                viewer={{ ...currentUser, profileImage: activeAdminProfileImage }}
+                portalContext="admin_portal"
+                fallbackAvatarUrl={currentUser.avatarUrl}
+                size="md"
+                shape="circle"
+                tone="dark"
+                className="border-2 border-[#493222]"
+              />
+              <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[#493222] text-[#FFF9F1] border-2 border-[#FFF9F1] shadow-sm flex items-center justify-center group-hover:bg-[#38271C] transition-colors">
+                <Camera className="w-3 h-3" />
+              </span>
+            </button>
+          ) : (
+            <div className="p-2.5 bg-[#493222] text-[#FFF9F1] rounded-2xl">
+              <ShieldCheck className="w-5 h-5" />
+            </div>
+          )}
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="font-bold text-sm text-[#38271C]">Primary Master Administrator</h3>
+              <span className="px-2.5 py-0.5 bg-[#EAF2E9] text-[#668064] text-[10px] font-bold rounded-full">
+                Verified Active
+              </span>
+            </div>
+            <p className="text-xs text-[#806A56] font-mono truncate">{MASTER_ADMIN_EMAIL}</p>
           </div>
         </div>
-        <span className="px-3 py-1 bg-[#EAF2E9] text-[#668064] text-xs font-bold rounded-full">
-          Verified Active
-        </span>
+        {currentUser && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setInitialRemoveConfirm(false);
+                setIsPhotoModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span>{hasAdminPhoto ? 'Change Photo' : 'Add Photo'}</span>
+            </button>
+            {hasAdminPhoto && (
+              <button
+                type="button"
+                onClick={() => {
+                  setInitialRemoveConfirm(true);
+                  setIsPhotoModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FDE8E4]/70 hover:bg-[#FDE8E4] text-[#C84B31] border border-[#C84B31]/25 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Remove</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 2b. Master Admin Email Verification (Settings & Security only) */}
@@ -185,6 +303,22 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({ curr
           compact
         />
       )}
+
+      {/* 2d. Developer Profile Portfolio Management (Shared About Developer Page) */}
+      <section id="developer-profile-management" aria-label="Developer Profile Management">
+        <Suspense
+          fallback={
+            <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 text-xs text-[#806A56]">
+              Loading Developer Profile editor...
+            </div>
+          }
+        >
+          <DeveloperProfileManager
+            currentUser={currentUser}
+            initialTab={focusSection === 'team-members' ? 'my_team' : 'lead_developer'}
+          />
+        </Suspense>
+      </section>
 
       {/* 3. System Health & Infrastructure Diagnostics */}
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 shadow-2xs space-y-4">
@@ -625,6 +759,28 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({ curr
           </div>
         </div>
       </div>
+
+      {currentUser && (
+        <ProfileImageModal
+          isOpen={isPhotoModalOpen}
+          onClose={() => {
+            setIsPhotoModalOpen(false);
+            setInitialRemoveConfirm(false);
+          }}
+          displayName={currentUser.name || 'Master Administrator'}
+          department={currentUser.department || 'Institutional Administration'}
+          portalContext="admin_portal"
+          initialConfirmRemove={initialRemoveConfirm}
+          currentProfileImage={activeAdminProfileImage}
+          viewer={{ ...currentUser, profileImage: activeAdminProfileImage }}
+          onSaved={(meta) => {
+            setProfileImageOverride(meta);
+          }}
+          onRemoved={() => {
+            setProfileImageOverride(null);
+          }}
+        />
+      )}
     </div>
   );
 };

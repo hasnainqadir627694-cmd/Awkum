@@ -1,9 +1,10 @@
 import React, { useState, useMemo } from 'react';
-import { Calendar, FileDown, ArrowLeft, Check, X, ShieldCheck } from 'lucide-react';
+import { Calendar, FileDown, ArrowLeft, Check, X, ShieldCheck, RefreshCw } from 'lucide-react';
 import { ClassStudentItem } from '../../data/classRosterData';
 import { RepresentativeRoleType, StudentGender } from '../../data/adminData';
 import { AttendanceSession } from '../../lib/attendanceService';
 import { generateWeeklyAttendancePDF } from '../../lib/pdfReportService';
+import { getKarachiDateTime } from '../../lib/scheduleEngine';
 
 interface CRWeeklyReportViewProps {
   assignedClass: string;
@@ -12,6 +13,8 @@ interface CRWeeklyReportViewProps {
   representativeMode?: RepresentativeRoleType;
   genderScope?: StudentGender;
   onBackToDashboard: () => void;
+  onRefresh?: () => void;
+  isRefreshing?: boolean;
 }
 
 export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
@@ -21,6 +24,8 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
   representativeMode = 'cr',
   genderScope,
   onBackToDashboard,
+  onRefresh,
+  isRefreshing = false,
 }) => {
   const isGR = representativeMode === 'gr';
   const resolvedGenderScope: StudentGender = genderScope || (isGR ? 'female' : 'male');
@@ -29,28 +34,34 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
     resolvedGenderScope === 'female'
       ? Boolean(s.femaleTrack?.finalized)
       : Boolean(s.maleTrack?.finalized || (!s.femaleTrack && s.finalized));
-  // Helper to get Monday of current week
-  const getMondayOfCurrentWeek = (d: Date = new Date()) => {
-    const date = new Date(d);
-    const day = date.getDay();
-    const diff = date.getDate() - day + (day === 0 ? -6 : 1);
-    return new Date(date.setDate(diff));
+  // Helper to get Monday of current week anchored at noon UTC for Asia/Karachi date
+  const getMondayOfCurrentWeek = () => {
+    const k = getKarachiDateTime();
+    const [y, m, dayNum] = k.dateString.split('-').map((n) => parseInt(n, 10));
+    const anchor = new Date(Date.UTC(y, (m || 1) - 1, dayNum || 1, 12, 0, 0));
+    const dow = anchor.getUTCDay();
+    const distanceToMonday = (dow + 6) % 7;
+    return new Date(anchor.getTime() - distanceToMonday * 24 * 60 * 60 * 1000);
   };
 
   const [currentWeekStart, setCurrentWeekStart] = useState<Date>(() => getMondayOfCurrentWeek());
 
-  // Compute 7 days of the week starting from currentWeekStart
+  // Compute 7 days of the week starting from currentWeekStart in Asia/Karachi
   const weekDays = useMemo(() => {
     const days: { dateStr: string; display: string; dayName: string; dateObj: Date }[] = [];
     for (let i = 0; i < 7; i++) {
-      const d = new Date(currentWeekStart);
-      d.setDate(currentWeekStart.getDate() + i);
-      const year = d.getFullYear();
-      const month = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      const dateStr = `${year}-${month}-${day}`;
-      const display = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-      const dayName = d.toLocaleDateString('en-US', { weekday: 'short' });
+      const d = new Date(currentWeekStart.getTime() + i * 24 * 60 * 60 * 1000);
+      const karachiD = getKarachiDateTime(d);
+      const dateStr = karachiD.dateString;
+      const display = d.toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        timeZone: 'Asia/Karachi',
+      });
+      const dayName = d.toLocaleDateString('en-US', {
+        weekday: 'short',
+        timeZone: 'Asia/Karachi',
+      });
       days.push({ dateStr, display, dayName, dateObj: d });
     }
     return days;
@@ -58,7 +69,7 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
 
   const weekStartDateStr = weekDays[0].display;
   const weekEndDateStr = weekDays[6].display;
-  const yearStr = currentWeekStart.getFullYear();
+  const yearStr = weekDays[0].dateStr.slice(0, 4);
 
   // Filter sessions occurring within this week for the active gender track
   const weekSessions = useMemo(() => {
@@ -67,23 +78,28 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
   }, [sessions, weekDays, resolvedGenderScope]);
 
   const handlePrevWeek = () => {
-    const prev = new Date(currentWeekStart);
-    prev.setDate(prev.getDate() - 7);
-    setCurrentWeekStart(prev);
+    setCurrentWeekStart((prev) => new Date(prev.getTime() - 7 * 24 * 60 * 60 * 1000));
   };
 
   const handleNextWeek = () => {
-    const next = new Date(currentWeekStart);
-    next.setDate(next.getDate() + 7);
-    setCurrentWeekStart(next);
+    setCurrentWeekStart((prev) => new Date(prev.getTime() + 7 * 24 * 60 * 60 * 1000));
   };
 
   const handleExportPDF = () => {
-    generateWeeklyAttendancePDF(assignedClass, weekStartDateStr, weekEndDateStr, String(yearStr), roster, weekSessions);
+    if (weekSessions.length === 0) return;
+    generateWeeklyAttendancePDF(
+      assignedClass,
+      weekStartDateStr,
+      weekEndDateStr,
+      String(yearStr),
+      roster,
+      weekSessions,
+      { representativeMode, genderScope: resolvedGenderScope }
+    );
   };
 
   return (
-    <div className="space-y-4 pb-20">
+    <div className="space-y-4 pb-20 md:pb-4">
       {/* Top Header */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -109,14 +125,34 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleExportPDF}
-          className="px-4 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer self-start sm:self-auto"
-        >
-          <FileDown className="w-4 h-4" />
-          <span>Export Weekly PDF</span>
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          {onRefresh && (
+            <button
+              type="button"
+              disabled={isRefreshing}
+              onClick={onRefresh}
+              className="px-3 py-2 bg-[#FFF9F1] hover:bg-[#EFE3D3] border border-[#E6D8C7] text-[#493222] text-xs font-bold rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              title="Refresh weekly attendance data"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={weekSessions.length === 0}
+            onClick={handleExportPDF}
+            title={
+              weekSessions.length === 0
+                ? 'No finalized sessions available to export for this week'
+                : 'Export Weekly PDF'
+            }
+            className="px-4 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+          >
+            <FileDown className="w-4 h-4" />
+            <span>Export Weekly PDF</span>
+          </button>
+        </div>
       </div>
 
       {/* Week Navigation Bar */}
@@ -166,29 +202,33 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
               {roster.map((st) => {
                 let studentPresent = 0;
                 let studentAbsent = 0;
-                let finalizedSessionsCount = 0;
 
                 const dayStatuses = weekDays.map((d) => {
                   const sess = weekSessions.find((s) => s.date === d.dateStr);
-                  if (!sess || !sess.finalized) {
+                  if (!sess || !isTrackFinalized(sess)) {
                     return { type: 'not_recorded', label: '—' };
                   }
-                  finalizedSessionsCount++;
-                  const rec = sess.records[st.rollNumber];
-                  if (!rec) {
-                    studentAbsent++;
-                    return { type: 'absent', label: '✕' };
+                  const rec =
+                    sess.records?.[st.rollNumber] ||
+                    Object.values(sess.records || {}).find(
+                      (r) =>
+                        (st.uid && r.studentUid === st.uid) ||
+                        (st.id && r.studentId === st.id) ||
+                        r.rollNumber === st.rollNumber
+                    );
+                  if (!rec || rec.status === 'unmarked') {
+                    return { type: 'unmarked', label: '•' };
                   }
                   if (rec.status === 'present') {
                     studentPresent++;
                     return { type: 'present', label: '✓' };
-                  } else {
-                    studentAbsent++;
-                    return { type: 'absent', label: '✕' };
                   }
+                  studentAbsent++;
+                  return { type: 'absent', label: '✕' };
                 });
 
-                const rate = finalizedSessionsCount > 0 ? Math.round((studentPresent / finalizedSessionsCount) * 100) : 0;
+                const markedTotal = studentPresent + studentAbsent;
+                const rate = markedTotal > 0 ? Math.round((studentPresent / markedTotal) * 100) : null;
 
                 return (
                   <tr key={st.id} className="hover:bg-[#F8F0E5]/50 transition-colors">
@@ -210,6 +250,14 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
                             ✕
                           </span>
                         )}
+                        {ds.type === 'unmarked' && (
+                          <span
+                            className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-[#FFF3CD]/80 text-[#856404] text-[10px]"
+                            title="Unmarked"
+                          >
+                            •
+                          </span>
+                        )}
                         {ds.type === 'not_recorded' && (
                           <span className="text-[#806A56]/50 font-normal">—</span>
                         )}
@@ -217,7 +265,9 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
                     ))}
                     <td className="p-3 text-center font-bold text-[#668064]">{studentPresent}</td>
                     <td className="p-3 text-center font-bold text-[#C84B31]">{studentAbsent}</td>
-                    <td className="p-3 text-center font-extrabold text-[#493222]">{rate}%</td>
+                    <td className="p-3 text-center font-extrabold text-[#493222]">
+                      {rate === null ? '—' : `${rate}%`}
+                    </td>
                   </tr>
                 );
               })}

@@ -22,7 +22,6 @@ export interface SubjectDeletionAuditResponse {
   announcementsCount: number;
   questionsCount: number;
   schedulesCount: number;
-  quizzesCount?: number;
   attendanceSessionsCount?: number;
   invitationsCount: number;
   unclaimedInvitationsCount?: number;
@@ -227,6 +226,7 @@ export interface AcademicClassDeletionAuditResponse {
   subjectsCount: number;
   enrollmentsCount: number;
   activeCRCount: number;
+  activeGRCount?: number;
   totalDependencies: number;
   hasDependencies: boolean;
 }
@@ -240,6 +240,7 @@ export interface SectionDeletionAuditResponse {
   subjectsCount: number;
   enrollmentsCount: number;
   activeCRCount: number;
+  activeGRCount?: number;
   totalDependencies: number;
   hasDependencies: boolean;
 }

@@ -7,13 +7,11 @@ import {
   buildOfflineScopeKey,
   createOfflineCacheController,
   formatCachedTimestamp,
-  sanitizeCachedAnnouncementsPayload,
   sanitizeCachedOverridesPayload,
   sanitizeCachedSchedulePayload,
   type OfflineRpcTransport,
 } from '../offlineCacheService';
 import type { RecurringSchedule, ScheduleOverrideItem } from '../scheduleEngine';
-import type { NoticeItem } from '../../data/portalData';
 
 /**
  * Minimal spec-faithful in-memory IndexedDB mock that allows executing
@@ -373,26 +371,7 @@ const SAMPLE_OVERRIDES: ScheduleOverrideItem[] = [
   },
 ];
 
-const SAMPLE_ANNOUNCEMENTS: NoticeItem[] = [
-  {
-    id: 'ann-1',
-    title: 'Midterm Date Sheet Published',
-    content: 'BSSE Section B midterm exams begin next Monday at 9:00 AM.',
-    department: 'Abdul Wali Khan University Mardan',
-    date: 'Nov 21, 2026',
-    urgent: true,
-  },
-  {
-    id: 'ann-2',
-    title: 'Campus Wi-Fi Maintenance Window',
-    content: 'Wi-Fi in Garden Campus Block C will undergo maintenance from 1 PM to 3 PM.',
-    department: 'Abdul Wali Khan University Mardan',
-    date: 'Nov 20, 2026',
-    urgent: false,
-  },
-];
-
-test('SW IndexedDB layer persists Weekly Schedule & Latest Announcements across simulated page refreshes and serves virtual /__sw_cache__ endpoints offline', async () => {
+test('SW IndexedDB layer persists Weekly Schedule across simulated page refreshes and serves virtual /__sw_cache__ endpoints offline', async () => {
   const sw = createServiceWorkerSandbox();
   await sw.dispatchLifecycle('install');
   await sw.dispatchLifecycle('activate');
@@ -410,14 +389,6 @@ test('SW IndexedDB layer persists Weekly Schedule & Latest Announcements across 
   assert.ok(savedSchedule);
   assert.equal(savedSchedule!.cachedAt, nowMs);
 
-  const savedAnnouncements = await sessionOneClient.cacheLatestAnnouncements({
-    uid: 'student-uid-1',
-    classId: 'BSSE B',
-    items: SAMPLE_ANNOUNCEMENTS,
-  });
-  assert.ok(savedAnnouncements);
-  assert.equal(savedAnnouncements!.items.length, 2);
-
   // Simulate full browser page refresh while OFFLINE (brand new client controller instance!)
   const refreshedOfflineClient = createOfflineCacheController(sw.transport);
 
@@ -431,14 +402,6 @@ test('SW IndexedDB layer persists Weekly Schedule & Latest Announcements across 
   assert.equal(restoredSchedule!.overrides.length, 1);
   assert.equal(restoredSchedule!.overrides[0].rescheduledRoom, 'Auditorium 1');
 
-  const restoredAnnouncements = await refreshedOfflineClient.getCachedLatestAnnouncements({
-    uid: 'student-uid-1',
-    classId: 'BSSE B',
-  });
-  assert.ok(restoredAnnouncements);
-  assert.equal(restoredAnnouncements!.items.length, 2);
-  assert.equal(restoredAnnouncements!.items[0].title, 'Midterm Date Sheet Published');
-
   // Verify virtual SW fetch endpoints return IndexedDB records directly while offline
   const scopeKey = buildOfflineScopeKey('student-uid-1', 'BSSE B');
   const scheduleHttp = await sw.dispatchFetch(
@@ -449,14 +412,6 @@ test('SW IndexedDB layer persists Weekly Schedule & Latest Announcements across 
   const scheduleJson = await scheduleHttp.json();
   assert.equal(scheduleJson.ok, true);
   assert.equal(scheduleJson.data.schedule.items[0].subjectCode, 'PF101');
-
-  const announcementsHttp = await sw.dispatchFetch(
-    `https://classhub.awkum.edu.pk/__sw_cache__/announcements?scopeKey=${encodeURIComponent(scopeKey)}`
-  );
-  assert.equal(announcementsHttp.status, 200);
-  const announcementsJson = await announcementsHttp.json();
-  assert.equal(announcementsJson.ok, true);
-  assert.equal(announcementsJson.data.items.length, 2);
 
   // Verify offline page refresh navigation serves cached /index.html cleanly
   const navResponse = await sw.dispatchFetch('https://classhub.awkum.edu.pk/schedule', 'navigate');
@@ -477,11 +432,6 @@ test('SW IndexedDB strictly isolates students/sections, keeps offline session no
     schedule: { ...SAMPLE_SCHEDULE, id: 'schedule_bsse_a', classId: 'BSSE A' },
     overrides: [],
   });
-  await client.cacheLatestAnnouncements({
-    uid: 'student-a',
-    classId: 'BSSE A',
-    items: [SAMPLE_ANNOUNCEMENTS[0]],
-  });
   await client.cacheOfflineStudentSession({
     uid: 'student-a',
     email: 'student.a@awkum.edu.pk',
@@ -492,9 +442,8 @@ test('SW IndexedDB strictly isolates students/sections, keeps offline session no
     academicSession: 'Fall 2026',
   });
 
-  // Different student cannot read Student A's cached schedule, announcements, or offline session
+  // Different student cannot read Student A's cached schedule or offline session
   assert.equal(await client.getCachedWeeklySchedule({ uid: 'student-b', classId: 'BSSE A' }), null);
-  assert.equal(await client.getCachedLatestAnnouncements({ uid: 'student-b', classId: 'BSSE A' }), null);
   assert.equal(await client.getCachedOfflineStudentSession('student-b'), null);
 
   // Matching student reads read-only session metadata (zero admin/CR privilege fields stored)
@@ -507,7 +456,6 @@ test('SW IndexedDB strictly isolates students/sections, keeps offline session no
   // Logout wipes all IndexedDB object stores
   await client.clearOfflineCache();
   assert.equal(await client.getCachedWeeklySchedule({ uid: 'student-a', classId: 'BSSE A' }), null);
-  assert.equal(await client.getCachedLatestAnnouncements({ uid: 'student-a', classId: 'BSSE A' }), null);
   assert.equal(await client.getCachedOfflineStudentSession('student-a'), null);
 });
 
@@ -515,7 +463,6 @@ test('Offline sanitization helpers, scheduleService offline guard, App.tsx logou
   assert.equal(buildOfflineScopeKey('uid-1', 'BSSE  Section B'), 'uid-1::bsse_section_b');
   assert.equal(sanitizeCachedSchedulePayload(null), null);
   assert.equal(sanitizeCachedOverridesPayload(undefined).length, 0);
-  assert.equal(sanitizeCachedAnnouncementsPayload(SAMPLE_ANNOUNCEMENTS).length, 2);
   assert.ok(formatCachedTimestamp(Date.now()).length > 0);
 
   const scheduleServiceSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/scheduleService.ts'), 'utf8');
@@ -524,7 +471,6 @@ test('Offline sanitization helpers, scheduleService offline guard, App.tsx logou
   const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
   assert.ok(appSrc.includes('clearOfflineCacheInSW'));
   assert.ok(appSrc.includes('cacheWeeklyScheduleInSW'));
-  assert.ok(appSrc.includes('cacheLatestAnnouncementsInSW'));
   assert.ok(appSrc.includes('<OfflineBanner'));
 
   const manifestJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'public/manifest.json'), 'utf8'));

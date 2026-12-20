@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Calendar, UserCheck, AlertCircle, CheckCircle, Clock } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Calendar, AlertTriangle, RefreshCw } from 'lucide-react';
 import {
   AcademicSection,
   ClassSection,
@@ -20,9 +20,14 @@ import {
 } from '../../lib/academicStructurePolicy';
 import {
   AttendanceSession,
+  fetchDailyAttendanceSessionsByDate,
   formatDateKey,
-  getDailyAttendanceSession,
+  matchAttendanceSessionForSection,
 } from '../../lib/attendanceService';
+import {
+  computeCombinedSectionAttendanceSummary,
+  computeSectionRepresentativeCoverage,
+} from '../../lib/smartAttendancePolicy';
 
 interface AttendanceOverviewViewProps {
   users?: AdminUser[];
@@ -33,8 +38,9 @@ export const AttendanceOverviewView: React.FC<AttendanceOverviewViewProps> = ({ 
   const [classesList, setClassesList] = useState<ClassSection[]>([]);
   const [academicSections, setAcademicSections] = useState<AcademicSection[]>([]);
   const [enrollments, setEnrollments] = useState<StudentEnrollment[]>([]);
-  const [sessionsMap, setSessionsMap] = useState<Record<string, AttendanceSession | null>>({});
+  const [sessionsForDate, setSessionsForDate] = useState<AttendanceSession[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [lastUpdatedLabel, setLastUpdatedLabel] = useState<string | null>(null);
 
   const safeUsers = Array.isArray(users)
     ? users.filter(
@@ -68,35 +74,29 @@ export const AttendanceOverviewView: React.FC<AttendanceOverviewViewProps> = ({ 
     };
   }, []);
 
-  useEffect(() => {
-    let isMounted = true;
-    setIsLoading(true);
-
-    const loadSessions = async () => {
-      const results: Record<string, AttendanceSession | null> = {};
-      for (const cls of classesList) {
-        const classKey = `${cls.class} ${cls.section}`;
-        try {
-          const session = await getDailyAttendanceSession(classKey, selectedDate);
-          results[classKey] = session;
-        } catch {
-          results[classKey] = null;
-        }
-      }
-      if (isMounted) {
-        setSessionsMap(results);
+  const loadSessionsForDate = useCallback(
+    async (date: string, forceRefresh = false) => {
+      setIsLoading(true);
+      try {
+        const list = await fetchDailyAttendanceSessionsByDate(date, { forceRefresh });
+        setSessionsForDate(list);
+        setLastUpdatedLabel(
+          new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        );
+      } catch {
+        setSessionsForDate([]);
+      } finally {
         setIsLoading(false);
       }
-    };
+    },
+    []
+  );
 
-    loadSessions();
+  useEffect(() => {
+    void loadSessionsForDate(selectedDate, false);
+  }, [selectedDate, loadSessionsForDate]);
 
-    return () => {
-      isMounted = false;
-    };
-  }, [selectedDate, classesList]);
-
-  // Derive real statistics strictly scoped per section
+  // Derive real combined & gender-scoped statistics strictly per section
   const attendanceSections = classesList.map((cls, idx) => {
     const classKey = `${cls.class} ${cls.section}`;
     const rowId = cls.id || `${classKey}_${idx}`;
@@ -120,71 +120,71 @@ export const AttendanceOverviewView: React.FC<AttendanceOverviewViewProps> = ({ 
       },
       includeSuspended: false,
     });
-    const assignedCR = sectionStudents.find((u) => isUserCR(u));
-    const assignedGR = sectionStudents.find((u) => isUserGR(u));
+
+    const assignedCR =
+      sectionStudents.find((u) => isUserCR(u)) ||
+      (matchedAcademicSec?.assignedCRUid
+        ? safeUsers.find((u) => u.uid === matchedAcademicSec.assignedCRUid && isUserCR(u))
+        : undefined);
+    const assignedGR =
+      sectionStudents.find((u) => isUserGR(u)) ||
+      (matchedAcademicSec?.assignedGRUid
+        ? safeUsers.find((u) => u.uid === matchedAcademicSec.assignedGRUid && isUserGR(u))
+        : undefined);
+
+    const assignedCRName = assignedCR?.name || matchedAcademicSec?.assignedCRName || null;
+    const assignedGRName = assignedGR?.name || matchedAcademicSec?.assignedGRName || null;
+
     const maleCount = sectionStudents.filter(
       (u) => normalizeStudentGender(u.gender, 'male') === 'male'
     ).length;
     const femaleCount = sectionStudents.filter(
       (u) => normalizeStudentGender(u.gender, 'male') === 'female'
     ).length;
-    const enrolledStudents = sectionStudents.length;
 
-    const session = sessionsMap[classKey];
-    const maleFinalized = Boolean(session?.maleTrack?.finalized || (session?.finalized && !session?.maleTrack && !session?.femaleTrack));
-    const femaleFinalized = Boolean(session?.femaleTrack?.finalized || (session?.finalized && !session?.maleTrack && !session?.femaleTrack));
-    const hasAnyTrackFinalized = maleFinalized || femaleFinalized || Boolean(session?.finalized);
-    const allActiveTracksFinalized =
-      Boolean(session?.finalized) ||
-      ((maleCount === 0 || maleFinalized) && (femaleCount === 0 || femaleFinalized) && (maleCount > 0 || femaleCount > 0));
+    const coverage = computeSectionRepresentativeCoverage({
+      hasCR: Boolean(assignedCR || matchedAcademicSec?.assignedCRUid),
+      hasGR: Boolean(assignedGR || matchedAcademicSec?.assignedGRUid),
+    });
 
-    const authorityParts: string[] = [];
-    if (assignedCR) authorityParts.push(`CR: ${assignedCR.name}`);
-    if (assignedGR) authorityParts.push(`GR: ${assignedGR.name}`);
-    const authorityLabel =
-      authorityParts.length > 0
-        ? authorityParts.join(' · ')
-        : session?.recordedByName || 'Unassigned';
+    const matchedSession = matchAttendanceSessionForSection(
+      sessionsForDate,
+      classKey,
+      cls.sectionId || matchedAcademicSec?.id
+    );
 
-    if (session && hasAnyTrackFinalized) {
-      const statusLabel = allActiveTracksFinalized
-        ? ('Marked' as const)
-        : maleFinalized
-          ? ('BoysOnly' as const)
-          : ('GirlsOnly' as const);
-      return {
-        id: rowId,
-        section: classKey,
-        cr: authorityLabel,
-        total: session.totalEnrolled || enrolledStudents,
-        present: session.presentCount,
-        absent: session.absentCount,
-        percentage: session.attendancePercentage,
-        status: statusLabel,
-      };
-    }
+    const summary = computeCombinedSectionAttendanceSummary({
+      session: matchedSession,
+      enrolledMaleCount: maleCount,
+      enrolledFemaleCount: femaleCount,
+      assignedCRName,
+      assignedGRName,
+    });
 
     return {
       id: rowId,
       section: classKey,
-      cr: authorityLabel,
-      total: enrolledStudents,
-      present: 0,
-      absent: 0,
-      percentage: 0,
-      status: (assignedCR || assignedGR ? 'Pending' : 'No Rep') as 'Pending' | 'No Rep',
+      coverage,
+      summary,
+      assignedCRName,
+      assignedGRName,
     };
   });
 
-  const finalizedSections = attendanceSections.filter(
-    (s) => s.status === 'Marked' || s.status === 'BoysOnly' || s.status === 'GirlsOnly'
+  const reportingSections = attendanceSections.filter((s) => s.summary.hasAnyTrackFinalized);
+  const completedSections = attendanceSections.filter((s) => s.summary.allTracksFinalized);
+  const totalPresent = reportingSections.reduce((acc, s) => acc + s.summary.combinedPresent, 0);
+  const totalAbsent = reportingSections.reduce((acc, s) => acc + s.summary.combinedAbsent, 0);
+  const totalReportingEnrolled = reportingSections.reduce(
+    (acc, s) =>
+      acc +
+      (s.summary.boys.finalized ? s.summary.boys.enrolled : 0) +
+      (s.summary.girls.finalized ? s.summary.girls.enrolled : 0),
+    0
   );
-  const totalPresent = finalizedSections.reduce((acc, s) => acc + s.present, 0);
-  const totalAbsent = finalizedSections.reduce((acc, s) => acc + s.absent, 0);
-  const totalFinalizedEnrolled = finalizedSections.reduce((acc, s) => acc + s.total, 0);
   const averageRate =
-    totalFinalizedEnrolled > 0
-      ? Math.round((totalPresent / totalFinalizedEnrolled) * 100)
+    totalReportingEnrolled > 0
+      ? Math.round((totalPresent / totalReportingEnrolled) * 100)
       : 0;
 
   return (
@@ -194,18 +194,35 @@ export const AttendanceOverviewView: React.FC<AttendanceOverviewViewProps> = ({ 
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Institutional Attendance Overview</h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Real daily whole-class attendance records merged from authorized Class Representatives (CR) &amp; Girl Representatives (GR)
+            Real daily whole-class attendance records merged from authorized Class Representatives (CR · Boys) &amp; Girl Representatives (GR · Girls)
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <Calendar className="w-4 h-4 text-[#806A56]" />
-          <input
-            type="date"
-            value={selectedDate}
-            onChange={(e) => setSelectedDate(e.target.value)}
-            className="px-3 py-1.5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl text-xs font-bold text-[#38271C]"
-          />
+        <div className="flex items-center gap-2 flex-wrap">
+          {lastUpdatedLabel && (
+            <span className="text-[11px] font-medium text-[#806A56]">
+              Synced {lastUpdatedLabel}
+            </span>
+          )}
+          <div className="flex items-center gap-2">
+            <Calendar className="w-4 h-4 text-[#806A56]" />
+            <input
+              type="date"
+              value={selectedDate}
+              onChange={(e) => setSelectedDate(e.target.value)}
+              className="px-3 py-1.5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl text-xs font-bold text-[#38271C]"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadSessionsForDate(selectedDate, true)}
+            disabled={isLoading}
+            className="min-h-[34px] px-3 py-1.5 bg-[#FFF9F1] hover:bg-[#EFE3D3] border border-[#E6D8C7] rounded-xl text-xs font-bold text-[#493222] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            title="Refresh daily attendance across all sections"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <span>{isLoading ? 'Refreshing...' : 'Refresh'}</span>
+          </button>
         </div>
       </div>
 
@@ -215,22 +232,24 @@ export const AttendanceOverviewView: React.FC<AttendanceOverviewViewProps> = ({ 
           <span className="text-xs font-bold text-[#806A56]">Campus Daily Average</span>
           <div className="flex items-baseline justify-between mt-2">
             <span className="text-3xl font-bold text-[#38271C]">
-              {finalizedSections.length > 0 ? `${averageRate}%` : '0%'}
+              {reportingSections.length > 0 ? `${averageRate}%` : '0%'}
             </span>
             <span className="text-xs font-semibold text-[#806A56]">
-              {finalizedSections.length > 0 ? `${finalizedSections.length} sections reporting` : 'Awaiting submissions'}
+              {reportingSections.length > 0 ? `${reportingSections.length} sections reporting` : 'Awaiting submissions'}
             </span>
           </div>
         </div>
 
         <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs">
-          <span className="text-xs font-bold text-[#806A56]">Sections Finalized</span>
+          <span className="text-xs font-bold text-[#806A56]">Sections Completed (CR &amp; GR)</span>
           <div className="flex items-baseline justify-between mt-2">
             <span className="text-3xl font-bold text-[#38271C]">
-              {finalizedSections.length} / {attendanceSections.length}
+              {completedSections.length} / {attendanceSections.length}
             </span>
             <span className="text-xs font-semibold text-[#806A56]">
-              {finalizedSections.length === attendanceSections.length && attendanceSections.length > 0
+              {reportingSections.length > completedSections.length
+                ? `${reportingSections.length - completedSections.length} partial`
+                : completedSections.length === attendanceSections.length && attendanceSections.length > 0
                 ? 'All complete'
                 : 'In progress'}
             </span>
@@ -241,7 +260,7 @@ export const AttendanceOverviewView: React.FC<AttendanceOverviewViewProps> = ({ 
           <span className="text-xs font-bold text-[#806A56]">Active Students Present</span>
           <div className="flex items-baseline justify-between mt-2">
             <span className="text-3xl font-bold text-[#38271C]">
-              {totalPresent} / {totalFinalizedEnrolled}
+              {totalPresent} / {totalReportingEnrolled}
             </span>
             <span className="text-xs font-semibold text-[#806A56]">
               {totalAbsent} recorded absent
@@ -250,60 +269,126 @@ export const AttendanceOverviewView: React.FC<AttendanceOverviewViewProps> = ({ 
         </div>
       </div>
 
-      {/* 3. Section-Wise Breakdown Table */}
+      {/* 3. Section-Wise Combined + Boys/Girls Breakdown Table */}
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl overflow-hidden shadow-2xs">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="bg-[#F8F0E5]/80 text-[#806A56] uppercase text-[10px] tracking-wider font-bold border-b border-[#E6D8C7]">
               <tr>
                 <th className="py-3 px-4">Section</th>
-                <th className="py-3 px-4">Marking Authority (CR / GR)</th>
-                <th className="py-3 px-4">Present</th>
-                <th className="py-3 px-4">Absent</th>
+                <th className="py-3 px-4">CR (Boys) &amp; GR (Girls)</th>
+                <th className="py-3 px-4">Boys (CR)</th>
+                <th className="py-3 px-4">Girls (GR)</th>
+                <th className="py-3 px-4">Combined</th>
                 <th className="py-3 px-4">Rate</th>
                 <th className="py-3 px-4">Status</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E6D8C7]/50 text-[#38271C]">
-              {attendanceSections.map((sec) => (
-                <tr key={sec.id} className="hover:bg-[#F3E9DD]/40 transition-colors">
-                  <td className="py-3.5 px-4 font-bold text-[#38271C]">{sec.section}</td>
-                  <td className="py-3.5 px-4 text-[#806A56] font-medium">{sec.cr}</td>
-                  <td className="py-3.5 px-4 font-bold text-[#668064] tabular-nums">{sec.present}</td>
-                  <td className="py-3.5 px-4 font-bold text-[#C84B31] tabular-nums">{sec.absent}</td>
-                  <td className="py-3.5 px-4">
-                    <div className="flex items-center gap-2">
-                      <div className="w-20 bg-[#E6D8C7]/50 h-2 rounded-full overflow-hidden">
-                        <div style={{ width: `${sec.percentage}%` }} className="bg-[#668064] h-full" />
-                      </div>
-                      <span className="font-bold tabular-nums">{sec.percentage}%</span>
-                    </div>
-                  </td>
-                  <td className="py-3.5 px-4">
-                    <span
-                      className={`px-2.5 py-0.5 text-[10px] font-bold rounded-full ${
-                        sec.status === 'Marked'
-                          ? 'bg-[#EAF2E9] text-[#668064]'
-                          : sec.status === 'BoysOnly' || sec.status === 'GirlsOnly'
-                          ? 'bg-[#F0F5FA] text-[#3A7BD5]'
-                          : sec.status === 'Pending'
-                          ? 'bg-[#FFF3CD] text-[#B78103]'
-                          : 'bg-[#F8F0E5] text-[#806A56]'
-                      }`}
-                    >
-                      {sec.status === 'Marked'
-                        ? 'Finalized'
-                        : sec.status === 'BoysOnly'
-                        ? 'Boys Marked · Awaiting GR'
-                        : sec.status === 'GirlsOnly'
-                        ? 'Girls Marked · Awaiting CR'
-                        : sec.status === 'Pending'
-                        ? 'Awaiting Roll Call'
-                        : 'No CR / GR Assigned'}
-                    </span>
+              {attendanceSections.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-10 px-4 text-center text-xs text-[#806A56]">
+                    {isLoading ? 'Loading section attendance records...' : 'No active sections configured yet.'}
                   </td>
                 </tr>
-              ))}
+              ) : (
+                attendanceSections.map(({ id, section, coverage, summary, assignedCRName, assignedGRName }) => (
+                  <tr key={id} className="hover:bg-[#F3E9DD]/40 transition-colors">
+                    <td className="py-3.5 px-4">
+                      <div className="font-bold text-[#38271C]">{section}</div>
+                      {(coverage.missingCR || coverage.missingGR) && (
+                        <div className="flex flex-wrap items-center gap-1 mt-1">
+                          {coverage.missingCR && (
+                            <span className="px-1.5 py-0.5 bg-[#FFF3CD] text-[#856404] border border-[#F0D597] text-[9px] font-bold rounded inline-flex items-center gap-0.5">
+                              <AlertTriangle className="w-2.5 h-2.5" /> Missing CR
+                            </span>
+                          )}
+                          {coverage.missingGR && (
+                            <span className="px-1.5 py-0.5 bg-[#FFF3CD] text-[#856404] border border-[#F0D597] text-[9px] font-bold rounded inline-flex items-center gap-0.5">
+                              <AlertTriangle className="w-2.5 h-2.5" /> Missing GR
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3.5 px-4 text-[#806A56] font-medium">
+                      <div className="space-y-0.5 text-[11px]">
+                        <div>
+                          <span className="font-bold text-[#493222]">CR:</span>{' '}
+                          {assignedCRName || <span className="text-[#856404]">Unassigned</span>}
+                        </div>
+                        <div>
+                          <span className="font-bold text-[#4E694C]">GR:</span>{' '}
+                          {assignedGRName || <span className="text-[#856404]">Unassigned</span>}
+                        </div>
+                      </div>
+                    </td>
+                    <td className="py-3.5 px-4 tabular-nums">
+                      {summary.boys.finalized ? (
+                        <div>
+                          <span className="font-bold text-[#668064]">
+                            {summary.boys.present}/{summary.boys.enrolled}
+                          </span>
+                          <span className="block text-[10px] text-[#806A56]">
+                            {summary.boys.absent} absent · {summary.boys.percentage}%
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-[#806A56]">
+                          {summary.boys.enrolled > 0 ? `0/${summary.boys.enrolled} pending` : '0 boys'}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3.5 px-4 tabular-nums">
+                      {summary.girls.finalized ? (
+                        <div>
+                          <span className="font-bold text-[#668064]">
+                            {summary.girls.present}/{summary.girls.enrolled}
+                          </span>
+                          <span className="block text-[10px] text-[#806A56]">
+                            {summary.girls.absent} absent · {summary.girls.percentage}%
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-[#806A56]">
+                          {summary.girls.enrolled > 0 ? `0/${summary.girls.enrolled} pending` : '0 girls'}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3.5 px-4 tabular-nums">
+                      <span className="font-bold text-[#668064]">{summary.combinedPresent} P</span>
+                      <span className="text-[#806A56] mx-1">/</span>
+                      <span className="font-bold text-[#C84B31]">{summary.combinedAbsent} A</span>
+                    </td>
+                    <td className="py-3.5 px-4">
+                      <div className="flex items-center gap-2">
+                        <div className="w-16 bg-[#E6D8C7]/50 h-2 rounded-full overflow-hidden">
+                          <div
+                            style={{ width: `${summary.combinedPercentage}%` }}
+                            className="bg-[#668064] h-full"
+                          />
+                        </div>
+                        <span className="font-bold tabular-nums">{summary.combinedPercentage}%</span>
+                      </div>
+                    </td>
+                    <td className="py-3.5 px-4">
+                      <span
+                        className={`px-2.5 py-0.5 text-[10px] font-bold rounded-full whitespace-nowrap ${
+                          summary.status === 'completed'
+                            ? 'bg-[#EAF2E9] text-[#668064]'
+                            : summary.status === 'boys_only' || summary.status === 'girls_only'
+                            ? 'bg-[#F0F5FA] text-[#3A7BD5]'
+                            : summary.status === 'pending'
+                            ? 'bg-[#FFF3CD] text-[#B78103]'
+                            : 'bg-[#F8F0E5] text-[#806A56]'
+                        }`}
+                      >
+                        {summary.statusLabel}
+                      </span>
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>

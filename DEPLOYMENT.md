@@ -69,10 +69,11 @@ Configure these environment variables in your production hosting environment (AI
 
 ## 4. Firebase Admin ADC & Cross-Project Access to Cloud Firestore
 
-`server.ts` automatically detects Cloud Run (`K_SERVICE` / `K_REVISION`) + `NODE_ENV=production` and initializes `firebase-admin` using **Application Default Credentials (`applicationDefault()`)** so the backend can read/write Firestore authoritatively during automated `cron-job.org` ticks without requiring a user Firebase ID token.
+`server.ts` automatically detects Cloud Run (`K_SERVICE` / `K_REVISION`) + `NODE_ENV=production` and initializes `firebase-admin` using **Application Default Credentials (`applicationDefault()`)** with `projectId: "awku-mardan"`. No `FIREBASE_SERVICE_ACCOUNT_JSON` secret or private key file is required in production.
 
-- **Same-project or IAM-granted Cloud Run ADC (`cloud_run_adc`):** Ensure the runtime service account attached to your hosted backend has Firestore access (`roles/datastore.user`) and Firebase Auth verification access (`roles/firebaseauth.admin`) on project `awku-mardan`.
-- **Cross-project AI Studio Hosting (zero Cloud Billing):** When deployed on Google AI Studio Build (`*.ai.studio`), Cloud Run's default ADC service account belongs to AI Studio's hosting project rather than your external Firebase project `awku-mardan`, causing Firestore reads to return `7 PERMISSION_DENIED` (HTTP `503 SCHEDULER_TEMPORARY_UNAVAILABLE`). To authorize `awku-mardan` without Cloud Billing, either grant the Cloud Run service account `roles/datastore.user` on `awku-mardan` **or** download a free Firebase Admin SDK key from **Firebase Console (`awku-mardan`) → Project Settings → Service Accounts → Generate new private key**, save its JSON (raw or base64) as a server-side secret named **`FIREBASE_SERVICE_ACCOUNT_JSON`** in Google AI Studio Secrets (never `VITE_*`, never committed to Git), and redeploy.
+- **Cloud Run ADC (`cloud_run_adc`):** Grant the Cloud Run runtime service account attached to your hosted backend **`roles/datastore.user`** (Cloud Datastore User) and **`roles/firebaseauth.admin`** on Firebase project **`awku-mardan`**.
+- **Cross-project Cloud Run Hosting:** When hosted in a separate Google Cloud project from `awku-mardan`, grant that Cloud Run runtime service account principal (`<service-account>@...gserviceaccount.com`) **`roles/datastore.user`** in `awku-mardan` IAM directly — do **not** generate or upload static service-account private keys.
+- **Genuine Health Verification:** `GET /api/health` performs a bounded Firestore Admin SDK read against `notificationSchedulerState/runtime` and explicitly distinguishes `initialized`, `firestoreConnected`, `firestoreHealthy`, and `firestoreStatus` (`verified`, `permission_denied`, `unavailable`, `resource_exhausted`, `deadline_exceeded`). Production reports `status: "degraded"` whenever Admin Firestore verification fails.
 - **No scheduler-specific IAM roles, no OIDC invoker service account, and no Cloud Scheduler API are required.**
 - If `adminDb` is unavailable in production, `POST /api/notifications/scheduler/tick` fails closed with HTTP `503 ADMIN_DB_UNAVAILABLE` rather than silently returning an empty HTTP `200`.
 
@@ -98,6 +99,11 @@ Follow these exact steps after publishing/redeploying your updated application t
    curl -s https://awkumclass.ai.studio/api/health
    ```
    Confirm the JSON response includes:
+   - `"status": "healthy"`
+   - `"firebaseAdmin.credentialSource": "cloud_run_adc"`
+   - `"firebaseAdmin.firestoreConnected": true`
+   - `"firebaseAdmin.firestoreHealthy": true`
+   - `"firebaseAdmin.firestoreStatus": "verified"`
    - `"schedulerMode": "external_cron_job"`
    - `"schedulerAuthMode": "secret"`
    - `"schedulerAuthConfigured": true`

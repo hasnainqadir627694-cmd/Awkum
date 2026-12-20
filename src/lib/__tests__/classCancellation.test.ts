@@ -204,6 +204,14 @@ function karachiIsoMs(dateStr: string, hhmm: string): number {
 
 function buildStandardSeed() {
   return {
+    admins: {
+      admin_1: {
+        uid: 'admin_1',
+        email: 'hasnainbuilds724656@gmail.com',
+        role: 'master_admin',
+        status: 'active',
+      },
+    },
     academicClasses: {
       cls_bsse: { id: 'cls_bsse', name: 'BSSE', status: 'active' },
       cls_bscs: { id: 'cls_bscs', name: 'BSCS', status: 'active' },
@@ -309,8 +317,8 @@ function buildStandardSeed() {
         uid: 'admin_1',
         email: 'hasnainbuilds724656@gmail.com',
         name: 'Master Admin',
-        role: 'admin',
-        roles: ['admin'],
+        role: 'master_admin',
+        roles: ['master_admin'],
         status: 'active',
       },
       stu_a1: {
@@ -650,6 +658,7 @@ async function withServer(
       return {
         uid,
         email: email || `${uid}@awkum.edu.pk`,
+        emailVerified: true,
         idToken: match[1],
       } satisfies InvitationVerifiedCaller;
     },

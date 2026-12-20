@@ -357,24 +357,7 @@ If an error was made on a finalized date:
 
 ---
 
-## 12. Quiz & Assessment Management System Architecture
-
-1. **Teacher Portal Quiz Management (`TeacherLayout.tsx`, `TeacherQuizzesView.tsx`, `TeacherQuizWorkspaceView.tsx`)**:
-   - Accessible exclusively to authorized Teachers with active assignments via the Teacher Portal hamburger menu (`Quizzes`).
-   - Strictly scoped to the active Global Subject Switcher assignment (`selectedAssignment`); quiz creation auto-populates read-only academic context and initializes an exact-section enrolled student roster snapshot (`quizzes/{quizId}/students/{studentUid}`).
-   - Teachers default to self-managed marks entry with 2-decimal validation, blank vs. explicit `0` separation, live Firestore sync, optimistic concurrency conflict resolution (with authoritative teacher override), controlled roster refresh, and immutable audit history.
-2. **Optional Temporary Student Mark-Entry Assistant (`quizMarkEntryTasks`, `StudentQuizTaskScreen.tsx`, `SideDrawer.tsx`, `StudentDesktopSidebar.tsx`)**:
-   - Any active enrolled student of the exact quiz section (ordinary student or CR) may be temporarily delegated mark entry with a 1–168 hour expiry (default 24h).
-   - Delegation is governed solely by `quizMarkEntryTasks/{taskId}` (never altering permanent `users/{uid}` roles or CR status) and surfaces a temporary `Manage Quiz` menu option in the Student Portal drawer and desktop sidebar only while active and non-expired.
-   - Enforces own-row write blocking (`OWN_RESULT_FORBIDDEN`), teacher-entered mark protection (`TEACHER_MARK_PROTECTED`), privacy-stripped roster fields, and immediate access termination on submission, revocation, expiry, or finalization.
-3. **Chunked Auto-Zero Finalization & Official Exports (`quizHandler.ts`, `quizExportService.ts`)**:
-   - Dedicated teacher review displays blank students and requires explicit confirmation before converting remaining blanks to `0` (`entryStatus: 'auto_zero'`) in 200-row idempotent chunks while preserving explicit zeros (`entryStatus: 'entered'`) and incrementing `resultRevision`.
-   - Controlled reopening preserves scores and `finalizationHistory`.
-   - Official A4 multi-page PDFs (`jspdf` + `jspdf-autotable`) and high-resolution paginated PNG sheets (Canvas 2D, 25 rows/page) render strictly from `GET /api/quizzes/:quizId/finalized-results` with consistent revision metadata and export audit logging.
-
----
-
-## 13. Offline Campus Caching Architecture (Service Worker + IndexedDB)
+## 12. Offline Campus Caching Architecture (Service Worker + IndexedDB)
 
 1. **Service Worker IndexedDB Persistence (`public/sw.js`)**:
    - Owns IndexedDB database `awkum-classhub-offline-db` (v1) with three object stores: `weeklySchedules`, `announcements`, and `offlineMeta` (scoped by normalized `${uid}::${classSlug}`).

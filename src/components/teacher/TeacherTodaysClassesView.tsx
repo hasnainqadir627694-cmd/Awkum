@@ -108,6 +108,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
   const [retryingOutboxId, setRetryingOutboxId] = useState<string | null>(null);
 
   const isSubmittingRef = useRef(false);
+  const suppressExceptionReloadUntilRef = useRef(0);
 
   const formatPushDeliveryLabel = (delivery: NotificationDeliverySummary): string => {
     if (delivery.pushStatus === 'sent' || (delivery.pushSentCount ?? 0) > 0) {
@@ -120,7 +121,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
     return 'Push: not configured on this server';
   };
 
-  const loadTodaysClasses = useCallback(async (silent = false) => {
+  const loadTodaysClasses = useCallback(async (silent = false, forceRefresh = false) => {
     if (silent) {
       setIsRefreshing(true);
     } else {
@@ -128,7 +129,9 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
     }
     setLoadError(null);
     try {
-      const response = await fetchTeacherTodaysClasses();
+      const response = await fetchTeacherTodaysClasses(
+        forceRefresh ? { refresh: true } : undefined
+      );
       setData(response);
     } catch (err: any) {
       setLoadError(
@@ -144,18 +147,31 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
     void loadTodaysClasses(false);
   }, [loadTodaysClasses]);
 
-  // Real-time refresh whenever one of the teacher's classScheduleExceptions changes
+  // Real-time refresh whenever one of the teacher's classScheduleExceptions changes remotely
   useEffect(() => {
     if (!currentUser.uid) return;
     let initialSnapshot = true;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     const unsub = subscribeToTeacherClassExceptions(currentUser.uid, () => {
       if (initialSnapshot) {
         initialSnapshot = false;
         return;
       }
-      void loadTodaysClasses(true);
+      if (Date.now() < suppressExceptionReloadUntilRef.current) {
+        return;
+      }
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        if (Date.now() >= suppressExceptionReloadUntilRef.current) {
+          void loadTodaysClasses(true, true);
+        }
+      }, 350);
     });
-    return () => unsub();
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      unsub();
+    };
   }, [currentUser.uid, loadTodaysClasses]);
 
   // Close dialogs cleanly on Escape when not submitting
@@ -225,7 +241,8 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
         detail: response.attendanceActionTaken || null,
         delivery,
       });
-      await loadTodaysClasses(true);
+      suppressExceptionReloadUntilRef.current = Date.now() + 3000;
+      await loadTodaysClasses(true, true);
     } catch (err: any) {
       setDialogError(
         err?.message || 'Unable to cancel this class occurrence. Please try again.'
@@ -264,7 +281,8 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
           `${restoreTarget.subjectName} (${restoreTarget.assignedClass}) has been restored.`,
         delivery,
       });
-      await loadTodaysClasses(true);
+      suppressExceptionReloadUntilRef.current = Date.now() + 3000;
+      await loadTodaysClasses(true, true);
     } catch (err: any) {
       setRestoreError(
         err?.message || 'Unable to restore this cancelled class occurrence.'
@@ -301,7 +319,8 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
           `Cancellation alert pushed for ${manualNotifyTarget.subjectName} (${manualNotifyTarget.assignedClass}).`,
         delivery,
       });
-      await loadTodaysClasses(true);
+      suppressExceptionReloadUntilRef.current = Date.now() + 3000;
+      await loadTodaysClasses(true, true);
     } catch (err: any) {
       setManualNotifyError(
         err?.message || 'Unable to send manual cancellation alert right now.'
@@ -323,7 +342,8 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
         message: res.message || 'Notification delivery retried.',
         delivery,
       });
-      await loadTodaysClasses(true);
+      suppressExceptionReloadUntilRef.current = Date.now() + 3000;
+      await loadTodaysClasses(true, true);
     } catch (err: any) {
       setFeedback({
         tone: 'error',
@@ -371,7 +391,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
 
           <button
             type="button"
-            onClick={() => void loadTodaysClasses(true)}
+            onClick={() => void loadTodaysClasses(true, true)}
             disabled={isRefreshing || isLoading}
             className="min-h-[40px] px-3 py-2 bg-[#FFFDF9] border border-[#D8C7B4] hover:border-[#493222] text-[#38271C] text-xs font-bold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
             aria-label="Refresh Today's Classes"
@@ -537,7 +557,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
 
       {/* Today's Scheduled Classes List */}
       {!isLoading && !loadError && classes.length > 0 && (
-        <div className="space-y-3">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
           {classes.map((item) => {
             const badge = STATUS_BADGE_MAP[item.lifecycleStatus];
             const isCancelled = item.lifecycleStatus === 'cancelled';

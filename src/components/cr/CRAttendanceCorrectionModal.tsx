@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { X, AlertTriangle, Check, RotateCcw, AlertCircle, FileDown } from 'lucide-react';
 import { ClassStudentItem } from '../../data/classRosterData';
-import { RepresentativeRoleType, StudentGender, normalizeStudentGender } from '../../data/adminData';
+import { AdminUser, RepresentativeRoleType, StudentGender, normalizeStudentGender } from '../../data/adminData';
 import { AttendanceSession, saveDailyAttendanceSession, StudentAttendanceRecord } from '../../lib/attendanceService';
 import { downloadAttendancePDF } from '../../lib/pdfReportService';
 
@@ -9,6 +9,7 @@ interface CRAttendanceCorrectionModalProps {
   session: AttendanceSession;
   roster: ClassStudentItem[];
   crName: string;
+  viewer?: AdminUser;
   representativeMode?: RepresentativeRoleType;
   genderScope?: StudentGender;
   onClose: () => void;
@@ -19,6 +20,7 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
   session,
   roster,
   crName,
+  viewer,
   representativeMode = 'cr',
   genderScope,
   onClose,
@@ -29,11 +31,16 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
   const groupLabel = isGR ? 'Girls' : 'Boys';
 
   // Local status map initialized strictly for this representative's gender-scoped roster
-  const [correctedMap, setCorrectedMap] = useState<Record<string, 'present' | 'absent'>>(() => {
-    const map: Record<string, 'present' | 'absent'> = {};
+  const [correctedMap, setCorrectedMap] = useState<Record<string, 'present' | 'absent' | 'unmarked'>>(() => {
+    const map: Record<string, 'present' | 'absent' | 'unmarked'> = {};
     roster.forEach((st) => {
       const existingRec = session.records?.[st.rollNumber];
-      map[st.rollNumber] = existingRec?.status === 'present' ? 'present' : 'absent';
+      map[st.rollNumber] =
+        existingRec?.status === 'present'
+          ? 'present'
+          : existingRec?.status === 'absent'
+            ? 'absent'
+            : 'unmarked';
     });
     return map;
   });
@@ -43,8 +50,10 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const presentCount = roster.filter((st) => correctedMap[st.rollNumber] === 'present').length;
-  const absentCount = roster.length - presentCount;
-  const attendanceRate = roster.length > 0 ? Math.round((presentCount / roster.length) * 100) : 0;
+  const absentCount = roster.filter((st) => correctedMap[st.rollNumber] === 'absent').length;
+  const unmarkedCount = Math.max(0, roster.length - presentCount - absentCount);
+  const markedCount = presentCount + absentCount;
+  const attendanceRate = markedCount > 0 ? Math.round((presentCount / markedCount) * 100) : 0;
 
   const prevScopedRecords = Object.values(session.records || {}).filter(
     (r) => normalizeStudentGender(r.gender, 'male') === resolvedGenderScope
@@ -52,18 +61,28 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
   const prevTrack = resolvedGenderScope === 'female' ? session.femaleTrack : session.maleTrack;
   const prevPresent = prevTrack?.presentCount ?? prevScopedRecords.filter((r) => r.status === 'present').length;
   const prevAbsent = prevTrack?.absentCount ?? prevScopedRecords.filter((r) => r.status === 'absent').length;
+  const prevMarked = prevPresent + prevAbsent;
   const prevRate =
     prevTrack?.attendancePercentage ??
-    (prevScopedRecords.length > 0 ? Math.round((prevPresent / prevScopedRecords.length) * 100) : 0);
+    (prevMarked > 0 ? Math.round((prevPresent / prevMarked) * 100) : 0);
 
   const toggleStudent = (rollNumber: string, status: 'present' | 'absent') => {
-    setCorrectedMap((prev) => ({ ...prev, [rollNumber]: status }));
+    if (isSubmitting) return;
+    setCorrectedMap((prev) => ({
+      ...prev,
+      [rollNumber]: prev[rollNumber] === status ? 'unmarked' : status,
+    }));
   };
 
   const handleApplyCorrection = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     if (!correctionReason.trim()) {
       setErrorText('Please provide a mandatory reason for amending the finalized attendance record.');
+      return;
+    }
+    if (markedCount === 0) {
+      setErrorText('Please mark at least one student as Present or Absent before saving a revision.');
       return;
     }
 
@@ -73,6 +92,7 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
     try {
       const records: Record<string, StudentAttendanceRecord> = {};
       roster.forEach((st) => {
+        const status = correctedMap[st.rollNumber] || 'unmarked';
         records[st.rollNumber] = {
           studentId: st.id,
           ...(st.uid ? { studentUid: st.uid } : {}),
@@ -80,15 +100,33 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
           studentEmail: st.email,
           rollNumber: st.rollNumber,
           gender: st.gender || resolvedGenderScope,
-          status: correctedMap[st.rollNumber] || 'absent',
-          notes: correctedMap[st.rollNumber] === 'present' ? 'Attended (Amended)' : 'Unexcused (Amended)',
+          status,
+          notes:
+            status === 'present'
+              ? 'Attended (Amended)'
+              : status === 'absent'
+                ? 'Unexcused (Amended)'
+                : 'Unmarked (Amended)',
         };
       });
 
+      const resolvedSectionId = viewer?.sectionId || session.sectionId;
+      const resolvedClassName = viewer?.className || session.className;
+      const resolvedSectionName = viewer?.sectionName || session.sectionName;
+      const resolvedAssignedClass = viewer?.assignedClass || session.assignedClass || session.classId;
+
       const updatedSession: AttendanceSession = {
         ...session,
+        assignedClass: resolvedAssignedClass,
+        ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
+        ...(resolvedClassName ? { className: resolvedClassName } : {}),
+        ...(resolvedSectionName ? { sectionName: resolvedSectionName } : {}),
+        recordedByUid: viewer?.uid || session.recordedByUid,
+        recordedByName: viewer?.name || crName || session.recordedByName,
+        recordedByEmail: viewer?.email || session.recordedByEmail,
         presentCount,
         absentCount,
+        unmarkedCount,
         attendancePercentage: attendanceRate,
         records,
         pdfReportStatus: 'generated',
@@ -173,7 +211,7 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
             <div className="p-2.5 bg-[#EAF2E9] border border-[#C5DEC3] rounded-xl">
               <span className="text-[10px] text-[#668064] block">Revised State ({groupLabel}):</span>
               <span className="font-bold text-[#668064] tabular-nums">
-                {presentCount} Present · {absentCount} Absent ({attendanceRate}%)
+                {presentCount} Present · {absentCount} Absent{unmarkedCount > 0 ? ` · ${unmarkedCount} Unmarked` : ''} ({attendanceRate}%)
               </span>
             </div>
           </div>
@@ -184,20 +222,28 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
               Amend Student Attendance Status:
             </span>
             <div className="bg-white border border-[#E6D8C7] rounded-2xl divide-y divide-[#E6D8C7] max-h-56 overflow-y-auto">
-              {roster.map((st, idx) => {
-                const isPresent = correctedMap[st.rollNumber] === 'present';
+              {roster.map((st) => {
+                const status = correctedMap[st.rollNumber] || 'unmarked';
+                const isPresent = status === 'present';
+                const isAbsent = status === 'absent';
                 return (
                   <div key={st.id} className="p-2.5 flex items-center justify-between text-xs hover:bg-[#F8F0E5]/50">
                     <div className="min-w-0 pr-2">
                       <div className="flex items-center gap-1.5">
                         <span className="font-bold text-[#38271C] truncate">{st.name}</span>
                         <span className="font-mono text-[10px] text-[#806A56]">{st.rollNumber}</span>
+                        {status === 'unmarked' && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-[#FFF3CD] text-[#856404]">
+                            Unmarked
+                          </span>
+                        )}
                       </div>
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
+                        disabled={isSubmitting}
                         onClick={() => toggleStudent(st.rollNumber, 'present')}
                         className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
                           isPresent ? 'bg-[#668064] text-white' : 'bg-[#F8F0E5] text-[#806A56]'
@@ -207,9 +253,10 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
                       </button>
                       <button
                         type="button"
+                        disabled={isSubmitting}
                         onClick={() => toggleStudent(st.rollNumber, 'absent')}
                         className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
-                          !isPresent ? 'bg-[#C84B31] text-white' : 'bg-[#F8F0E5] text-[#806A56]'
+                          isAbsent ? 'bg-[#C84B31] text-white' : 'bg-[#F8F0E5] text-[#806A56]'
                         }`}
                       >
                         Absent

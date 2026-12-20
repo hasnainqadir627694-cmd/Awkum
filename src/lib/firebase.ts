@@ -118,5 +118,85 @@ try {
   firestoreCacheMode = 'memory';
 }
 
+const LAST_FIRESTORE_ACCOUNT_MARKER_KEY = 'awkum_last_firestore_account_scope';
+
+export interface AccountSwitchCacheHygieneResult {
+  switchedAccount: boolean;
+  cacheMode: FirestoreCacheMode;
+  persistentIndexedDbActive: boolean;
+  /**
+   * True when IndexedDB persistence is enabled AND a different user signed in on the same browser.
+   * All in-memory shared channels & user-scoped local caches are cleared immediately; IndexedDB
+   * documents remain isolated by UID/section-scoped queries, and full IndexedDB reset requires
+   * terminating the Firestore client before re-initializing (e.g. via page reload).
+   */
+  requiresReloadForFullIndexedDbPurge: boolean;
+}
+
+/**
+ * Computes a short, non-reversible local fingerprint of a UID so we can detect
+ * cross-user account switches on shared Android devices without storing raw PII.
+ */
+function fingerprintScopeId(uid: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < uid.length; i++) {
+    hash ^= uid.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `s_${(hash >>> 0).toString(36)}`;
+}
+
+/**
+ * Evaluates and enforces multi-user cache hygiene when authentication state changes.
+ * Prevents cross-user state bleed on shared Android/desktop browsers while keeping
+ * the active Firestore client operational (avoiding destructive `terminate(db)` mid-session).
+ */
+export function evaluateAccountSwitchCacheHygiene(
+  nextUid: string | null | undefined,
+  options?: {
+    cacheMode?: FirestoreCacheMode;
+    storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
+  }
+): AccountSwitchCacheHygieneResult {
+  const effectiveCacheMode = options?.cacheMode ?? firestoreCacheMode;
+  const persistentIndexedDbActive =
+    effectiveCacheMode === 'persistent_multi_tab' || effectiveCacheMode === 'persistent_single_tab';
+  const storage =
+    options?.storage !== undefined
+      ? options.storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+
+  const cleanUid = nextUid ? String(nextUid).trim() : '';
+  if (!cleanUid) {
+    return {
+      switchedAccount: false,
+      cacheMode: effectiveCacheMode,
+      persistentIndexedDbActive,
+      requiresReloadForFullIndexedDbPurge: false,
+    };
+  }
+
+  const nextMarker = fingerprintScopeId(cleanUid);
+  let previousMarker: string | null = null;
+  if (storage) {
+    try {
+      previousMarker = storage.getItem(LAST_FIRESTORE_ACCOUNT_MARKER_KEY);
+      storage.setItem(LAST_FIRESTORE_ACCOUNT_MARKER_KEY, nextMarker);
+    } catch {
+      // Ignore restricted storage errors
+    }
+  }
+
+  const switchedAccount = Boolean(previousMarker && previousMarker !== nextMarker);
+  return {
+    switchedAccount,
+    cacheMode: effectiveCacheMode,
+    persistentIndexedDbActive,
+    requiresReloadForFullIndexedDbPurge: switchedAccount && persistentIndexedDbActive,
+  };
+}
+
 export { app, auth, db, firestoreCacheMode };
 export const isFirebaseConfigured = true;

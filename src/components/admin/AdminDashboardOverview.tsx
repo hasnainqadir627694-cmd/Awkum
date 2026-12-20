@@ -30,7 +30,7 @@ import {
   isUserCR,
   isUserGR,
 } from '../../data/adminData';
-import { subscribeToCurriculumSubjects, getAllSubjectsFromFirestore } from '../../lib/subjectService';
+import { subscribeToCurriculumSubjects } from '../../lib/subjectService';
 import { subscribeToClasses } from '../../lib/classService';
 import { subscribeToStudentEnrollments } from '../../lib/academicStructureService';
 import { filterStudentsStrictlyForSection } from '../../lib/academicStructurePolicy';
@@ -43,6 +43,9 @@ import { ShieldCheck, RefreshCw, Archive, Check, X } from 'lucide-react';
 interface AdminDashboardOverviewProps {
   users: AdminUser[];
   auditLogs: AuditLogItem[];
+  isLoadingAuditLogs?: boolean;
+  auditLogsUpdatedAt?: number | null;
+  onRefreshAuditLogs?: () => void;
   viewer?: AdminUser;
   onNavigate: (viewId: string) => void;
 }
@@ -50,6 +53,9 @@ interface AdminDashboardOverviewProps {
 export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
   users,
   auditLogs,
+  isLoadingAuditLogs = false,
+  auditLogsUpdatedAt = null,
+  onRefreshAuditLogs,
   viewer,
   onNavigate,
 }) => {
@@ -70,18 +76,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
   const [inspectedUser, setInspectedUser] = useState<AdminUser | null>(null);
 
   useEffect(() => {
-    // 1. One-shot direct Firestore fetch for immediate consistency
-    getAllSubjectsFromFirestore()
-      .then((liveList) => {
-        if (Array.isArray(liveList)) {
-          setSubjects(liveList);
-        }
-      })
-      .catch((err) => {
-        console.info('[Admin Dashboard] Subjects fetch notice:', err);
-      });
-
-    // 2. Real-time Firestore subscriptions
+    // 1. Shared real-time Firestore subscriptions (no redundant initial getDocs double-scan)
     const unsubSubj = subscribeToCurriculumSubjects((liveList) => {
       setSubjects(liveList);
     });
@@ -1088,18 +1083,44 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
         {/* Recent Activities (Real Audit Logs) */}
         <div className="lg:col-span-5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-sm font-bold text-[#38271C]">Recent Activities</h2>
-              <button
-                onClick={() => onNavigate('logs')}
-                className="text-[11px] font-semibold text-[#493222] hover:underline cursor-pointer"
-              >
-                View All
-              </button>
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div>
+                <h2 className="text-sm font-bold text-[#38271C]">Recent Activities</h2>
+                {auditLogsUpdatedAt && (
+                  <p className="text-[10px] text-[#806A56] tabular-nums">
+                    Updated {new Date(auditLogsUpdatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {onRefreshAuditLogs && (
+                  <button
+                    type="button"
+                    onClick={onRefreshAuditLogs}
+                    disabled={isLoadingAuditLogs}
+                    title="Refresh recent audit logs"
+                    className="min-h-[32px] px-2.5 py-1 rounded-lg bg-white hover:bg-[#F8F0E5] border border-[#E6D8C7] text-[11px] font-semibold text-[#493222] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isLoadingAuditLogs ? 'animate-spin' : ''}`} />
+                    <span>{isLoadingAuditLogs ? 'Refreshing...' : 'Refresh'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onNavigate('logs')}
+                  className="text-[11px] font-semibold text-[#493222] hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  View All
+                </button>
+              </div>
             </div>
 
             <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
-              {auditLogs.length === 0 ? (
+              {isLoadingAuditLogs && auditLogs.length === 0 ? (
+                <div className="py-8 text-center text-xs text-[#806A56]">
+                  Loading recent audit logs...
+                </div>
+              ) : auditLogs.length === 0 ? (
                 <div className="py-8 text-center text-xs text-[#806A56] italic">
                   No registrations, logins, or activity logs recorded yet.
                 </div>

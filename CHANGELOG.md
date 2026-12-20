@@ -3,6 +3,111 @@
 All notable changes to the AWKUM ClassHub codebase are documented in this file.  
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.54.0] - 2026-12-18
+
+### Removed & Hardened — Complete Removal of Quiz Module, Readers & Firestore Lockdown
+
+- **Removed Client Quiz Readers & UI**:
+  - Deleted `src/lib/quizService.ts`, `src/lib/quizPolicy.ts`, `src/lib/quizExportService.ts`, `src/components/teacher/TeacherQuizzesView.tsx`, `src/components/teacher/TeacherQuizWorkspaceView.tsx`, `src/components/screens/StudentQuizTaskScreen.tsx`, and `src/lib/__tests__/quizManagement.test.ts`.
+  - Removed student `subscribeToStudentActiveQuizTasks` listener and `Manage Quiz` drawer/sidebar/banner entries from `App.tsx`, `SideDrawer.tsx`, `StudentDesktopSidebar.tsx`, and `PwaNotificationSetupCard.tsx`.
+  - Removed the `Quizzes` navigation tab and lazy module loading from `TeacherLayout.tsx` and `TeacherDesktopSidebar.tsx`, plus quiz payload formatters from `src/lib/notificationPolicy.ts`.
+- **Removed Server `/api/quizzes` Router & References**:
+  - Deleted `src/server/quizHandler.ts` and unmounted `/api/quizzes` from `server.ts`.
+  - Removed `quizzes` audit scan from `src/server/academicDeletionHandler.ts` (`SubjectDeletionAuditResponse` in `src/lib/academicDeletionService.ts`) and updated `DATA_MODEL.md`, `API_REFERENCE.md`, `architecture.md`, and `firebase-blueprint.json`.
+- **Locked Down Firestore Rules (`firestore.rules`)**:
+  - Removed legacy quiz helper functions and read/write grants, and locked `/quizzes/{document=**}` and `/quizMarkEntryTasks/{document=**}` down with `allow read, write: if false;`.
+  - Added Group 17 lockdown assertions in `src/lib/__tests__/firestore.rules.test.ts` and regression assertions across client read-reduction and student manual-refresh test suites.
+
+## [2.53.0] - 2026-12-16
+
+### Optimized — Top 3 Student Portal Firestore Read-Reduction Improvements
+
+- **1. Rolling 14-Day Attendance Window + Cached Finalized Archive (`src/lib/attendanceService.ts`, `firestore.indexes.json`, `src/App.tsx`)**:
+  - Updated `subscribeToClassAttendance` to scope the real-time `onSnapshot` listener (and off-hours `fetchOnce`) strictly to the trailing 14-day Asia/Karachi calendar window (`where('date', '>=', cutoffDate)`, `orderBy('date', 'desc')`, `limit(60)`), with automatic unindexed fallback if an index is building.
+  - Added locally persisted older finalized attendance archive loading (`date < cutoffDate`, 7-day TTL + live invalidation via `sectionContentSync.attendanceHistoryRevisedAtMs`), seamlessly merged with `mergeAttendanceSessionWindows` so personal and subject-wise attendance totals remain 100% full-semester accurate across reloads.
+  - Updated `saveDailyAttendanceSession` to bump `attendanceHistory` sync markers whenever corrections or >14-day historical records are saved.
+- **2. Cache-First Coursework with Lightweight Section Sync Signals (`src/lib/sectionContentSyncService.ts`, `src/lib/studentContentRefreshService.ts`, `src/lib/teacherService.ts`, `src/lib/instantHydrationCache.ts`, `src/App.tsx`, `firestore.rules`, `firebase-blueprint.json`)**:
+  - Added `/sectionContentSync/{syncId}` (`firestore.rules` + `firebase-blueprint.json`) storing non-PII millisecond timestamps (`assignmentsUpdatedAtMs`, `documentsUpdatedAtMs`, `attendanceHistoryRevisedAtMs`).
+  - Wired `teacherService.ts` (`createTeacherAssignment`, `toggleTeacherAssignmentStatus`, `deleteTeacherAssignment`, `updateAssignmentSubmissionMode`, `finalizePhysicalAssignmentResults`, `uploadTeacherDocument`) and teacher callers (`TeacherAssignmentsView`, `TeacherSubmissionsView`) to bump section sync signals on creates, edits, mode switches, and hard deletes.
+  - Updated `App.tsx` + `InstantStudentPortalSnapshot` + `studentContentRefreshService.ts` to replay cached assignments and documents with 0 Firestore reads when `evaluateSectionContentSyncDecision` matches local sync version, while keeping explicit manual Refresh strictly server-backed (`getDocsFromServer`).
+- **3. Lean Student Boot Role Checks (`src/lib/authService.ts`, `src/components/screens/LoginScreen.tsx`)**:
+  - Added `shouldRunTeacherRoleQueriesForUserDoc` and `shouldVerifyRepAssignmentOnBoot` to resolve `users/{uid}` first and skip speculative CR/GR, `emailUserDoc`, `subjectTeacherAssignments`, and `subjectInvitations` queries for standard student accounts on boot, while still running full verification for CR, GR, Teacher, revoked, pending-invite, unknown-profile, and explicit teacher invitation claim (`checkTeacherInvite: true`) flows.
+- **Verification (`src/lib/__tests__/top3ReadReduction.test.ts`, `src/lib/__tests__/portalDeliveryOptimization.test.ts`)**:
+  - Added comprehensive unit & static regression tests covering all 3 read-reduction optimizations and updated `DATA_MODEL.md`.
+
+## [2.52.0] - 2026-12-14
+
+### Added & Upgraded — Universal Multi-Format Document Upload, In-App Preview & Reliable Downloads
+
+- **Unrestricted Safe File Uploads & Magic-Byte Validation (`src/lib/documentFiles.ts`, `src/server/uploadValidation.ts`, `server.ts`, `src/lib/cloudinary.ts`, `src/lib/teacherService.ts`)**:
+  - Replaced rigid PDF/PPT/DOC/image-only checks with `validateUploadDataUri` supporting any safe document, presentation (`.pptx`/`.ppt`/`.odp`), spreadsheet (`.xlsx`/`.xls`/`.ods`/`.csv`/`.tsv`), Word/OpenDocument/RTF (`.docx`/`.doc`/`.odt`/`.rtf`), text/source code/JSON/Markdown, image, audio, video, or archive file up to 15 MB (`24mb` JSON envelope in `server.ts`), while strictly rejecting blocked executable extensions (`.exe`, `.bat`, `.ps1`, `.sh`, `.apk`, etc.) and spoofed PE (`MZ`)/ELF/Mach-O binaries.
+  - Preserved exact `fileType`, `fileExtension`, and `mimeType` on uploaded documents (`documents` collection) and routed Cloudinary uploads cleanly across `image`, `video`, and `raw` resource types.
+- **Real In-App Multi-Format Document Viewer & Cross-Origin Downloader (`src/lib/documentParsers.ts`, `src/components/common/DocumentPreviewModal.tsx`, `src/lib/offlineCacheService.ts`, `public/sw.js`)**:
+  - Replaced legacy hardcoded slide/code placeholders in `DocumentPreviewModal` with real lazy-loaded client-side parsing for `.docx` (`mammoth` + strict `DOMPurify` sanitization), `.pptx` (`jszip` real slide XML, titles, bullets, tables, embedded slide media, and speaker notes), `.xlsx` (multi-sheet grid), `.csv`/`.tsv` (RFC-4180 table + raw toggle), `.zip` (archive file tree), `.odt`/`.ods`/`.odp`, text/code/Markdown/JSON, plus native PDF, zoomable images, audio, video, and an optional Microsoft Office Online toggle for `.docx`/`.pptx`/`.xlsx`/`.doc`/`.ppt`/`.xls`.
+  - Added `downloadDocumentFile` to fetch via CORS and save blobs with exact original filenames/extensions (offline CacheStorage first, falling back gracefully if CORS restricts fetch) and expanded SW/offline MIME inference so cached files render reliably offline.
+- **Teacher & Student Portal Document & Attachment UX (`src/components/teacher/TeacherDocumentsView.tsx`, `src/components/teacher/TeacherAssignmentsView.tsx`, `src/components/screens/SubjectDetailView.tsx`, `src/components/screens/HomeScreen.tsx`, `src/components/screens/AssignmentsScreen.tsx`, `src/components/common/AssignmentDetailModal.tsx`)**:
+  - Removed restrictive file-picker `accept` attributes across Teacher course documents, Teacher assignment attachments, and Student assignment submissions (enforcing the 15 MB cap and executable blocklist).
+  - Added dynamic format classification badges (`classifyDocumentFormat`), in-app preview triggers (`DocumentPreviewModal`), and direct downloads across Teacher and Student views.
+
+## [2.51.0] - 2026-12-12
+
+### Added & Hardened — Option B Team Showcase ("Meet Our Team") & Master Admin Team Workflow
+
+- **Private Master-Admin Source + Allowlisted Public Projection (`src/lib/developerProfilePolicy.ts`, `src/server/developerTeamHandler.ts`, `server.ts`, `firestore.rules`)**:
+  - Separated private editorial team member source records (`developerTeamMembers/{memberId}` readable/writable strictly by verified active Master Admin via `isVerifiedActiveMasterAdmin()`; hard deletes blocked) from the strictly allowlisted public projection on `appConfig/developerProfile.teamMembers` (`id, name, role, bio, photoUrl, altText, displayOrder, socialUrl?`), preserving zero extra student Firestore reads.
+  - Added Master-Admin-only Express endpoints (`GET /api/admin/developer-team`, `POST /api/admin/developer-team`, `PATCH /api/admin/developer-team/:memberId`, `POST /api/admin/developer-team/reorder`, `POST /api/admin/developer-team/:memberId/archive`) with atomic/rollback synchronization of `appConfig/developerProfile.teamMembers`, strict Cloudinary `.webp` URL validation, HTTPS public profile link validation, audit logging, and projection preservation during Lead Developer profile saves (`POST /api/admin/developer-profile`).
+  - Protected `developerTeamMembers` inside `PROTECTED_COLLECTIONS` (`src/lib/systemResetPolicy.ts`) and removed all hardcoded/fictional default team seeds (`INITIAL_DEVELOPER_PROFILE.teamMembers = []`).
+- **Master Admin Team Management UI & Student Showcase (`src/components/admin/DeveloperProfileManager.tsx`, `src/components/common/DeveloperProfileView.tsx`, `src/lib/developerProfileService.ts`, `src/lib/teamMemberImageService.ts`)**:
+  - Extended `DeveloperProfileManager` (`#my-team-management`) with status filters (`All Active`, `Published`, `Drafts`, `Archived`), add/edit drawer with square `.webp` portrait crop/upload (`TeamMemberImageModal`), live student card preview before publishing, explicit Save as Draft / Save & Publish / Unpublish / Restore / Reorder / Archive actions, and clear loading/error/confirmation feedback.
+  - Updated `DeveloperProfileView` directly beneath the Lead Developer profile to render **"Meet Our Team"** (*"The people behind AWKUM ClassHub"*) in a responsive 2-column grid (1-column on mobile) with square portraits, accessible alt text, missing/broken photo fallback emblems, approved HTTPS links, and an honest empty state when zero members are published.
+
+## [2.50.0] - 2026-12-05
+
+### Added — Shared "About Developer" Portfolio & Master Admin Developer Profile Manager
+
+- **Shared Lazy-Loaded Developer Portfolio View (`src/components/common/DeveloperProfileView.tsx`, `src/lib/developerProfilePolicy.ts`, `src/lib/developerProfileService.ts`)**:
+  - Built an AWKUM-themed editorial portfolio view integrated natively across Student (`/about-developer` + hamburger drawer & desktop sidebar), Teacher (hamburger drawer & 0-assignment header), CR, and GR portals (`Code2` icon, lazy-loaded via `React.lazy()` + `Suspense` for zero impact on initial Student Portal bundle).
+  - Implemented on-demand-only `getDoc` fetching from `appConfig/developerProfile` (zero `onSnapshot` listeners, zero polling) with shared in-flight request coalescing + 5-minute TTL cache (`getCachedOrFetch`), Cloudinary face-cropped responsive portrait optimization (`c_fill,g_face,w_480,h_480,q_auto,f_auto`), graceful emblem/initials fallback when unconfigured or broken, clean unpublished-unavailable state, and automatic fallback to `INITIAL_DEVELOPER_PROFILE` (`HASNAIN QADIR`) when no Firestore document exists yet.
+- **Master Admin Developer Profile Management (`src/components/admin/DeveloperProfileManager.tsx`, `src/components/admin/SettingsSecurityView.tsx`, `src/components/admin/AdminLayout.tsx`)**:
+  - Added a dedicated lazy-loaded Developer Profile editor inside Admin Settings & Security (plus quick-jump `"Developer Profile"` item in the top-right Admin Profile dropdown) separated cleanly from the Admin's own personal account card.
+  - Supports Cloudinary portrait upload (`awkum_classhub/developer_profile`, JPEG/PNG/WebP <= 5 MB with real upload progress, live preview, replace, remove, orphan cleanup, and error-safe preservation), full field editing, add/edit/reorder/delete for personality traits, interests, achievements, optional metadata & custom links, `published` toggle, Live Preview rendered through the shared `DeveloperProfileView`, dirty-state warnings, discard/reset-to-defaults, and explicit Save confirmation.
+- **Security Rules, Upload Hardening & Verification (`firestore.rules`, `server.ts`, `src/lib/systemResetPolicy.ts`, `src/lib/__tests__/developerProfile.test.ts`)**:
+  - Added `isActiveMasterAdmin()` and `match /appConfig/{docId}` in `firestore.rules` allowing active signed-in users to read `appConfig/developerProfile` only when missing or `published == true`, while restricting writes/listing/deletes strictly to active Master Admin with HTTPS URL and schema validation.
+  - Added `'awkum_classhub/developer_profile'` MIME/size/admin enforcement in `POST /api/upload`, `POST /api/admin/developer-profile/cleanup-image`, and `appConfig` protection in `PROTECTED_COLLECTIONS`.
+
+## [2.49.2] - 2026-11-30
+
+### Fixed & Optimized — Client-Side Firestore Read Reduction, Listener Deduplication & Multi-User Cache Hygiene
+
+- **Root Cause Fix — Eliminated App.tsx Re-Subscription Storm & Global Collection Scans (`src/App.tsx`)**:
+  - Split student operational sync into stable, query-scoped, bounded shared listeners (`assignments` `limit(100)`, `documents` `limit(120)`, shared `announcements` `limit(80)`, `announcementAcknowledgements` `limit(200)`) and a pure in-memory derivation effect — removing `curriculumSubjects` and `studentSubmissions` from the subscription dependency array so updates never tear down and re-read full collections.
+  - Guarded `subscribeToCurriculumSubjects` in `App.tsx` to active Student/CR sessions only and scoped it by `sectionId` (`limit(60)`), preventing Login, Master Admin, and Teacher sessions from opening global `subjects` listeners.
+- **Per-User Listener Reduction & Portal Service Deduplication (`src/lib/authService.ts`, `src/lib/subjectService.ts`, `src/lib/teacherService.ts`, `src/lib/announcementService.ts`, `src/lib/attendanceService.ts`, `src/lib/coordinationService.ts`, `src/lib/academicStructureService.ts`, `src/lib/academicCalendarService.ts`, `src/lib/classService.ts`, `src/lib/scheduleService.ts`, `src/lib/teacherInvitationService.ts`, `src/lib/classCancellationService.ts`, `src/lib/quizService.ts`, `src/lib/attendanceAssistantService.ts`, `src/lib/teacherAlertService.ts`, `src/lib/BrandService.ts`, `src/lib/brandingService.ts`)**:
+  - Reduced `subscribeToUserAccount` from 8 simultaneous listeners per user to 1–3 role-targeted document listeners with shallow-diff fingerprint deduplication (`computeUserFingerprint`).
+  - Consolidated 3 branding listeners into 1 canonical `config/branding` listener, 3–4 student submission listeners into 1 primary UID-scoped bounded listener, and multiple attendance/announcement/subject/enrollment/question listeners onto shared bounded channels with zero undeployed composite indexes.
+- **Admin & CR Portal Double-Scan Removal (`src/components/admin/AdminLayout.tsx`, `src/components/admin/AdminDashboardOverview.tsx`, `src/components/admin/AssignmentsOverviewView.tsx`, `src/components/cr/CRLayout.tsx`)**:
+  - Removed redundant mount-time `getAllRegisteredUsersFromFirestore()` and `getAllSubjectsFromFirestore()` double-scans, gated `subscribeToAuditLogs` to Dashboard/Logs tabs only, bounded `AssignmentsOverviewView` (`limit(100)`), and stabilized `CRLayout` roster/attendance effect dependencies to primitive fields.
+- **PII-Free Client Instrumentation & Persistent Cache Multi-User Safety (`src/lib/clientFirestoreMetrics.ts`, `src/lib/firestoreSharedCache.ts`, `src/lib/firebase.ts`)**:
+  - Added zero-extra-read, strictly PII-free client telemetry (`window.__AWKUM_FIRESTORE_METRICS__()`) distinguishing cache vs server snapshots and marking totals `estimated: true`.
+  - Added user-scoped shared-channel teardown (`setSharedCacheUserScope`) and non-reversible UID fingerprint account-switch detection (`evaluateAccountSwitchCacheHygiene`) on login/logout.
+- **Automated Regression Tests (`src/lib/__tests__/clientFirestoreReadReduction.test.ts`)**:
+  - Added tests covering PII scrubbing, cache vs server read accounting, shared listener deduplication, cross-user cache isolation/logout teardown, account-switch hygiene, and static guardrails prohibiting bare unbounded `onSnapshot(collection(...))` listeners.
+
+## [2.49.1] - 2026-11-30
+
+### Fixed & Hardened — Firebase Admin SDK Firestore Recovery, Honest `/api/health`, `/api/push/*` Diagnostics & Recoverable Index Maintenance
+
+- **Strict Admin SDK Error Surfacing & Explicit Fallback Telemetry (`server.ts`)**:
+  - Added `AdminFirestoreAccessError`, bounded Admin Firestore operation timeouts (`withAdminFirestoreTimeout`), sanitized structured logs (`AdminFirestoreStructuredLog` with zero tokens/endpoints/PII), and disabled silent REST fallback in `admin_sdk` mode unless explicitly opted in (`allowCallerRestFallbackOnAdminError: true`), emitting explicit `admin_firestore_fallback_activated` logs when enabled.
+  - Updated `GET /api/health` to surface live `cloudRunService`, `cloudRunRevision`, `fallbackActive`, `lastFallbackAt`, and `firestoreHealthy: false` + `status: 'degraded'` on probe failures, unresolved Admin write permission errors, or active fallback.
+- **Push Subscription Route Classification & Frontend Diagnostics (`src/server/pushNotificationHandler.ts`, `src/lib/pwaNotificationService.ts`)**:
+  - Classified `/api/push/*` failures (`subscription-status`, `subscribe`, `unsubscribe`, `preferences`, `test-self`) cleanly into HTTP `403` (`ADMIN_FIRESTORE_PERMISSION_DENIED` / `FIRESTORE_RULES_PERMISSION_DENIED`), `503` (`ADMIN_FIRESTORE_UNAVAILABLE` / `ADMIN_FIRESTORE_QUOTA_EXCEEDED`), `504` (`ADMIN_FIRESTORE_TIMEOUT`), and `500` with `correlationId` and `durationMs` telemetry, while preserving caller-REST single-doc fallback for legacy non-Admin fallback paths.
+  - Propagated `serverErrorCode` and `correlationId` into `PushSubscriptionDiagnostics` and `ensureActivePushSubscription`.
+- **Non-Blocking Recoverable `sectionNotificationIndexes` Maintenance (`src/server/notificationPlanEngine.ts`, `src/server/scheduleNotificationHandler.ts`, `server.ts`)**:
+  - Added `createPushSectionIndexMaintainer` with per-UID coalescing, exponential-backoff retries, startup & scheduler-tick drain (`drainPendingPushIndexSyncs`), `SIGTERM`/`SIGINT` graceful flush (`flushPendingPushIndexSyncs`), and durable UID-only checkpointing (`notificationSchedulerState/pendingPushIndexSyncs`).
+- **Regression Verification (`src/lib/__tests__/pushAdminRecovery.test.ts`)**:
+  - Added end-to-end recovery tests covering Student/Admin Admin-SDK flows, multi-device + cross-user isolation, `PERMISSION_DENIED` / `UNAVAILABLE` / `RESOURCE_EXHAUSTED` / timeout handling, explicit fallback telemetry + degraded `/api/health`, and non-blocking coalesced index retries & cross-restart durable recovery.
+
 ## [2.49.0] - 2026-11-29
 
 ### Added & Optimized — Precomputed Daily Notification Plan Queue & Firestore Spark Read Optimization

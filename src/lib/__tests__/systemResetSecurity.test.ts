@@ -773,3 +773,30 @@ test('Scenario 15: UI isolation, bottom sidebar placement, zero client deletion,
   assert.match(rulesSrc, /match \/system_pre_reset_backup\/\{docId\}[\s\S]*?allow update, delete:\s*if false;/);
   assert.match(rulesSrc, /match \/systemResetOperations\/\{operationId\}[\s\S]*?allow delete:\s*if false;/);
 });
+
+test('Scenario 16: Immediate Entry Gate & persistence security prevents auto-wiping, auto-inspection, and auto-entry into Danger Zone', () => {
+  const root = process.cwd();
+  const dangerViewSrc = fs.readFileSync(
+    path.join(root, 'src/components/admin/DangerZoneResetView.tsx'),
+    'utf8'
+  );
+  const layoutSrc = fs.readFileSync(
+    path.join(root, 'src/components/admin/AdminLayout.tsx'),
+    'utf8'
+  );
+
+  // 1. DangerZoneResetView requires Master Admin password immediately upon entry before showing controls
+  assert.ok(dangerViewSrc.includes('const [isEntryUnlocked, setIsEntryUnlocked] = useState<boolean>(false)'));
+  assert.ok(dangerViewSrc.includes('Gate 0: Immediate Master Admin Authentication Required'));
+  assert.ok(dangerViewSrc.includes('handleEntryPasswordSubmit'));
+  assert.ok(dangerViewSrc.includes('reauthenticateMasterAdminWithPassword'));
+  assert.ok(dangerViewSrc.includes('Verify &amp; Enter Danger Zone'));
+
+  // 2. Zero automatic inspection or data fetches on mount without unlocking
+  assert.equal(dangerViewSrc.includes('useEffect(() => {\n    loadInspection();\n  }, []);'), false);
+
+  // 3. AdminLayout never restores danger-zone from localStorage on reload
+  assert.ok(layoutSrc.includes("if (cachedView === 'danger-zone') {\n        return 'dashboard';\n      }"));
+  assert.ok(layoutSrc.includes("adminView: activeView === 'danger-zone' ? 'dashboard' : activeView"));
+});
+

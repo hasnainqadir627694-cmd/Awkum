@@ -3,7 +3,7 @@
  *
  * Manages:
  * - User-configurable notification category preferences:
- *   Announcements, Class Cancellations, Assignments, and Published Marks
+ *   Class Cancellations, Assignments, Published Marks, Schedule Reminders, and Attendance
  * - Browser Notification permission requests (only triggered by explicit user click)
  * - Web Push VAPID subscription lifecycle synced with `/api/push/*` & Firestore
  * - Foreground / real-time Service Worker OS notifications deduplicated by eventId
@@ -12,13 +12,12 @@
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import type {
-  AnnouncementGenderTarget,
+  BroadcastGenderTarget,
   PwaNotificationPreferences,
   StudentGender,
 } from '../data/adminData';
 
 export type PwaNotificationCategory =
-  | 'announcements'
   | 'cancellations'
   | 'assignments'
   | 'marks'
@@ -31,6 +30,7 @@ export type PushSubscriptionStatus =
   | 'permission_denied'
   | 'granted_no_subscription'
   | 'active_synced'
+  | 'offline_paused'
   | 'sync_failed';
 
 export const PUSH_SUBSCRIPTION_STATUS_LABELS: Record<PushSubscriptionStatus, string> = {
@@ -39,6 +39,7 @@ export const PUSH_SUBSCRIPTION_STATUS_LABELS: Record<PushSubscriptionStatus, str
   permission_denied: 'Permission denied',
   granted_no_subscription: 'Permission granted but no subscription',
   active_synced: 'Subscription active and synchronized',
+  offline_paused: 'Paused while offline',
   sync_failed: 'Subscription synchronization failed',
 };
 
@@ -69,8 +70,11 @@ export interface PushSubscriptionDiagnostics {
   activeDeviceCount: number;
   error?: string;
   errorCode?: PushSyncErrorCode;
+  serverErrorCode?: string;
+  correlationId?: string;
   failureStage?: string;
   httpStatus?: number;
+  retryAfterSeconds?: number;
 }
 
 export type SelfTestPushStatus =
@@ -96,7 +100,6 @@ export interface SelfTestPushResult {
 
 export const DEFAULT_PWA_NOTIFICATION_PREFS: PwaNotificationPreferences = {
   enabled: false,
-  announcements: true,
   cancellations: true,
   assignments: true,
   marks: true,
@@ -132,7 +135,6 @@ export function normalizePwaNotificationPreferences(
 ): PwaNotificationPreferences {
   return {
     enabled: Boolean(raw?.enabled),
-    announcements: raw?.announcements !== undefined ? Boolean(raw.announcements) : true,
     cancellations: raw?.cancellations !== undefined ? Boolean(raw.cancellations) : true,
     assignments: raw?.assignments !== undefined ? Boolean(raw.assignments) : true,
     marks: raw?.marks !== undefined ? Boolean(raw.marks) : true,
@@ -167,6 +169,10 @@ export function isPushMessagingSupported(): boolean {
   );
 }
 
+export function isPushDeviceOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
 export function readLocalPwaNotificationPrefs(uid?: string): PwaNotificationPreferences {
   if (typeof window === 'undefined') return { ...DEFAULT_PWA_NOTIFICATION_PREFS };
   try {
@@ -185,40 +191,304 @@ export function readLocalPwaNotificationPrefs(uid?: string): PwaNotificationPref
   }
 }
 
+const QUOTA_COOLDOWN_MS = 3 * 60 * 1000;
+const PREFS_CACHE_TTL_MS = 5 * 60 * 1000;
+const SYNC_SIGNATURE_TTL_MS = 15 * 60 * 1000;
+const QUOTA_COOLDOWN_STORAGE_KEY = 'awkum_push_quota_cooldown_v1';
+const SYNC_SIGNATURE_STORAGE_KEY = 'awkum_push_synced_sig_v1';
+
+interface QuotaCooldownState {
+  untilMs: number;
+  httpStatus: number;
+  errorCode: PushSyncErrorCode;
+  serverErrorCode?: string;
+  correlationId?: string;
+  retryAfterSeconds?: number;
+  error: string;
+}
+
+export interface MissedNotificationsReplayResult {
+  fetched: number;
+  displayed: number;
+  skippedSeen: number;
+  skippedDisabled: number;
+  offline?: boolean;
+}
+
+const prefsMemoryCache = new Map<string, { prefs: PwaNotificationPreferences; fetchedAt: number }>();
+const inflightPrefsLoads = new Map<string, Promise<PwaNotificationPreferences>>();
+const inflightStatusChecks = new Map<string, Promise<PushSubscriptionDiagnostics>>();
+const completedSyncSignatures = new Map<string, { sig: string; endpoint: string; syncedAt: number }>();
+const inflightReplays = new Map<string, Promise<MissedNotificationsReplayResult>>();
+const lastReplayCompletedAt = new Map<string, number>();
+const pendingReconnectSyncUids = new Set<string>();
+const REPLAY_THROTTLE_MS = 30 * 1000;
+const inflightSyncCalls = new Map<
+  string,
+  Promise<{
+    permission: NotificationPermission | 'unsupported';
+    pushSubscribed: boolean;
+    pushStatus: PushSubscriptionStatus;
+    error?: string;
+    errorCode?: PushSyncErrorCode;
+    httpStatus?: number;
+    retryAfterSeconds?: number;
+  }>
+>();
+let quotaCooldownMemory: QuotaCooldownState | null = null;
+
+function isQuotaOrRateLimitHttpStatus(status: number, serverCode?: string): boolean {
+  if (status === 429) return true;
+  if (status === 503) {
+    const cleanCode = String(serverCode || '').trim().toUpperCase();
+    return (
+      !cleanCode ||
+      cleanCode === 'FIRESTORE_QUOTA_EXHAUSTED' ||
+      cleanCode === 'FIRESTORE_UNAVAILABLE'
+    );
+  }
+  return false;
+}
+
+function parseRetryAfterSeconds(res: Response, errJson: any): number | undefined {
+  const jsonSeconds = Number(errJson?.retryAfterSeconds);
+  if (Number.isFinite(jsonSeconds) && jsonSeconds > 0) {
+    return Math.ceil(jsonSeconds);
+  }
+  const headerVal = res.headers?.get?.('Retry-After');
+  if (!headerVal) return undefined;
+  const trimmed = String(headerVal).trim();
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return Math.ceil(numeric);
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    const deltaSeconds = Math.ceil((parsedDate - Date.now()) / 1000);
+    if (deltaSeconds > 0) return deltaSeconds;
+  }
+  return undefined;
+}
+
+function getActiveQuotaCooldown(): QuotaCooldownState | null {
+  const nowMs = Date.now();
+  if (quotaCooldownMemory) {
+    if (nowMs < quotaCooldownMemory.untilMs) {
+      return quotaCooldownMemory;
+    }
+    quotaCooldownMemory = null;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = sessionStorage.getItem(QUOTA_COOLDOWN_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as QuotaCooldownState;
+        if (parsed && typeof parsed.untilMs === 'number' && nowMs < parsed.untilMs) {
+          quotaCooldownMemory = parsed;
+          return parsed;
+        }
+        sessionStorage.removeItem(QUOTA_COOLDOWN_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return null;
+}
+
+function recordQuotaExhaustionCooldown(state: Omit<QuotaCooldownState, 'untilMs'>): void {
+  const durationMs =
+    typeof state.retryAfterSeconds === 'number' && state.retryAfterSeconds > 0
+      ? Math.min(Math.max(state.retryAfterSeconds, 5), 15 * 60) * 1000
+      : QUOTA_COOLDOWN_MS;
+  const entry: QuotaCooldownState = {
+    ...state,
+    untilMs: Date.now() + durationMs,
+  };
+  quotaCooldownMemory = entry;
+  if (typeof window !== 'undefined') {
+    try {
+      sessionStorage.setItem(QUOTA_COOLDOWN_STORAGE_KEY, JSON.stringify(entry));
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
+
+export function clearPushQuotaCooldown(): void {
+  quotaCooldownMemory = null;
+  if (typeof window !== 'undefined') {
+    try {
+      sessionStorage.removeItem(QUOTA_COOLDOWN_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function readCompletedSyncSignature(uid: string): { sig: string; endpoint: string; syncedAt: number } | null {
+  const nowMs = Date.now();
+  const mem = completedSyncSignatures.get(uid);
+  if (mem) {
+    if (nowMs - mem.syncedAt < SYNC_SIGNATURE_TTL_MS) {
+      return mem;
+    }
+    completedSyncSignatures.delete(uid);
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = sessionStorage.getItem(`${SYNC_SIGNATURE_STORAGE_KEY}_${uid}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { sig: string; endpoint: string; syncedAt: number };
+        if (parsed && typeof parsed.syncedAt === 'number' && nowMs - parsed.syncedAt < SYNC_SIGNATURE_TTL_MS) {
+          completedSyncSignatures.set(uid, parsed);
+          return parsed;
+        }
+        sessionStorage.removeItem(`${SYNC_SIGNATURE_STORAGE_KEY}_${uid}`);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function writeCompletedSyncSignature(uid: string, entry: { sig: string; endpoint: string; syncedAt: number }): void {
+  completedSyncSignatures.set(uid, entry);
+  if (typeof window !== 'undefined') {
+    try {
+      sessionStorage.setItem(`${SYNC_SIGNATURE_STORAGE_KEY}_${uid}`, JSON.stringify(entry));
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function clearCompletedSyncSignatures(uid?: string): void {
+  if (uid) {
+    completedSyncSignatures.delete(uid);
+    if (typeof window !== 'undefined') {
+      try {
+        sessionStorage.removeItem(`${SYNC_SIGNATURE_STORAGE_KEY}_${uid}`);
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+  completedSyncSignatures.clear();
+  if (typeof window !== 'undefined') {
+    try {
+      for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith(SYNC_SIGNATURE_STORAGE_KEY)) {
+          sessionStorage.removeItem(k);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function resetPushClientSessionState(uid?: string): void {
+  if (uid) {
+    prefsMemoryCache.delete(uid);
+    inflightPrefsLoads.delete(uid);
+    inflightSyncCalls.delete(uid);
+    inflightReplays.delete(uid);
+    lastReplayCompletedAt.delete(uid);
+    pendingReconnectSyncUids.delete(uid);
+    for (const key of Array.from(inflightStatusChecks.keys())) {
+      if (key.startsWith(`${uid}:`)) {
+        inflightStatusChecks.delete(key);
+      }
+    }
+    clearCompletedSyncSignatures(uid);
+    clearPushQuotaCooldown();
+    return;
+  }
+  prefsMemoryCache.clear();
+  inflightPrefsLoads.clear();
+  inflightStatusChecks.clear();
+  inflightSyncCalls.clear();
+  inflightReplays.clear();
+  lastReplayCompletedAt.clear();
+  pendingReconnectSyncUids.clear();
+  clearCompletedSyncSignatures();
+  clearPushQuotaCooldown();
+}
+
+export function resetPushClientRuntimeCachesForTesting(): void {
+  resetPushClientSessionState();
+}
+
 export function writeLocalPwaNotificationPrefs(
   uid: string | undefined,
-  prefs: PwaNotificationPreferences
+  prefs: PwaNotificationPreferences,
+  options?: { silent?: boolean }
 ): void {
+  const cacheKey = uid || 'guest';
+  prefsMemoryCache.set(cacheKey, { prefs, fetchedAt: Date.now() });
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(`${PREFS_STORAGE_PREFIX}${uid || 'guest'}`, JSON.stringify(prefs));
-    window.dispatchEvent(
-      new CustomEvent('classhub_pwa_prefs_changed', { detail: { uid, prefs } })
-    );
+    const storageKey = `${PREFS_STORAGE_PREFIX}${cacheKey}`;
+    const nextSerialized = JSON.stringify(prefs);
+    const prevSerialized = localStorage.getItem(storageKey);
+    localStorage.setItem(storageKey, nextSerialized);
+    if (!options?.silent && prevSerialized !== nextSerialized) {
+      window.dispatchEvent(
+        new CustomEvent('classhub_pwa_prefs_changed', {
+          detail: { uid, prefs, skipServerCheck: true },
+        })
+      );
+    }
   } catch {
     // ignore storage quota errors
   }
 }
 
 export async function loadPwaNotificationPreferences(
-  uid?: string
+  uid?: string,
+  options?: { forceServer?: boolean }
 ): Promise<PwaNotificationPreferences> {
   const local = readLocalPwaNotificationPrefs(uid);
   if (!uid || !db) return local;
-  try {
-    const snap = await getDoc(doc(db, 'users', uid));
-    if (snap.exists()) {
-      const data = snap.data();
-      if (data?.notificationPreferences) {
-        const normalized = normalizePwaNotificationPreferences(data.notificationPreferences);
-        writeLocalPwaNotificationPrefs(uid, normalized);
-        return normalized;
-      }
+
+  if (!options?.forceServer) {
+    const cached = prefsMemoryCache.get(uid);
+    if (cached && Date.now() - cached.fetchedAt < PREFS_CACHE_TTL_MS) {
+      return { ...cached.prefs };
     }
-  } catch {
-    // fallback to local preferences
   }
-  return local;
+
+  const inflight = inflightPrefsLoads.get(uid);
+  if (inflight) {
+    return inflight;
+  }
+
+  const loadPromise = (async (): Promise<PwaNotificationPreferences> => {
+    try {
+      const snap = await getDoc(doc(db, 'users', uid));
+      if (snap.exists()) {
+        const data = snap.data();
+        if (data?.notificationPreferences) {
+          const normalized = normalizePwaNotificationPreferences(data.notificationPreferences);
+          writeLocalPwaNotificationPrefs(uid, normalized, { silent: true });
+          return normalized;
+        }
+      }
+      prefsMemoryCache.set(uid, { prefs: local, fetchedAt: Date.now() });
+    } catch {
+      // fallback to local preferences
+    } finally {
+      inflightPrefsLoads.delete(uid);
+    }
+    return local;
+  })();
+
+  inflightPrefsLoads.set(uid, loadPromise);
+  return loadPromise;
 }
 
 type RootServiceWorkerRegistrar = () => Promise<ServiceWorkerRegistration | null>;
@@ -245,6 +515,7 @@ let pushAuthOverride: PushAuthOverride | null = null;
  */
 export function setPushAuthOverrideForTesting(override: PushAuthOverride | null): void {
   pushAuthOverride = override;
+  resetPushClientRuntimeCachesForTesting();
 }
 
 type TokenResolutionResult =
@@ -803,6 +1074,7 @@ export async function reconcileBrowserPushSubscription(params: {
 
 export async function inspectPushSubscriptionLifecycle(options?: {
   verifyWithServer?: boolean;
+  force?: boolean;
 }): Promise<PushSubscriptionDiagnostics> {
   const supported = isPushMessagingSupported();
   const permission = getBrowserNotificationPermission();
@@ -849,6 +1121,43 @@ export async function inspectPushSubscriptionLifecycle(options?: {
       vapidConfigured: null,
       activeDeviceCount: 0,
       errorCode: 'PERMISSION_NOT_GRANTED',
+    };
+  }
+
+  if (isPushDeviceOffline()) {
+    let swReady = false;
+    let hasBrowserSubscription = false;
+    try {
+      const swContainer = navigator.serviceWorker;
+      const registration =
+        typeof swContainer?.getRegistration === 'function'
+          ? (await swContainer.getRegistration('/').catch(() => undefined)) ||
+            (await swContainer.getRegistration().catch(() => undefined))
+          : undefined;
+      swReady = Boolean(registration?.active);
+      const subscription = registration?.pushManager
+        ? await registration.pushManager.getSubscription().catch(() => null)
+        : null;
+      const subJson = subscription?.toJSON?.();
+      hasBrowserSubscription = Boolean(
+        subscription?.endpoint &&
+          subscription.endpoint.startsWith('https://') &&
+          subJson?.keys?.p256dh &&
+          subJson?.keys?.auth
+      );
+    } catch {
+      // Ignore offline SW inspection exceptions
+    }
+    return {
+      status: 'offline_paused',
+      statusLabel: getPushSubscriptionStatusLabel('offline_paused'),
+      supported: true,
+      permission: 'granted',
+      swReady,
+      hasBrowserSubscription,
+      serverSynced: false,
+      vapidConfigured: null,
+      activeDeviceCount: 0,
     };
   }
 
@@ -912,9 +1221,19 @@ export async function inspectPushSubscriptionLifecycle(options?: {
     };
   }
 
-  try {
-    let tokenRes = await resolveCallerIdToken();
-    if (!tokenRes.ok) {
+  const currentUid =
+    String(
+      (pushAuthOverride?.getCurrentUser?.()?.uid ??
+        (auth as { currentUser?: { uid?: string } } | null)?.currentUser?.uid ??
+        '')
+    ).trim() || 'anonymous';
+
+  if (options?.force) {
+    clearPushQuotaCooldown();
+  } else {
+    const activeCooldown = getActiveQuotaCooldown();
+    if (activeCooldown) {
+      const remainingSeconds = Math.max(1, Math.ceil((activeCooldown.untilMs - Date.now()) / 1000));
       return {
         status: 'sync_failed',
         statusLabel: getPushSubscriptionStatusLabel('sync_failed'),
@@ -925,41 +1244,202 @@ export async function inspectPushSubscriptionLifecycle(options?: {
         serverSynced: false,
         vapidConfigured: null,
         activeDeviceCount: 0,
-        error: tokenRes.error,
-        errorCode: tokenRes.errorCode,
-        failureStage: 'firebase_auth',
+        error: activeCooldown.error,
+        errorCode: 'SUBSCRIPTION_STATUS_FAILED',
+        serverErrorCode: activeCooldown.serverErrorCode,
+        correlationId: activeCooldown.correlationId,
+        failureStage: 'subscription_status',
+        httpStatus: activeCooldown.httpStatus,
+        retryAfterSeconds: activeCooldown.retryAfterSeconds ?? remainingSeconds,
       };
     }
 
-    const deviceKeyHash = await computeOpaqueDeviceKeyHash(subscription.endpoint);
-    const query = deviceKeyHash ? `?deviceKeyHash=${encodeURIComponent(deviceKeyHash)}` : '';
-
-    let res = await fetchWithTimeout(`/api/push/subscription-status${query}`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${tokenRes.token}`,
-        Accept: 'application/json',
-      },
-      cache: 'no-store',
-    });
-
-    if (res.status === 401) {
-      const refreshedToken = await resolveCallerIdToken({ forceRefresh: true });
-      if (refreshedToken.ok) {
-        tokenRes = refreshedToken;
-        res = await fetchWithTimeout(`/api/push/subscription-status${query}`, {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${refreshedToken.token}`,
-            Accept: 'application/json',
-          },
-          cache: 'no-store',
-        });
+    // If an active background sync is already in-flight for this UID, share its result
+    // instead of firing an overlapping GET /api/push/subscription-status read.
+    const activeInflightSync = currentUid !== 'anonymous' ? inflightSyncCalls.get(currentUid) : undefined;
+    if (activeInflightSync) {
+      const syncRes = await activeInflightSync;
+      if (syncRes.pushSubscribed) {
+        return {
+          status: 'active_synced',
+          statusLabel: getPushSubscriptionStatusLabel('active_synced'),
+          supported: true,
+          permission: 'granted',
+          swReady,
+          hasBrowserSubscription: true,
+          serverSynced: true,
+          vapidConfigured: true,
+          activeDeviceCount: 1,
+        };
+      }
+      if (syncRes.httpStatus) {
+        return {
+          status: 'sync_failed',
+          statusLabel: getPushSubscriptionStatusLabel('sync_failed'),
+          supported: true,
+          permission: 'granted',
+          swReady,
+          hasBrowserSubscription: true,
+          serverSynced: false,
+          vapidConfigured: null,
+          activeDeviceCount: 0,
+          error: syncRes.error,
+          errorCode: syncRes.errorCode || 'SUBSCRIPTION_STATUS_FAILED',
+          failureStage: 'subscription_save',
+          httpStatus: syncRes.httpStatus,
+          retryAfterSeconds: syncRes.retryAfterSeconds,
+        };
       }
     }
+  }
 
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => null);
+  const dedupeKey = `${currentUid}:${subscription.endpoint}:${options?.force ? 'force' : 'normal'}`;
+  const existingInflight = inflightStatusChecks.get(dedupeKey);
+  if (existingInflight) {
+    return existingInflight;
+  }
+
+  const statusPromise = (async (): Promise<PushSubscriptionDiagnostics> => {
+    try {
+      let tokenRes = await resolveCallerIdToken();
+      if (!tokenRes.ok) {
+        return {
+          status: 'sync_failed',
+          statusLabel: getPushSubscriptionStatusLabel('sync_failed'),
+          supported: true,
+          permission: 'granted',
+          swReady,
+          hasBrowserSubscription: true,
+          serverSynced: false,
+          vapidConfigured: null,
+          activeDeviceCount: 0,
+          error: tokenRes.error,
+          errorCode: tokenRes.errorCode,
+          failureStage: 'firebase_auth',
+        };
+      }
+
+      const deviceKeyHash = await computeOpaqueDeviceKeyHash(subscription.endpoint);
+      const query = deviceKeyHash ? `?deviceKeyHash=${encodeURIComponent(deviceKeyHash)}` : '';
+
+      let res = await fetchWithTimeout(`/api/push/subscription-status${query}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${tokenRes.token}`,
+          Accept: 'application/json',
+        },
+        cache: 'no-store',
+      });
+
+      if (res.status === 401) {
+        const refreshedToken = await resolveCallerIdToken({ forceRefresh: true });
+        if (refreshedToken.ok) {
+          tokenRes = refreshedToken;
+          res = await fetchWithTimeout(`/api/push/subscription-status${query}`, {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${refreshedToken.token}`,
+              Accept: 'application/json',
+            },
+            cache: 'no-store',
+          });
+        }
+      }
+
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        const serverErrorCode =
+          errJson && typeof errJson.code === 'string' ? errJson.code : undefined;
+        const correlationId =
+          errJson && typeof errJson.correlationId === 'string' ? errJson.correlationId : undefined;
+        const retryAfterSeconds = parseRetryAfterSeconds(res, errJson);
+        const errMessage =
+          (errJson && typeof errJson.error === 'string' && errJson.error) ||
+          `Unable to verify server push registration (HTTP ${res.status}).`;
+
+        if (isQuotaOrRateLimitHttpStatus(res.status, serverErrorCode)) {
+          recordQuotaExhaustionCooldown({
+            httpStatus: res.status,
+            errorCode: 'SUBSCRIPTION_STATUS_FAILED',
+            serverErrorCode,
+            correlationId,
+            retryAfterSeconds,
+            error: errMessage,
+          });
+        }
+
+        return {
+          status: 'sync_failed',
+          statusLabel: getPushSubscriptionStatusLabel('sync_failed'),
+          supported: true,
+          permission: 'granted',
+          swReady,
+          hasBrowserSubscription: true,
+          serverSynced: false,
+          vapidConfigured: null,
+          activeDeviceCount: 0,
+          error: errMessage,
+          errorCode: 'SUBSCRIPTION_STATUS_FAILED',
+          serverErrorCode,
+          correlationId,
+          failureStage: 'subscription_status',
+          httpStatus: res.status,
+          retryAfterSeconds,
+        };
+      }
+
+      clearPushQuotaCooldown();
+      const data = await res.json().catch(() => null);
+      const activeDeviceCount = Number(data?.activeDeviceCount || 0);
+      const vapidConfigured = typeof data?.vapidConfigured === 'boolean' ? data.vapidConfigured : null;
+      const serverSynced = Boolean(
+        deviceKeyHash ? data?.currentDeviceMatched : data?.subscriptionExists
+      );
+
+      if (!serverSynced) {
+        return {
+          status: 'sync_failed',
+          statusLabel: getPushSubscriptionStatusLabel('sync_failed'),
+          supported: true,
+          permission: 'granted',
+          swReady,
+          hasBrowserSubscription: true,
+          serverSynced: false,
+          vapidConfigured,
+          activeDeviceCount,
+          error:
+            'This device has a browser push subscription, but it is not saved on the server yet. Tap Sync Subscription to register it.',
+          errorCode: 'SUBSCRIPTION_NOT_FOUND',
+          failureStage: 'server_record_check',
+        };
+      }
+
+      return {
+        status: 'active_synced',
+        statusLabel: getPushSubscriptionStatusLabel('active_synced'),
+        supported: true,
+        permission: 'granted',
+        swReady,
+        hasBrowserSubscription: true,
+        serverSynced: true,
+        vapidConfigured,
+        activeDeviceCount,
+      };
+    } catch (err: any) {
+      if (isPushDeviceOffline()) {
+        return {
+          status: 'offline_paused',
+          statusLabel: getPushSubscriptionStatusLabel('offline_paused'),
+          supported: true,
+          permission: 'granted',
+          swReady,
+          hasBrowserSubscription: true,
+          serverSynced: false,
+          vapidConfigured: null,
+          activeDeviceCount: 0,
+        };
+      }
+      const isTimeout = err?.name === 'AbortError';
       return {
         status: 'sync_failed',
         statusLabel: getPushSubscriptionStatusLabel('sync_failed'),
@@ -970,70 +1450,19 @@ export async function inspectPushSubscriptionLifecycle(options?: {
         serverSynced: false,
         vapidConfigured: null,
         activeDeviceCount: 0,
-        error:
-          (errJson && typeof errJson.error === 'string' && errJson.error) ||
-          `Unable to verify server push registration (HTTP ${res.status}).`,
+        error: isTimeout
+          ? 'Timed out while verifying server push subscription status. Please retry.'
+          : 'Network error while verifying server push subscription status.',
         errorCode: 'SUBSCRIPTION_STATUS_FAILED',
         failureStage: 'subscription_status',
-        httpStatus: res.status,
       };
+    } finally {
+      inflightStatusChecks.delete(dedupeKey);
     }
+  })();
 
-    const data = await res.json().catch(() => null);
-    const activeDeviceCount = Number(data?.activeDeviceCount || 0);
-    const vapidConfigured = typeof data?.vapidConfigured === 'boolean' ? data.vapidConfigured : null;
-    const serverSynced = Boolean(
-      deviceKeyHash ? data?.currentDeviceMatched : data?.subscriptionExists
-    );
-
-    if (!serverSynced) {
-      return {
-        status: 'sync_failed',
-        statusLabel: getPushSubscriptionStatusLabel('sync_failed'),
-        supported: true,
-        permission: 'granted',
-        swReady,
-        hasBrowserSubscription: true,
-        serverSynced: false,
-        vapidConfigured,
-        activeDeviceCount,
-        error:
-          'This device has a browser push subscription, but it is not saved on the server yet. Tap Sync Subscription to register it.',
-        errorCode: 'SUBSCRIPTION_NOT_FOUND',
-        failureStage: 'server_record_check',
-      };
-    }
-
-    return {
-      status: 'active_synced',
-      statusLabel: getPushSubscriptionStatusLabel('active_synced'),
-      supported: true,
-      permission: 'granted',
-      swReady,
-      hasBrowserSubscription: true,
-      serverSynced: true,
-      vapidConfigured,
-      activeDeviceCount,
-    };
-  } catch (err: any) {
-    const isTimeout = err?.name === 'AbortError';
-    return {
-      status: 'sync_failed',
-      statusLabel: getPushSubscriptionStatusLabel('sync_failed'),
-      supported: true,
-      permission: 'granted',
-      swReady,
-      hasBrowserSubscription: true,
-      serverSynced: false,
-      vapidConfigured: null,
-      activeDeviceCount: 0,
-      error: isTimeout
-        ? 'Timed out while verifying server push subscription status. Please retry.'
-        : 'Network error while verifying server push subscription status.',
-      errorCode: 'SUBSCRIPTION_STATUS_FAILED',
-      failureStage: 'subscription_status',
-    };
-  }
+  inflightStatusChecks.set(dedupeKey, statusPromise);
+  return statusPromise;
 }
 
 export async function ensureActivePushSubscription(params: {
@@ -1057,8 +1486,11 @@ export async function ensureActivePushSubscription(params: {
   serverSynced?: boolean;
   error?: string;
   errorCode?: PushSyncErrorCode;
+  serverErrorCode?: string;
+  correlationId?: string;
   failureStage?: string;
   httpStatus?: number;
+  retryAfterSeconds?: number;
 }> {
   if (!isPushMessagingSupported()) {
     return {
@@ -1089,6 +1521,32 @@ export async function ensureActivePushSubscription(params: {
           : 'Notification permission has not been granted yet.',
       errorCode: permission === 'denied' ? 'PERMISSION_DENIED' : 'PERMISSION_NOT_GRANTED',
       failureStage: 'permission',
+    };
+  }
+
+  if (isPushDeviceOffline()) {
+    let hasBrowserSubscription = false;
+    try {
+      const swContainer = navigator.serviceWorker;
+      const existingReg =
+        typeof swContainer?.getRegistration === 'function'
+          ? (await swContainer.getRegistration('/').catch(() => undefined)) ||
+            (await swContainer.getRegistration().catch(() => undefined))
+          : undefined;
+      const existingSub = existingReg?.pushManager
+        ? await existingReg.pushManager.getSubscription().catch(() => null)
+        : null;
+      hasBrowserSubscription = Boolean(existingSub?.endpoint?.startsWith('https://'));
+    } catch {
+      // Ignore offline check issues
+    }
+    return {
+      ok: false,
+      status: 'offline_paused',
+      reused: false,
+      repaired: false,
+      hasBrowserSubscription,
+      serverSynced: false,
     };
   }
 
@@ -1134,6 +1592,16 @@ export async function ensureActivePushSubscription(params: {
     const keyJson = await keyRes.json().catch(() => null);
     publicKey = String(keyJson?.publicKey || '').trim();
   } catch (err: any) {
+    if (isPushDeviceOffline()) {
+      return {
+        ok: false,
+        status: 'offline_paused',
+        reused: false,
+        repaired: false,
+        hasBrowserSubscription: false,
+        serverSynced: false,
+      };
+    }
     const isTimeout = err?.name === 'AbortError';
     return {
       ok: false,
@@ -1278,6 +1746,16 @@ export async function ensureActivePushSubscription(params: {
       });
     }
   } catch (err: any) {
+    if (isPushDeviceOffline()) {
+      return {
+        ok: false,
+        status: 'offline_paused',
+        reused,
+        repaired,
+        hasBrowserSubscription: true,
+        serverSynced: false,
+      };
+    }
     const isTimeout = err?.name === 'AbortError';
     return {
       ok: false,
@@ -1296,6 +1774,26 @@ export async function ensureActivePushSubscription(params: {
 
   if (!subRes.ok) {
     const errJson = await subRes.json().catch(() => null);
+    const serverErrorCode =
+      errJson && typeof errJson.code === 'string' ? errJson.code : undefined;
+    const correlationId =
+      errJson && typeof errJson.correlationId === 'string' ? errJson.correlationId : undefined;
+    const retryAfterSeconds = parseRetryAfterSeconds(subRes, errJson);
+    const errMessage =
+      (errJson && typeof errJson.error === 'string' && errJson.error) ||
+      `Server rejected push subscription sync (HTTP ${subRes.status}).`;
+
+    if (isQuotaOrRateLimitHttpStatus(subRes.status, serverErrorCode)) {
+      recordQuotaExhaustionCooldown({
+        httpStatus: subRes.status,
+        errorCode: 'SUBSCRIPTION_SAVE_FAILED',
+        serverErrorCode,
+        correlationId,
+        retryAfterSeconds,
+        error: errMessage,
+      });
+    }
+
     return {
       ok: false,
       status: 'sync_failed',
@@ -1303,12 +1801,13 @@ export async function ensureActivePushSubscription(params: {
       repaired,
       hasBrowserSubscription: true,
       serverSynced: false,
-      error:
-        (errJson && typeof errJson.error === 'string' && errJson.error) ||
-        `Server rejected push subscription sync (HTTP ${subRes.status}).`,
+      error: errMessage,
       errorCode: 'SUBSCRIPTION_SAVE_FAILED',
+      serverErrorCode,
+      correlationId,
       failureStage: 'subscription_save',
       httpStatus: subRes.status,
+      retryAfterSeconds,
     };
   }
 
@@ -1317,6 +1816,26 @@ export async function ensureActivePushSubscription(params: {
     typeof subJson?.deviceKeyHash === 'string' && /^[a-f0-9]{12,40}$/i.test(subJson.deviceKeyHash.trim())
       ? subJson.deviceKeyHash.trim().toLowerCase()
       : null;
+  const confirmedSaved =
+    subJson?.saved === true &&
+    Boolean((typeof subJson?.id === 'string' && subJson.id.trim()) || serverDeviceKeyHash);
+
+  if (!confirmedSaved) {
+    return {
+      ok: false,
+      status: 'sync_failed',
+      reused,
+      repaired,
+      hasBrowserSubscription: true,
+      serverSynced: false,
+      error: 'Push subscription response did not confirm server persistence.',
+      errorCode: 'SUBSCRIPTION_SAVE_FAILED',
+      failureStage: 'subscription_save',
+      httpStatus: subRes.status,
+    };
+  }
+
+  clearPushQuotaCooldown();
 
   if (repaired && previousEndpoint && previousEndpoint !== subPayload.endpoint) {
     await fetchWithTimeout('/api/push/unsubscribe', {
@@ -1327,87 +1846,6 @@ export async function ensureActivePushSubscription(params: {
       },
       body: JSON.stringify({ endpoint: previousEndpoint }),
     }).catch(() => {});
-  }
-
-  // Step 16: Verify GET /api/push/subscription-status confirms this device is active_synced in Firestore
-  try {
-    const deviceKeyHash =
-      serverDeviceKeyHash || (await computeOpaqueDeviceKeyHash(subPayload.endpoint));
-    const query = deviceKeyHash ? `?deviceKeyHash=${encodeURIComponent(deviceKeyHash)}` : '';
-    let statusRes = await fetchWithTimeout(`/api/push/subscription-status${query}`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${tokenRes.token}`,
-        Accept: 'application/json',
-      },
-      cache: 'no-store',
-    });
-
-    if (statusRes.status === 401) {
-      const refreshed = await resolveCallerIdToken({ forceRefresh: true });
-      if (refreshed.ok) {
-        tokenRes = refreshed;
-        statusRes = await fetchWithTimeout(`/api/push/subscription-status${query}`, {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${refreshed.token}`,
-            Accept: 'application/json',
-          },
-          cache: 'no-store',
-        });
-      }
-    }
-
-    if (!statusRes.ok) {
-      const errJson = await statusRes.json().catch(() => null);
-      return {
-        ok: false,
-        status: 'sync_failed',
-        reused,
-        repaired,
-        hasBrowserSubscription: true,
-        serverSynced: false,
-        error:
-          (errJson && typeof errJson.error === 'string' && errJson.error) ||
-          `Unable to confirm saved subscription status (HTTP ${statusRes.status}).`,
-        errorCode: 'SUBSCRIPTION_STATUS_FAILED',
-        failureStage: 'subscription_status',
-        httpStatus: statusRes.status,
-      };
-    }
-
-    const statusJson = await statusRes.json().catch(() => null);
-    const confirmed = Boolean(
-      deviceKeyHash ? statusJson?.currentDeviceMatched : statusJson?.subscriptionExists
-    );
-    if (!confirmed) {
-      return {
-        ok: false,
-        status: 'sync_failed',
-        reused,
-        repaired,
-        hasBrowserSubscription: true,
-        serverSynced: false,
-        error: 'Push subscription was sent, but server confirmation reported it missing.',
-        errorCode: 'SUBSCRIPTION_NOT_FOUND',
-        failureStage: 'subscription_status',
-      };
-    }
-  } catch (err: any) {
-    const isTimeout = err?.name === 'AbortError';
-    return {
-      ok: false,
-      status: 'sync_failed',
-      reused,
-      repaired,
-      hasBrowserSubscription: true,
-      serverSynced: false,
-      error: isTimeout
-        ? 'Timed out while verifying saved push subscription status. Please retry.'
-        : 'Network error while verifying saved push subscription status.',
-      errorCode: 'SUBSCRIPTION_STATUS_FAILED',
-      failureStage: 'subscription_status',
-    };
   }
 
   return {
@@ -1440,6 +1878,7 @@ export async function enablePwaDeviceNotifications(params: {
   error?: string;
   errorCode?: PushSyncErrorCode;
   httpStatus?: number;
+  retryAfterSeconds?: number;
 }> {
   if (!isPushMessagingSupported()) {
     return {
@@ -1477,10 +1916,24 @@ export async function enablePwaDeviceNotifications(params: {
     };
   }
 
+  // Explicit user action resets any transient quota cooldown so the user can retry immediately.
+  clearPushQuotaCooldown();
+
   const nextPrefs: PwaNotificationPreferences = {
     ...normalizePwaNotificationPreferences(params.preferences),
     enabled: true,
   };
+
+  if (isPushDeviceOffline()) {
+    pendingReconnectSyncUids.add(params.uid);
+    writeLocalPwaNotificationPrefs(params.uid, nextPrefs, { silent: true });
+    return {
+      success: false,
+      permission: 'granted',
+      pushSubscribed: false,
+      pushStatus: 'offline_paused',
+    };
+  }
 
   const syncRes = await ensureActivePushSubscription({
     ...params,
@@ -1488,7 +1941,19 @@ export async function enablePwaDeviceNotifications(params: {
   });
 
   if (syncRes.ok) {
+    pendingReconnectSyncUids.delete(params.uid);
     await savePwaNotificationPreferences(params.uid, nextPrefs);
+    const activeReg = await getActiveRootServiceWorkerRegistration().catch(() => null);
+    const activeSub = activeReg?.pushManager
+      ? await activeReg.pushManager.getSubscription().catch(() => null)
+      : null;
+    if (activeSub?.endpoint) {
+      writeCompletedSyncSignature(params.uid, {
+        sig: buildPushSyncSignature(params.uid, nextPrefs, activeSub.endpoint),
+        endpoint: activeSub.endpoint,
+        syncedAt: Date.now(),
+      });
+    }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
         new CustomEvent('classhub_pwa_prefs_changed', {
@@ -1496,8 +1961,11 @@ export async function enablePwaDeviceNotifications(params: {
         })
       );
     }
+    if (typeof navigator !== 'undefined' && navigator.onLine === true) {
+      void replayMissedOfflineNotifications({ uid: params.uid, prefs: nextPrefs });
+    }
   } else {
-    writeLocalPwaNotificationPrefs(params.uid, nextPrefs);
+    writeLocalPwaNotificationPrefs(params.uid, nextPrefs, { silent: true });
   }
 
   return {
@@ -1505,10 +1973,27 @@ export async function enablePwaDeviceNotifications(params: {
     permission: 'granted',
     pushSubscribed: syncRes.ok,
     pushStatus: syncRes.status,
-    error: syncRes.ok ? undefined : syncRes.error,
-    errorCode: syncRes.ok ? undefined : syncRes.errorCode,
+    error: syncRes.ok || syncRes.status === 'offline_paused' ? undefined : syncRes.error,
+    errorCode: syncRes.ok || syncRes.status === 'offline_paused' ? undefined : syncRes.errorCode,
     httpStatus: syncRes.httpStatus,
+    retryAfterSeconds: syncRes.ok ? undefined : syncRes.retryAfterSeconds,
   };
+}
+
+function buildPushSyncSignature(
+  uid: string,
+  prefs: PwaNotificationPreferences,
+  endpoint: string
+): string {
+  // POST /api/push/subscribe transmits only subscription, displayMode, and preferences;
+  // academic role/classId/sectionId are resolved authoritatively from Firestore users/{uid}.
+  // Keying solely on client-transmitted fields prevents duplicate syncs across enrollment hydration or portal switching.
+  return JSON.stringify([
+    uid,
+    detectPwaDisplayMode(),
+    endpoint,
+    prefs,
+  ]);
 }
 
 /**
@@ -1527,6 +2012,8 @@ export async function syncExistingPushSubscription(params: {
   classId?: string | null;
   sectionId?: string | null;
   assignedClass?: string | null;
+  replayMissedOnSync?: boolean;
+  forceReplayMissed?: boolean;
 }): Promise<{
   permission: NotificationPermission | 'unsupported';
   pushSubscribed: boolean;
@@ -1534,6 +2021,7 @@ export async function syncExistingPushSubscription(params: {
   error?: string;
   errorCode?: PushSyncErrorCode;
   httpStatus?: number;
+  retryAfterSeconds?: number;
 }> {
   const permission = getBrowserNotificationPermission();
   if (!isPushMessagingSupported() || permission === 'unsupported') {
@@ -1561,32 +2049,136 @@ export async function syncExistingPushSubscription(params: {
     };
   }
 
-  const prefs = await loadPwaNotificationPreferences(params.uid);
-  if (!prefs.enabled) {
-    return { permission, pushSubscribed: false, pushStatus: 'granted_no_subscription' };
+  if (isPushDeviceOffline()) {
+    pendingReconnectSyncUids.add(params.uid);
+    return {
+      permission,
+      pushSubscribed: false,
+      pushStatus: 'offline_paused',
+    };
   }
 
-  const syncRes = await ensureActivePushSubscription({
-    ...params,
-    preferences: prefs,
-  });
-
-  if (syncRes.ok && typeof window !== 'undefined') {
-    window.dispatchEvent(
-      new CustomEvent('classhub_pwa_prefs_changed', {
-        detail: { uid: params.uid, prefs, pushSubscribed: true },
-      })
-    );
+  const activeCooldown = getActiveQuotaCooldown();
+  if (activeCooldown) {
+    const remainingSeconds = Math.max(1, Math.ceil((activeCooldown.untilMs - Date.now()) / 1000));
+    return {
+      permission,
+      pushSubscribed: false,
+      pushStatus: 'sync_failed',
+      error: activeCooldown.error,
+      errorCode: activeCooldown.errorCode,
+      httpStatus: activeCooldown.httpStatus,
+      retryAfterSeconds: activeCooldown.retryAfterSeconds ?? remainingSeconds,
+    };
   }
 
-  return {
-    permission,
-    pushSubscribed: syncRes.ok,
-    pushStatus: syncRes.status,
-    error: syncRes.error,
-    errorCode: syncRes.errorCode,
-    httpStatus: syncRes.httpStatus,
-  };
+  const inflightKey = params.uid;
+  const existingInflight = inflightSyncCalls.get(inflightKey);
+  if (existingInflight) {
+    return existingInflight;
+  }
+
+  const syncPromise = (async () => {
+    try {
+      const prefs = await loadPwaNotificationPreferences(params.uid);
+      if (!prefs.enabled) {
+        return { permission, pushSubscribed: false, pushStatus: 'granted_no_subscription' as PushSubscriptionStatus };
+      }
+
+      const wasPausedOffline = pendingReconnectSyncUids.delete(params.uid);
+
+      // Fast local check before hitting /api/push/vapid-public-key and POST /subscribe:
+      // if this device endpoint & preferences already completed sync recently for this UID, skip redundant network & Firestore writes.
+      const reg = await getActiveRootServiceWorkerRegistration().catch(() => null);
+      const browserSub = reg?.pushManager
+        ? await reg.pushManager.getSubscription().catch(() => null)
+        : null;
+      const browserSubJson = browserSub?.toJSON?.();
+      const browserEndpoint =
+        browserSub?.endpoint &&
+        browserSub.endpoint.startsWith('https://') &&
+        browserSubJson?.keys?.p256dh &&
+        browserSubJson?.keys?.auth
+          ? browserSub.endpoint
+          : '';
+
+      if (browserEndpoint) {
+        const sig = buildPushSyncSignature(params.uid, prefs, browserEndpoint);
+        const lastSynced = readCompletedSyncSignature(params.uid);
+        if (lastSynced && lastSynced.sig === sig && lastSynced.endpoint === browserEndpoint) {
+          if (
+            params.replayMissedOnSync !== false &&
+            (params.forceReplayMissed || wasPausedOffline || (typeof navigator !== 'undefined' && navigator.onLine === true))
+          ) {
+            void replayMissedOfflineNotifications({
+              uid: params.uid,
+              prefs,
+              force: Boolean(params.forceReplayMissed || wasPausedOffline),
+            });
+          }
+          return {
+            permission,
+            pushSubscribed: true,
+            pushStatus: 'active_synced' as PushSubscriptionStatus,
+          };
+        }
+      }
+
+      const syncRes = await ensureActivePushSubscription({
+        ...params,
+        preferences: prefs,
+      });
+
+      if (syncRes.ok) {
+        const refreshedReg = await getActiveRootServiceWorkerRegistration().catch(() => null);
+        const refreshedSub = refreshedReg?.pushManager
+          ? await refreshedReg.pushManager.getSubscription().catch(() => null)
+          : null;
+        const confirmedEndpoint = refreshedSub?.endpoint || browserEndpoint;
+        if (confirmedEndpoint) {
+          writeCompletedSyncSignature(params.uid, {
+            sig: buildPushSyncSignature(params.uid, prefs, confirmedEndpoint),
+            endpoint: confirmedEndpoint,
+            syncedAt: Date.now(),
+          });
+        }
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('classhub_pwa_prefs_changed', {
+              detail: { uid: params.uid, prefs, pushSubscribed: true },
+            })
+          );
+        }
+        if (
+          params.replayMissedOnSync !== false &&
+          (params.forceReplayMissed || wasPausedOffline || (typeof navigator !== 'undefined' && navigator.onLine === true))
+        ) {
+          void replayMissedOfflineNotifications({
+            uid: params.uid,
+            prefs,
+            force: Boolean(params.forceReplayMissed || wasPausedOffline),
+          });
+        }
+      } else if (syncRes.status === 'offline_paused') {
+        pendingReconnectSyncUids.add(params.uid);
+      }
+
+      return {
+        permission,
+        pushSubscribed: syncRes.ok,
+        pushStatus: syncRes.status,
+        error: syncRes.status === 'offline_paused' ? undefined : syncRes.error,
+        errorCode: syncRes.status === 'offline_paused' ? undefined : syncRes.errorCode,
+        httpStatus: syncRes.httpStatus,
+        retryAfterSeconds: syncRes.retryAfterSeconds,
+      };
+    } finally {
+      inflightSyncCalls.delete(inflightKey);
+    }
+  })();
+
+  inflightSyncCalls.set(inflightKey, syncPromise);
+  return syncPromise;
 }
 
 /**
@@ -1610,6 +2202,23 @@ export async function sendSelfTestPushNotification(): Promise<SelfTestPushResult
       pushFailed: 0,
       pushRemoved: 0,
       failureReason: 'This browser does not support Web Push notifications.',
+      deliveryNote: defaultNote,
+    };
+  }
+
+  if (isPushDeviceOffline()) {
+    return {
+      success: false,
+      status: 'delivery_failed',
+      targetScope: 'current_device',
+      subscriptionExists: false,
+      matchedDeviceCount: 0,
+      vapidConfigured: false,
+      pushAttempted: false,
+      pushAcceptedByService: 0,
+      pushFailed: 0,
+      pushRemoved: 0,
+      failureReason: 'You are currently offline. Notification sync and test pushes resume automatically when internet returns.',
       deliveryNote: defaultNote,
     };
   }
@@ -1768,6 +2377,7 @@ export async function disablePwaDeviceNotifications(
   uid: string | undefined,
   currentPrefs: PwaNotificationPreferences
 ): Promise<{ success: boolean }> {
+  clearCompletedSyncSignatures(uid);
   const updated = { ...normalizePwaNotificationPreferences(currentPrefs), enabled: false };
   await savePwaNotificationPreferences(uid, updated);
 
@@ -1871,16 +2481,230 @@ export async function dispatchClientAppNotification(params: {
   }
 }
 
+async function queryServiceWorkerPushIds(
+  registration: ServiceWorkerRegistration | null,
+  type: 'GET_SEEN_PUSH_EVENT_IDS' | 'MARK_SEEN_PUSH_EVENT_IDS',
+  payload?: Record<string, any>
+): Promise<string[]> {
+  try {
+    const worker = registration?.active || (typeof navigator !== 'undefined' ? navigator.serviceWorker?.controller : null);
+    if (!worker || typeof worker.postMessage !== 'function' || typeof MessageChannel === 'undefined') {
+      return [];
+    }
+    return await new Promise<string[]>((resolve) => {
+      let settled = false;
+      const done = (ids: string[]) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ids);
+      };
+      const timer = setTimeout(() => done([]), 1200);
+      try {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = (event) => {
+          const data = event?.data;
+          if (data?.ok && Array.isArray(data.data)) {
+            done(data.data.map(String));
+          } else {
+            done([]);
+          }
+        };
+        worker.postMessage({ type, ...(payload ? { payload } : {}) }, [channel.port2]);
+      } catch {
+        done([]);
+      }
+    });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Fetches unread notifications from the last 24 hours on reconnect / online boot
+ * and delivers any alerts that were missed while offline as real OS notifications.
+ */
+export async function replayMissedOfflineNotifications(params: {
+  uid: string;
+  prefs?: PwaNotificationPreferences;
+  force?: boolean;
+}): Promise<MissedNotificationsReplayResult> {
+  const empty: MissedNotificationsReplayResult = {
+    fetched: 0,
+    displayed: 0,
+    skippedSeen: 0,
+    skippedDisabled: 0,
+  };
+  if (!params.uid || typeof window === 'undefined' || !('Notification' in window)) {
+    return empty;
+  }
+  if (Notification.permission !== 'granted') {
+    return empty;
+  }
+  if (isPushDeviceOffline()) {
+    return { ...empty, offline: true };
+  }
+
+  const inflight = inflightReplays.get(params.uid);
+  if (inflight) {
+    return inflight;
+  }
+
+  const lastAt = lastReplayCompletedAt.get(params.uid) || 0;
+  if (!params.force && lastAt > 0 && Date.now() - lastAt < REPLAY_THROTTLE_MS) {
+    return empty;
+  }
+
+  const runPromise = (async (): Promise<MissedNotificationsReplayResult> => {
+    try {
+      const prefs = params.prefs || (await loadPwaNotificationPreferences(params.uid));
+      if (!prefs.enabled) {
+        return empty;
+      }
+
+      let tokenRes = await resolveCallerIdToken({ forceRefresh: false });
+      if (!tokenRes.ok) {
+        return empty;
+      }
+
+      let res = await fetchWithTimeout('/api/notifications/missed-unread', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${tokenRes.token}`,
+          Accept: 'application/json',
+        },
+        cache: 'no-store',
+      });
+
+      if (res.status === 401) {
+        const refreshed = await resolveCallerIdToken({ forceRefresh: true });
+        if (!refreshed.ok) {
+          return empty;
+        }
+        tokenRes = refreshed;
+        res = await fetchWithTimeout('/api/notifications/missed-unread', {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${refreshed.token}`,
+            Accept: 'application/json',
+          },
+          cache: 'no-store',
+        });
+      }
+
+      if (!res.ok) {
+        return empty;
+      }
+
+      const data = await res.json().catch(() => null);
+      const list = Array.isArray(data?.notifications) ? data.notifications : [];
+      if (list.length === 0) {
+        lastReplayCompletedAt.set(params.uid, Date.now());
+        return empty;
+      }
+
+      const registration = await getActiveRootServiceWorkerRegistration().catch(() => null);
+      if (!registration || typeof registration.showNotification !== 'function') {
+        return { ...empty, fetched: list.length };
+      }
+
+      const swSeenIds = await queryServiceWorkerPushIds(registration, 'GET_SEEN_PUSH_EVENT_IDS');
+      const localSeenIds = getNotifiedEventIds();
+      const seenSet = new Set<string>([...swSeenIds, ...localSeenIds]);
+
+      let displayed = 0;
+      let skippedSeen = 0;
+      let skippedDisabled = 0;
+      const newlyShownIds: string[] = [];
+
+      for (const item of list) {
+        const notificationId = String(item?.notificationId || '').trim();
+        const eventId = String(item?.eventId || notificationId).trim();
+        const category = String(item?.category || 'scheduleReminders') as PwaNotificationCategory;
+        const title = String(item?.title || 'AWKUM ClassHub').trim();
+        const body = String(item?.body || 'You have a new class update.').trim();
+        const url = String(item?.url || '/home').trim() || '/home';
+        if (!notificationId && !eventId) continue;
+
+        if (!isCategoryEnabledForPwa(prefs, category)) {
+          skippedDisabled += 1;
+          continue;
+        }
+
+        const dedupeKey = `${params.uid}:${category}:${eventId}`;
+        const docDedupeKey = notificationId ? `${params.uid}:${category}:${notificationId}` : dedupeKey;
+        if (
+          seenSet.has(eventId) ||
+          seenSet.has(notificationId) ||
+          seenSet.has(dedupeKey) ||
+          seenSet.has(docDedupeKey)
+        ) {
+          skippedSeen += 1;
+          continue;
+        }
+
+        try {
+          await registration.showNotification(title, {
+            body,
+            icon: '/pwa-192x192.png',
+            badge: '/pwa-badge-96x96.png',
+            tag: eventId || notificationId,
+            data: {
+              url,
+              category,
+              eventId,
+              notificationId,
+              replayedFromOffline: true,
+            },
+          });
+          displayed += 1;
+          seenSet.add(eventId);
+          seenSet.add(dedupeKey);
+          rememberNotifiedEventId(dedupeKey);
+          newlyShownIds.push(eventId);
+          if (notificationId && notificationId !== eventId) {
+            seenSet.add(notificationId);
+            seenSet.add(docDedupeKey);
+            rememberNotifiedEventId(docDedupeKey);
+            newlyShownIds.push(notificationId);
+          }
+        } catch {
+          // Non-fatal individual notification show failure
+        }
+      }
+
+      if (newlyShownIds.length > 0) {
+        await queryServiceWorkerPushIds(registration, 'MARK_SEEN_PUSH_EVENT_IDS', {
+          eventIds: newlyShownIds,
+        });
+      }
+
+      lastReplayCompletedAt.set(params.uid, Date.now());
+      return {
+        fetched: list.length,
+        displayed,
+        skippedSeen,
+        skippedDisabled,
+      };
+    } catch {
+      return isPushDeviceOffline() ? { ...empty, offline: true } : empty;
+    } finally {
+      inflightReplays.delete(params.uid);
+    }
+  })();
+
+  inflightReplays.set(params.uid, runPromise);
+  return runPromise;
+}
+
 export async function triggerServerPushBroadcast(payload: {
   category: PwaNotificationCategory;
   title: string;
   body: string;
   url?: string;
   eventId: string;
-  announcementId?: string | null;
-  teacherAudienceMode?: string | null;
   audienceRoles?: Array<'student' | 'cr' | 'gr' | 'teacher' | 'all'>;
-  targetGender?: AnnouncementGenderTarget;
+  targetGender?: BroadcastGenderTarget;
   classId?: string | null;
   sectionId?: string | null;
   targetClass?: string | null;
@@ -1914,10 +2738,8 @@ export async function triggerUnifiedNotificationBroadcast(payload: {
   body: string;
   url?: string;
   eventId: string;
-  announcementId?: string | null;
-  teacherAudienceMode?: string | null;
   audienceRoles?: Array<'student' | 'cr' | 'gr' | 'teacher' | 'all'>;
-  targetGender?: AnnouncementGenderTarget;
+  targetGender?: BroadcastGenderTarget;
   classId?: string | null;
   sectionId?: string | null;
   targetClass?: string | null;

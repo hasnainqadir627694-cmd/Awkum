@@ -44,8 +44,68 @@ export interface InvitationMetadataPreview {
   existingAssignmentId: string | null;
 }
 
+export const INVITATION_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+export const INVITATION_PASSWORD_ALPHABET =
+  '23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz';
+
+export const STANDARD_INVITATION_CODE_REGEX =
+  /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/;
+
+export const STANDARD_INVITATION_PASSWORD_REGEX =
+  /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz]{3}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz]{3}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz]{3}$/;
+
 export function normalizeInvitationCode(code: string | null | undefined): string {
-  return String(code || '').trim().toUpperCase();
+  return String(code || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s*-\s*/g, '-');
+}
+
+export function isStandardInvitationCode(code: string | null | undefined): boolean {
+  const normalized = normalizeInvitationCode(code);
+  return STANDARD_INVITATION_CODE_REGEX.test(normalized);
+}
+
+export function isStandardInvitationPassword(password: string | null | undefined): boolean {
+  const value = String(password || '');
+  if (!STANDARD_INVITATION_PASSWORD_REGEX.test(value)) {
+    return false;
+  }
+  return /[A-Z]/.test(value) && /[a-z]/.test(value) && /[0-9]/.test(value);
+}
+
+export function areInvitationCredentialsDistinct(
+  code: string | null | undefined,
+  password: string | null | undefined
+): boolean {
+  const normCode = normalizeInvitationCode(code);
+  const rawPass = String(password || '').trim();
+  if (!normCode || !rawPass) return false;
+
+  if (normCode === rawPass) return false;
+  if (normCode.toLowerCase() === rawPass.toLowerCase()) return false;
+
+  const flatCode = normCode.replace(/-/g, '').toLowerCase();
+  const flatPass = rawPass.replace(/-/g, '').toLowerCase();
+  if (!flatCode || !flatPass || flatCode === flatPass) return false;
+
+  const passGroups = rawPass
+    .toLowerCase()
+    .split('-')
+    .filter((seg) => seg.length >= 3);
+  if (passGroups.some((seg) => flatCode.includes(seg))) {
+    return false;
+  }
+
+  const codeGroups = normCode
+    .toLowerCase()
+    .split('-')
+    .filter((seg) => seg.length >= 3);
+  if (codeGroups.some((seg) => flatPass.includes(seg))) {
+    return false;
+  }
+
+  return true;
 }
 
 export function normalizeEmail(email: string | null | undefined): string {

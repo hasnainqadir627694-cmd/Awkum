@@ -7,9 +7,12 @@ import { AssignmentItem } from '../data/portalData';
 import { SubjectConfig, AdminUser } from '../data/adminData';
 import { ClassStudentItem } from '../data/classRosterData';
 import { TeacherSubmissionItem } from './teacherService';
+import { RepresentativeRoleType, StudentGender, normalizeStudentGender } from '../data/adminData';
+import { computeCombinedSectionAttendanceSummary } from './smartAttendancePolicy';
 import {
   isPhysicalAssignment,
   matchStudentSubmission,
+  resolveAssignmentDeadlineEpoch,
 } from './assignmentSubmissionPolicy';
 
 export interface GeneratedReportResult {
@@ -17,6 +20,11 @@ export interface GeneratedReportResult {
   blob: Blob;
   dataUri: string;
   filename: string;
+}
+
+export interface AttendancePdfOptions {
+  representativeMode?: RepresentativeRoleType;
+  genderScope?: StudentGender;
 }
 
 export interface AssignmentReportParams {
@@ -28,10 +36,40 @@ export interface AssignmentReportParams {
 }
 
 /**
- * Generates an authoritative, professional A4 attendance PDF report for a finalized daily whole-class session
+ * Verifies whether the requested track (CR Boys, GR Girls, or Combined) is finalized
+ * before allowing official PDF generation/download.
+ */
+export function isAttendanceTrackFinalizedForPdf(
+  session: AttendanceSession | null | undefined,
+  options?: AttendancePdfOptions
+): boolean {
+  if (!session) return false;
+  const hasExplicitScope = Boolean(options?.genderScope || options?.representativeMode);
+  const scopeIsGR =
+    options?.representativeMode === 'gr' || options?.genderScope === 'female';
+
+  if (!hasExplicitScope) {
+    return Boolean(
+      session.finalized ||
+        session.maleTrack?.finalized ||
+        session.femaleTrack?.finalized
+    );
+  }
+  if (scopeIsGR) {
+    return Boolean(session.femaleTrack?.finalized);
+  }
+  return Boolean(
+    session.maleTrack?.finalized || (!session.femaleTrack && session.finalized)
+  );
+}
+
+/**
+ * Generates an authoritative, professional A4 attendance PDF report for a finalized daily whole-class
+ * or gender-scoped (CR Boys / GR Girls) session
  */
 export function generateAttendancePDF(
-  session: AttendanceSession
+  session: AttendanceSession,
+  options?: AttendancePdfOptions
 ): GeneratedReportResult {
   const doc = new jsPDF({
     orientation: 'portrait',
@@ -42,15 +80,64 @@ export function generateAttendancePDF(
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
 
+  const hasExplicitScope = Boolean(options?.genderScope || options?.representativeMode);
+  const scopeIsGR =
+    options?.representativeMode === 'gr' || options?.genderScope === 'female';
+  const resolvedScopeGender: StudentGender | null = hasExplicitScope
+    ? options?.genderScope || (scopeIsGR ? 'female' : 'male')
+    : null;
+
+  const combined = computeCombinedSectionAttendanceSummary({ session });
+
+  const allRecords = Object.values(session.records || {}).sort((a, b) =>
+    a.rollNumber.localeCompare(b.rollNumber)
+  );
+  const recordsList = resolvedScopeGender
+    ? allRecords.filter(
+        (rec) => normalizeStudentGender(rec.gender, 'male') === resolvedScopeGender
+      )
+    : allRecords;
+
+  const scopedTrack =
+    resolvedScopeGender === 'female'
+      ? combined.girls
+      : resolvedScopeGender === 'male'
+        ? combined.boys
+        : null;
+
+  const totalEnrolledDisplay = scopedTrack
+    ? scopedTrack.enrolled || recordsList.length
+    : combined.combinedEnrolled || session.totalEnrolled;
+  const presentDisplay = scopedTrack
+    ? scopedTrack.present
+    : combined.hasAnyTrackFinalized
+      ? combined.combinedPresent
+      : session.presentCount;
+  const absentDisplay = scopedTrack
+    ? scopedTrack.absent
+    : combined.hasAnyTrackFinalized
+      ? combined.combinedAbsent
+      : session.absentCount;
+  const percentageDisplay = scopedTrack
+    ? scopedTrack.percentage
+    : combined.hasAnyTrackFinalized
+      ? combined.combinedPercentage
+      : session.attendancePercentage;
+
   const cleanSubject = (session.subjectName || '').replace(/[^a-zA-Z0-9_-]/g, '_');
   const cleanTime = (session.startTime || '').replace(':', '');
+  const scopeSlug = resolvedScopeGender
+    ? resolvedScopeGender === 'female'
+      ? 'GR_Girls_'
+      : 'CR_Boys_'
+    : '';
   const reportId = session.subjectName
     ? `REP-${session.classId.replace(/\s+/g, '')}-${(session.subjectCode || cleanSubject).substring(0, 8)}-${session.date.replace(/-/g, '')}${cleanTime ? '-' + cleanTime : ''}-V${(session.revisions?.length || 0) + 1}`
     : `REP-${session.classId.replace(/\s+/g, '')}-${session.date.replace(/-/g, '')}-V${(session.revisions?.length || 0) + 1}`;
-  
+
   const filename = session.subjectName
-    ? `${cleanSubject || 'Subject'}_Attendance_${session.classId.replace(/\s+/g, '_')}_${session.date}${cleanTime ? '_' + cleanTime : ''}.pdf`
-    : `AWKUM_Attendance_${session.classId.replace(/\s+/g, '_')}_${session.date}.pdf`;
+    ? `${scopeSlug}${cleanSubject || 'Subject'}_Attendance_${session.classId.replace(/\s+/g, '_')}_${session.date}${cleanTime ? '_' + cleanTime : ''}.pdf`
+    : `AWKUM_${scopeSlug}Attendance_${session.classId.replace(/\s+/g, '_')}_${session.date}.pdf`;
 
   // 1. Header Banner & University Identification
   doc.setFillColor(73, 50, 34); // Espresso Brown #493222
@@ -67,10 +154,38 @@ export function generateAttendancePDF(
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(9);
-  const headerTitle = session.subjectName
-    ? `OFFICIAL SUBJECT ATTENDANCE REPORT — ${session.subjectName.toUpperCase()}`
-    : 'CLASS REPRESENTATIVE (CR) OFFICIAL ATTENDANCE REPORT';
+  let headerTitle: string;
+  if (session.subjectName) {
+    const scopeTitlePrefix = resolvedScopeGender
+      ? resolvedScopeGender === 'female'
+        ? 'GIRLS (GR) '
+        : 'BOYS (CR) '
+      : '';
+    headerTitle = `OFFICIAL SUBJECT ${scopeTitlePrefix}ATTENDANCE REPORT — ${session.subjectName.toUpperCase()}`;
+  } else if (resolvedScopeGender === 'female') {
+    headerTitle = 'GIRL REPRESENTATIVE (GR) OFFICIAL ATTENDANCE REPORT';
+  } else if (resolvedScopeGender === 'male') {
+    headerTitle = 'CLASS REPRESENTATIVE (CR) OFFICIAL ATTENDANCE REPORT';
+  } else if (combined.boys.finalized && combined.girls.finalized) {
+    headerTitle = 'COMBINED SECTION OFFICIAL ATTENDANCE REPORT (CR & GR)';
+  } else if (combined.girls.finalized && !combined.boys.finalized) {
+    headerTitle = 'GIRL REPRESENTATIVE (GR) OFFICIAL ATTENDANCE REPORT';
+  } else {
+    headerTitle = 'CLASS REPRESENTATIVE (CR) OFFICIAL ATTENDANCE REPORT';
+  }
   doc.text(headerTitle, pageWidth / 2, 23, { align: 'center' });
+
+  const recordedByLabel = scopedTrack
+    ? `${scopedTrack.repName || session.recordedByName || (resolvedScopeGender === 'female' ? 'Section GR' : 'Section CR')} (${resolvedScopeGender === 'female' ? 'GR' : 'CR'})`
+    : combined.authorityLabel;
+  const recordedEmailLabel = scopedTrack
+    ? scopedTrack.repEmail || session.recordedByEmail || 'Verified Representative'
+    : combined.boys.finalized && combined.girls.finalized
+      ? 'CR (Boys) & GR (Girls) Verified'
+      : combined.boys.repEmail || combined.girls.repEmail || session.recordedByEmail || 'Verified Representative';
+  const finalizedLabel = scopedTrack
+    ? scopedTrack.finalizedAt || session.finalizedAt
+    : combined.boys.finalizedAt || combined.girls.finalizedAt || session.finalizedAt;
 
   // 2. Report Metadata Card
   const cardHeight = session.subjectName ? 36 : 30;
@@ -90,9 +205,9 @@ export function generateAttendancePDF(
     doc.text(`Room: ${session.room || 'Department Classroom'}  |  Teacher: ${session.teacherName || 'Assigned Instructor'}`, 20, 55);
     doc.text(`Date: ${session.displayDate} (${session.dayOfWeek})`, 20, 62);
 
-    doc.text(`Recorded By: ${session.recordedByName} (CR)`, 115, 41);
-    doc.text(`Email: ${session.recordedByEmail}`, 115, 48);
-    doc.text(`Finalized: ${session.finalizedAt}`, 115, 55);
+    doc.text(`Recorded By: ${recordedByLabel}`, 115, 41);
+    doc.text(`Email: ${recordedEmailLabel}`, 115, 48);
+    doc.text(`Finalized: ${finalizedLabel}`, 115, 55);
     doc.text(`Report ID: ${reportId}`, 115, 62);
   } else {
     doc.text(`Class: ${session.classId}`, 20, 42);
@@ -101,9 +216,9 @@ export function generateAttendancePDF(
 
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9.5);
-    doc.text(`Recorded By: ${session.recordedByName} (CR)`, 110, 42);
-    doc.text(`Email: ${session.recordedByEmail}`, 110, 49);
-    doc.text(`Finalized: ${session.finalizedAt}`, 110, 56);
+    doc.text(`Recorded By: ${recordedByLabel}`, 110, 42);
+    doc.text(`Verification: ${recordedEmailLabel}`, 110, 49);
+    doc.text(`Finalized: ${finalizedLabel}`, 110, 56);
   }
 
   // 3. Metrics Summary Badges
@@ -111,10 +226,10 @@ export function generateAttendancePDF(
   const colWidth = (pageWidth - 28 - 9) / 4;
 
   const metrics = [
-    { label: 'TOTAL ENROLLED', val: `${session.totalEnrolled}`, fill: [255, 255, 255], text: [56, 39, 28] },
-    { label: 'PRESENT TODAY', val: `${session.presentCount}`, fill: [234, 242, 233], text: [102, 128, 100] },
-    { label: 'ABSENT TODAY', val: `${session.absentCount}`, fill: [253, 232, 228], text: [200, 75, 49] },
-    { label: 'ATTENDANCE RATE', val: `${session.attendancePercentage}%`, fill: [239, 227, 211], text: [73, 50, 34] },
+    { label: 'TOTAL ENROLLED', val: `${totalEnrolledDisplay}`, fill: [255, 255, 255], text: [56, 39, 28] },
+    { label: 'PRESENT TODAY', val: `${presentDisplay}`, fill: [234, 242, 233], text: [102, 128, 100] },
+    { label: 'ABSENT TODAY', val: `${absentDisplay}`, fill: [253, 232, 228], text: [200, 75, 49] },
+    { label: 'ATTENDANCE RATE', val: `${percentageDisplay}%`, fill: [239, 227, 211], text: [73, 50, 34] },
   ];
 
   metrics.forEach((m, idx) => {
@@ -134,11 +249,34 @@ export function generateAttendancePDF(
     doc.text(m.val, x + colWidth / 2, metricsY + 12.5, { align: 'center' });
   });
 
-  // If there are revisions/corrections, indicate at top
+  // Combined Boys (CR) + Girls (GR) breakdown bar when generating combined section PDF
   let tableStartY = session.subjectName ? 96 : 90;
+  const showCombinedBreakdown =
+    !resolvedScopeGender &&
+    Boolean(session.maleTrack || session.femaleTrack || (combined.boys.enrolled > 0 && combined.girls.enrolled > 0));
+
+  if (showCombinedBreakdown) {
+    const breakdownY = metricsY + 19;
+    doc.setFillColor(248, 240, 229);
+    doc.setDrawColor(230, 216, 199);
+    doc.roundedRect(14, breakdownY, pageWidth - 28, 9, 1.5, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.8);
+    doc.setTextColor(73, 50, 34);
+    const boysSummary = combined.boys.finalized
+      ? `Boys (CR): ${combined.boys.present}/${combined.boys.enrolled} Present (${combined.boys.percentage}%)`
+      : 'Boys (CR): Awaiting CR';
+    const girlsSummary = combined.girls.finalized
+      ? `Girls (GR): ${combined.girls.present}/${combined.girls.enrolled} Present (${combined.girls.percentage}%)`
+      : 'Girls (GR): Awaiting GR';
+    doc.text(`${boysSummary}   |   ${girlsSummary}   |   Status: ${combined.statusLabel}`, 18, breakdownY + 5.8);
+    tableStartY += 12;
+  }
+
+  // If there are revisions/corrections, indicate at top
   if (session.revisions && session.revisions.length > 0) {
     const latestRev = session.revisions[session.revisions.length - 1];
-    const revY = session.subjectName ? 94 : 88;
+    const revY = tableStartY;
     doc.setFillColor(255, 243, 205); // Warning yellow
     doc.setDrawColor(240, 213, 151);
     doc.roundedRect(14, revY, pageWidth - 28, 10, 1.5, 1.5, 'FD');
@@ -146,21 +284,27 @@ export function generateAttendancePDF(
     doc.setFontSize(8);
     doc.setTextColor(133, 100, 4);
     doc.text(`Official Correction Revision #${session.revisions.length} - Reason: ${latestRev.reason} (Amended by ${latestRev.revisedBy})`, 18, revY + 6.5);
-    tableStartY = session.subjectName ? 108 : 102;
+    tableStartY += 13;
   }
 
   // 4. Student Attendance Table with autoTable
-  const recordsList = Object.values(session.records).sort((a, b) =>
-    a.rollNumber.localeCompare(b.rollNumber)
-  );
-
-  const tableBody = recordsList.map((rec, index) => [
-    index + 1,
-    rec.rollNumber,
-    rec.studentName,
-    rec.status.toUpperCase(),
-    rec.notes || (rec.status === 'present' ? 'Attended' : 'Unexcused'),
-  ]);
+  const tableBody = recordsList.map((rec, index) => {
+    const recGender = normalizeStudentGender(rec.gender, 'male');
+    const nameWithGroup = resolvedScopeGender
+      ? rec.studentName
+      : `${rec.studentName} (${recGender === 'female' ? 'Girl' : 'Boy'})`;
+    const statusLabel =
+      rec.status === 'present' ? 'PRESENT' : rec.status === 'unmarked' ? 'UNMARKED' : 'ABSENT';
+    const defaultNote =
+      rec.status === 'present' ? 'Attended' : rec.status === 'unmarked' ? 'Unmarked' : 'Unexcused';
+    return [
+      index + 1,
+      rec.rollNumber,
+      nameWithGroup,
+      statusLabel,
+      rec.notes || defaultNote,
+    ];
+  });
 
   autoTable(doc, {
     startY: tableStartY,
@@ -198,6 +342,8 @@ export function generateAttendancePDF(
           data.cell.styles.textColor = [102, 128, 100]; // Olive green
         } else if (data.cell.raw === 'ABSENT') {
           data.cell.styles.textColor = [200, 75, 49]; // Red
+        } else if (data.cell.raw === 'UNMARKED') {
+          data.cell.styles.textColor = [133, 100, 4]; // Amber
         }
       }
     },
@@ -226,10 +372,16 @@ export function generateAttendancePDF(
 }
 
 /**
- * Initiates direct browser download of the attendance PDF
+ * Initiates direct browser download of the attendance PDF only when finalized.
  */
-export function downloadAttendancePDF(session: AttendanceSession): void {
-  const { blob, filename } = generateAttendancePDF(session);
+export function downloadAttendancePDF(
+  session: AttendanceSession,
+  options?: AttendancePdfOptions
+): boolean {
+  if (!isAttendanceTrackFinalizedForPdf(session, options)) {
+    return false;
+  }
+  const { blob, filename } = generateAttendancePDF(session, options);
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -238,6 +390,7 @@ export function downloadAttendancePDF(session: AttendanceSession): void {
   link.click();
   document.body.removeChild(link);
   setTimeout(() => URL.revokeObjectURL(url), 2000);
+  return true;
 }
 
 /**
@@ -265,9 +418,16 @@ export function generateWeeklyAttendancePDF(
   startDate: string,
   endDate: string,
   year: string,
-  roster: { id: string; name: string; rollNumber: string }[],
-  sessions: AttendanceSession[]
-): void {
+  roster: { id: string; uid?: string; name: string; rollNumber: string }[],
+  sessions: AttendanceSession[],
+  options?: AttendancePdfOptions
+): boolean {
+  const finalizedSessions = sessions.filter((s) =>
+    isAttendanceTrackFinalizedForPdf(s, options)
+  );
+  if (finalizedSessions.length === 0) {
+    return false;
+  }
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
@@ -286,14 +446,22 @@ export function generateWeeklyAttendancePDF(
   const tableBody = roster.map((st, index) => {
     let presentCount = 0;
     let absentCount = 0;
-    sessions.forEach(s => {
-      const rec = s.records[st.rollNumber];
-      if (rec?.status === 'present') presentCount++;
-      else if (rec) absentCount++;
+    finalizedSessions.forEach(s => {
+      const rec =
+        s.records?.[st.rollNumber] ||
+        Object.values(s.records || {}).find(
+          (r) =>
+            (st.uid && r.studentUid === st.uid) ||
+            (st.id && r.studentId === st.id) ||
+            r.rollNumber === st.rollNumber
+        );
+      if (!rec || rec.status === 'unmarked') return;
+      if (rec.status === 'present') presentCount++;
+      else if (rec.status === 'absent') absentCount++;
     });
-    const total = sessions.length;
-    const rate = total > 0 ? Math.round((presentCount / total) * 100) : 0;
-    return [index + 1, st.rollNumber, st.name, presentCount, absentCount, `${rate}%`];
+    const markedTotal = presentCount + absentCount;
+    const rate = markedTotal > 0 ? `${Math.round((presentCount / markedTotal) * 100)}%` : '—';
+    return [index + 1, st.rollNumber, st.name, presentCount, absentCount, rate];
   });
 
   autoTable(doc, {
@@ -324,6 +492,7 @@ export function generateWeeklyAttendancePDF(
   link.click();
   document.body.removeChild(link);
   setTimeout(() => URL.revokeObjectURL(url), 2000);
+  return true;
 }
 
 /**
@@ -333,9 +502,16 @@ export function generateMonthlyAttendancePDF(
   classId: string,
   monthName: string,
   year: string,
-  roster: { id: string; name: string; rollNumber: string }[],
-  sessions: AttendanceSession[]
-): void {
+  roster: { id: string; uid?: string; name: string; rollNumber: string }[],
+  sessions: AttendanceSession[],
+  options?: AttendancePdfOptions
+): boolean {
+  const finalizedSessions = sessions.filter((s) =>
+    isAttendanceTrackFinalizedForPdf(s, options)
+  );
+  if (finalizedSessions.length === 0) {
+    return false;
+  }
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
@@ -354,14 +530,22 @@ export function generateMonthlyAttendancePDF(
   const tableBody = roster.map((st, index) => {
     let presentCount = 0;
     let absentCount = 0;
-    sessions.forEach(s => {
-      const rec = s.records[st.rollNumber];
-      if (rec?.status === 'present') presentCount++;
-      else if (rec) absentCount++;
+    finalizedSessions.forEach(s => {
+      const rec =
+        s.records?.[st.rollNumber] ||
+        Object.values(s.records || {}).find(
+          (r) =>
+            (st.uid && r.studentUid === st.uid) ||
+            (st.id && r.studentId === st.id) ||
+            r.rollNumber === st.rollNumber
+        );
+      if (!rec || rec.status === 'unmarked') return;
+      if (rec.status === 'present') presentCount++;
+      else if (rec.status === 'absent') absentCount++;
     });
-    const total = sessions.length;
-    const rate = total > 0 ? Math.round((presentCount / total) * 100) : 0;
-    return [index + 1, st.rollNumber, st.name, presentCount, absentCount, `${rate}%`];
+    const markedTotal = presentCount + absentCount;
+    const rate = markedTotal > 0 ? `${Math.round((presentCount / markedTotal) * 100)}%` : '—';
+    return [index + 1, st.rollNumber, st.name, presentCount, absentCount, rate];
   });
 
   autoTable(doc, {
@@ -392,6 +576,7 @@ export function generateMonthlyAttendancePDF(
   link.click();
   document.body.removeChild(link);
   setTimeout(() => URL.revokeObjectURL(url), 2000);
+  return true;
 }
 
 /**
@@ -414,12 +599,7 @@ export function generateAssignmentReportPDF(
   const physicalMode = isPhysicalAssignment(assignment);
 
   const nowEpoch = Date.now();
-  let deadlineEpoch = 0;
-  if (assignment.deadlineAt) {
-    deadlineEpoch = new Date(assignment.deadlineAt).getTime();
-  } else if (assignment.dueDate) {
-    deadlineEpoch = new Date(`${assignment.dueDate}T23:59:59`).getTime();
-  }
+  const deadlineEpoch = resolveAssignmentDeadlineEpoch(assignment);
 
   const isClosed =
     assignment.status === 'closed' || (deadlineEpoch > 0 && nowEpoch > deadlineEpoch);
@@ -441,10 +621,14 @@ export function generateAssignmentReportPDF(
     : 'PRELIMINARY AUDIT (Submissions Active)';
 
   const targetClassLabel = assignment.targetClass || subject.assignedClass || 'Universal';
-  const cleanClassCode = targetClassLabel.replace(/[^a-zA-Z0-9]/g, '');
-  const reportId = `ASG-${cleanClassCode}-${subject.code}-${assignment.id.slice(-6).toUpperCase()}`;
+  const cleanClassCode = targetClassLabel.replace(/[^a-zA-Z0-9]/g, '') || 'Section';
+  const safeSubjCode =
+    String(subject.code || subject.name || 'COURSE')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 14) || 'COURSE';
+  const reportId = `ASG-${cleanClassCode}-${safeSubjCode}-${assignment.id.slice(-6).toUpperCase()}`;
   const modeSlug = physicalMode ? 'Physical_Results' : 'Assignment';
-  const filename = `AWKUM_${modeSlug}_${cleanClassCode}_${subject.code}_${assignment.title.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20)}.pdf`;
+  const filename = `AWKUM_${modeSlug}_${cleanClassCode}_${safeSubjCode}_${assignment.title.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20)}.pdf`;
 
   // 1. Header Banner & University Identification
   doc.setFillColor(73, 50, 34); // Espresso Brown #493222
@@ -720,8 +904,10 @@ export function generateAssignmentReportPDF(
     const roll = sub.studentId || '--';
     const name = sub.studentName || 'Student';
     const email = sub.studentEmail || '';
-    if (email) submittedSet.add(email.toLowerCase());
-    if (roll) submittedSet.add(roll.toLowerCase());
+    const uid = sub.studentUid || '';
+    if (email) submittedSet.add(email.trim().toLowerCase());
+    if (roll && roll !== '--') submittedSet.add(roll.trim().toLowerCase());
+    if (uid) submittedSet.add(uid.trim().toLowerCase());
 
     const isGraded = sub.grade !== undefined && sub.grade !== null && sub.grade !== '';
     let statusText = 'PENDING REVIEW';
@@ -752,8 +938,10 @@ export function generateAssignmentReportPDF(
   const notSubmittedStudents = eligibleRoster
     .filter(
       (st) =>
-        !submittedSet.has(st.email.toLowerCase()) &&
-        !submittedSet.has(st.rollNumber.toLowerCase())
+        !(st.email && submittedSet.has(st.email.trim().toLowerCase())) &&
+        !(st.rollNumber && submittedSet.has(st.rollNumber.trim().toLowerCase())) &&
+        !(st.uid && submittedSet.has(st.uid.trim().toLowerCase())) &&
+        !(st.id && submittedSet.has(st.id.trim().toLowerCase()))
     )
     .sort((a, b) => a.rollNumber.localeCompare(b.rollNumber));
 

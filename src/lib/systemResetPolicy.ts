@@ -61,7 +61,9 @@ export const PROTECTED_COLLECTIONS: ReadonlySet<string> = new Set([
   'admins',
   'students',
   'classes',
+  'publicSections',
   'subjects',
+  'publicSubjectOfferings',
   'crAssignments',
   'teacherAssignments',
   'subjectTeacherAssignments',
@@ -79,6 +81,8 @@ export const PROTECTED_COLLECTIONS: ReadonlySet<string> = new Set([
   'scheduleHistory',
   'branding',
   'config',
+  'appConfig',
+  'developerTeamMembers',
   'users_backup_archive',
   'system_pre_reset_backup',
   'systemResetOperations',
@@ -155,8 +159,8 @@ export const PROTECTED_DATA_CATEGORIES: readonly ProtectedCategorySummary[] = [
   {
     id: 'app_config',
     label: 'Application Configuration & Security Settings',
-    backingStore: 'branding · config · system_pre_reset_backup · systemResetOperations',
-    reason: 'University branding, system security configuration, and backup archives.',
+    backingStore: 'branding · config · appConfig · developerTeamMembers · system_pre_reset_backup · systemResetOperations',
+    reason: 'University branding, developer & team showcase records, system security configuration, and backup archives.',
   },
 ];
 

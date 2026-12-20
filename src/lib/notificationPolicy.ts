@@ -161,35 +161,6 @@ export function formatMarksMinimalPayload(params: {
   };
 }
 
-export function formatQuizAssistantMinimalPayload(params: {
-  quizName: string;
-  subjectName: string;
-  subjectCode?: string | null;
-  assignedClass: string;
-  expiryHours: number;
-}): MinimalNotificationPayload {
-  const subjectLabel = formatSubjectLabel(params.subjectName, params.subjectCode);
-  return {
-    title: `Quiz Task · ${params.quizName}`,
-    body: `${subjectLabel} · Enter marks for ${params.assignedClass} (${params.expiryHours}h access)`,
-    url: '/progress',
-  };
-}
-
-export function formatQuizMarksMinimalPayload(params: {
-  quizName: string;
-  subjectName: string;
-  subjectCode?: string | null;
-  assignedClass: string;
-}): MinimalNotificationPayload {
-  const subjectLabel = formatSubjectLabel(params.subjectName, params.subjectCode);
-  return {
-    title: `Quiz Marks · ${params.quizName}`,
-    body: `${subjectLabel} · ${params.assignedClass} results published`,
-    url: '/progress',
-  };
-}
-
 export function formatTimetableMinimalPayload(params: {
   assignedClass: string;
   classCount: number;
@@ -231,30 +202,6 @@ export function formatAttendanceConfirmedMinimalPayload(params: {
     title: `Attendance · ${params.attendanceDate}`,
     body: `Marked ${label} for ${params.assignedClass}`,
     url: '/home',
-  };
-}
-
-export function formatAnnouncementMinimalPayload(params: {
-  authorRole?: string | null;
-  authorName?: string | null;
-  title: string;
-  message: string;
-}): MinimalNotificationPayload {
-  const roleKey = String(params.authorRole || '').toLowerCase();
-  const roleLabel =
-    roleKey === 'gr'
-      ? 'GR'
-      : roleKey === 'cr'
-        ? 'CR'
-        : roleKey === 'teacher'
-          ? 'Teacher'
-          : 'Admin';
-  const sender = String(params.authorName || roleLabel).trim() || roleLabel;
-  const cleanSummary = String(params.message || '').trim().replace(/\s+/g, ' ').slice(0, 140);
-  return {
-    title: `${roleLabel}: ${params.title.trim()}`.slice(0, 110),
-    body: `${sender} · ${cleanSummary}`.slice(0, 220),
-    url: '/announcements',
   };
 }
 

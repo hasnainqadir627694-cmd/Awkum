@@ -5,9 +5,14 @@ import { formatCachedTimestamp } from '../../lib/offlineCacheService';
 interface OfflineBannerProps {
   isOnline: boolean;
   lastSyncedAt?: number | null;
+  message?: string;
 }
 
-export const OfflineBanner: React.FC<OfflineBannerProps> = ({ isOnline, lastSyncedAt }) => {
+export const OfflineBanner: React.FC<OfflineBannerProps> = ({
+  isOnline,
+  lastSyncedAt,
+  message = 'Showing saved notes, schedule, classes, pending tasks & attendance.',
+}) => {
   if (isOnline) return null;
 
   const syncedLabel = formatCachedTimestamp(lastSyncedAt);
@@ -24,9 +29,7 @@ export const OfflineBanner: React.FC<OfflineBannerProps> = ({ isOnline, lastSync
         </span>
         <p className="font-medium leading-snug truncate">
           <span className="font-bold">Offline Mode</span>
-          <span className="text-[#E6D8C7]">
-            {' '}— Showing saved schedule, notices, classes, tasks &amp; attendance.
-          </span>
+          <span className="text-[#E6D8C7]"> — {message}</span>
         </p>
       </div>
       {syncedLabel && (

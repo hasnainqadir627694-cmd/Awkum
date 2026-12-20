@@ -84,6 +84,22 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
   );
   const [isConfirmingSent, setIsConfirmingSent] = useState(false);
 
+  const resolveTaskExpiryMs = useCallback(() => {
+    if (typeof activeTask.expiresAtMs === 'number' && Number.isFinite(activeTask.expiresAtMs)) {
+      return activeTask.expiresAtMs;
+    }
+    const parsed = Date.parse(activeTask.expiresAt || '');
+    return Number.isFinite(parsed) ? parsed : 0;
+  }, [activeTask.expiresAt, activeTask.expiresAtMs]);
+
+  const [isTaskExpired, setIsTaskExpired] = useState<boolean>(() => {
+    const expMs =
+      typeof activeTask.expiresAtMs === 'number' && Number.isFinite(activeTask.expiresAtMs)
+        ? activeTask.expiresAtMs
+        : Date.parse(activeTask.expiresAt || '');
+    return Number.isFinite(expMs) && expMs > 0 ? Date.now() >= expMs : false;
+  });
+
   const loadWorkspace = useCallback(async () => {
     setIsLoading(true);
     setLoadError(null);
@@ -125,9 +141,36 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
   }, [activeTask.id, onTaskCompleted]);
 
   useEffect(() => {
-    if (submittedNotice) return;
+    const expMs = resolveTaskExpiryMs();
+    const checkExpiry = () => {
+      if (expMs > 0 && Date.now() >= expMs) {
+        setIsTaskExpired(true);
+        setShowSubmitModal(false);
+        setLoadError(
+          'Your temporary Attendance Assistant access has expired at the attendance cutoff time. Further edits or submissions are disabled.'
+        );
+        onTaskCompleted();
+        return true;
+      }
+      return false;
+    };
+
+    if (checkExpiry()) return;
+    setIsTaskExpired(false);
+
+    const timer = setInterval(() => {
+      if (checkExpiry()) {
+        clearInterval(timer);
+      }
+    }, 15_000);
+
+    return () => clearInterval(timer);
+  }, [activeTask.id, resolveTaskExpiryMs, onTaskCompleted]);
+
+  useEffect(() => {
+    if (submittedNotice || isTaskExpired) return;
     void loadWorkspace();
-  }, [loadWorkspace, submittedNotice]);
+  }, [loadWorkspace, submittedNotice, isTaskExpired]);
 
   const effectiveRows = useMemo<AttendanceWorkspaceRow[]>(() => {
     if (!workspace) return [];
@@ -178,7 +221,7 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
   }, [draftStatuses]);
 
   const handleSetRowStatus = (row: AttendanceWorkspaceRow, nextStatus: AttendanceEntryStatus) => {
-    if (!row.canEdit) return;
+    if (!row.canEdit || isTaskExpired) return;
     setBannerError(null);
     setBannerSuccess(null);
 
@@ -198,7 +241,7 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
   };
 
   const handleSaveDraft = async () => {
-    if (!workspace || isSaving || unsavedEntries.length === 0) return;
+    if (!workspace || isSaving || isTaskExpired || unsavedEntries.length === 0) return;
     setIsSaving(true);
     setBannerError(null);
     setBannerSuccess(null);
@@ -236,7 +279,7 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
   };
 
   const handleConfirmSubmitToCR = async () => {
-    if (!workspace || isSubmitting) return;
+    if (!workspace || isSubmitting || isTaskExpired) return;
     setIsSubmitting(true);
     setBannerError(null);
     try {
@@ -260,7 +303,7 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
   };
 
   const handleShareWithTeacher = async () => {
-    if (!workspace || isSharing) return;
+    if (!workspace || isSharing || isTaskExpired) return;
     setIsSharing(true);
     setBannerError(null);
     setBannerSuccess(null);
@@ -718,11 +761,12 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
 
                     <button
                       type="button"
+                      disabled={isSubmitting || isTaskExpired}
                       onClick={() => setShowSubmitModal(true)}
-                      className="min-h-[44px] w-full sm:w-auto sm:ml-auto px-5 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                      className="min-h-[44px] w-full sm:w-auto sm:ml-auto px-5 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <Send className="w-4 h-4" />
-                      Submit Attendance to {repShort}
+                      {isSubmitting ? 'Submitting...' : `Submit Attendance to ${repShort}`}
                     </button>
                   </div>
 

@@ -1,19 +1,27 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ShieldCheck,
-  User,
-  Mail,
   GraduationCap,
   Building2,
-  Calendar,
   LogOut,
   Info,
   CheckCircle2,
+  Camera,
+  Trash2,
 } from 'lucide-react';
-import { AdminUser, isUserCR, isUserGR, normalizeStudentGender, RepresentativeRoleType } from '../../data/adminData';
+import {
+  AdminUser,
+  ProfileImageMetadata,
+  isUserCR,
+  isUserGR,
+  normalizeStudentGender,
+  RepresentativeRoleType,
+} from '../../data/adminData';
 import { UserAvatar } from '../common/UserAvatar';
 import { PwaNotificationSetupCard } from '../common/PwaNotificationSetupCard';
+import { ProfileImageModal } from '../screens/ProfileImageModal';
+import { subscribeToProfileImageSync } from '../../lib/profileImageService';
 
 interface CRProfileViewProps {
   currentUser: AdminUser;
@@ -40,8 +48,36 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
   const studentId = currentUser.studentId || currentUser.id;
   const department = currentUser.department || 'Computer Science & Software Engineering';
 
+  const [profileImageOverride, setProfileImageOverride] = useState<
+    ProfileImageMetadata | null | undefined
+  >(undefined);
+  const [isPhotoModalOpen, setIsPhotoModalOpen] = useState(false);
+  const [initialRemoveConfirm, setInitialRemoveConfirm] = useState(false);
+
+  useEffect(() => {
+    setProfileImageOverride(undefined);
+  }, [currentUser.uid, currentUser.profileImage?.publicId, currentUser.profileImage?.version]);
+
+  useEffect(() => {
+    const uid = currentUser.uid || currentUser.id;
+    if (!uid) return;
+    return subscribeToProfileImageSync((event) => {
+      if (event.uid !== uid) return;
+      setProfileImageOverride(event.profileImage);
+    });
+  }, [currentUser.uid, currentUser.id]);
+
+  const activeProfileImage =
+    profileImageOverride !== undefined ? profileImageOverride : currentUser.profileImage ?? null;
+  const hasPhoto = Boolean(activeProfileImage?.publicId);
+
+  const openPhotoModal = (confirmRemove = false) => {
+    setInitialRemoveConfirm(confirmRemove);
+    setIsPhotoModalOpen(true);
+  };
+
   return (
-    <div className="space-y-4 pb-20">
+    <div className="space-y-4 pb-20 md:pb-4">
       {/* 1. Top Header with Back to Dashboard */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -66,27 +102,39 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
         </p>
       </div>
 
+      {/* 2 & 3. Two-column desktop layout for Identity + Governance/PWA */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
       {/* 2. Primary Identity Card */}
-      <div className="bg-white border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-4">
+      <div className="lg:col-span-6 bg-white border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-4">
         <div className="flex items-center gap-4">
-          <UserAvatar
-            name={currentUser.name}
-            target={{
-              uid: currentUser.uid,
-              id: currentUser.id,
-              email: currentUser.email,
-              assignedClass,
-              profileImage: currentUser.profileImage ?? null,
-            }}
-            viewer={currentUser}
-            portalContext="cr_portal"
-            fallbackAvatarUrl={currentUser.avatarUrl}
-            size="lg"
-            shape="rounded"
-            tone="dark"
-            className="w-16 h-16 sm:w-16 sm:h-16 rounded-2xl shadow-sm border-2 border-[#E6D8C7]"
-          />
-          <div className="min-w-0">
+          <button
+            type="button"
+            onClick={() => openPhotoModal(false)}
+            aria-label={hasPhoto ? 'Change profile photo' : 'Add profile photo'}
+            className="relative group shrink-0 rounded-2xl focus:outline-none focus:ring-2 focus:ring-[#493222] cursor-pointer"
+          >
+            <UserAvatar
+              name={currentUser.name}
+              target={{
+                uid: currentUser.uid,
+                id: currentUser.id,
+                email: currentUser.email,
+                assignedClass,
+                profileImage: activeProfileImage,
+              }}
+              viewer={{ ...currentUser, profileImage: activeProfileImage }}
+              portalContext="cr_portal"
+              fallbackAvatarUrl={currentUser.avatarUrl}
+              size="lg"
+              shape="rounded"
+              tone="dark"
+              className="w-16 h-16 sm:w-16 sm:h-16 rounded-2xl shadow-sm border-2 border-[#E6D8C7]"
+            />
+            <span className="absolute -bottom-1 -right-1 w-6 h-6 rounded-full bg-[#493222] text-[#FFF9F1] border-2 border-white shadow-sm flex items-center justify-center group-hover:bg-[#38271C] transition-colors">
+              <Camera className="w-3 h-3" />
+            </span>
+          </button>
+          <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               <h2 className="text-base sm:text-lg font-bold text-[#38271C] truncate">
                 {currentUser.name}
@@ -98,7 +146,7 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
             <p className="text-xs text-[#806A56] font-mono mt-0.5 truncate">
               {currentUser.email}
             </p>
-            <div className="flex items-center gap-2 mt-1">
+            <div className="flex items-center gap-2 mt-1 flex-wrap">
               <span className="font-mono text-[11px] font-bold px-2 py-0.5 bg-[#EFE3D3] text-[#493222] rounded-md">
                 ID: {studentId}
               </span>
@@ -107,6 +155,28 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
               </span>
             </div>
           </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => openPhotoModal(false)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#F8F0E5] hover:bg-[#EFE3D3] border border-[#E6D8C7] text-[11px] font-semibold text-[#493222] transition-colors cursor-pointer"
+          >
+            <Camera className="w-3.5 h-3.5" />
+            <span>{hasPhoto ? 'Change Photo' : 'Add Photo'}</span>
+          </button>
+
+          {hasPhoto && (
+            <button
+              type="button"
+              onClick={() => openPhotoModal(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FDE8E4]/70 hover:bg-[#FDE8E4] border border-[#C84B31]/25 text-[11px] font-semibold text-[#C84B31] transition-colors cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Remove Photo</span>
+            </button>
+          )}
         </div>
 
         {/* Detailed Information Grid */}
@@ -129,6 +199,8 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
         </div>
       </div>
 
+      {/* Right Column: Official Role & PWA Settings */}
+      <div className="lg:col-span-6 space-y-4">
       {/* 3. Official Role & Authorization Card (Matching Screen 13) */}
       <div className="bg-[#FFF9F1] border-2 border-[#493222] rounded-3xl p-5 shadow-xs space-y-3">
         <div className="flex items-center justify-between">
@@ -193,6 +265,28 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
         sectionId={currentUser.sectionId || null}
         assignedClass={assignedClass}
         compact
+      />
+      </div>
+      </div>
+
+      <ProfileImageModal
+        isOpen={isPhotoModalOpen}
+        onClose={() => {
+          setIsPhotoModalOpen(false);
+          setInitialRemoveConfirm(false);
+        }}
+        displayName={currentUser.name}
+        department={department}
+        portalContext="cr_portal"
+        initialConfirmRemove={initialRemoveConfirm}
+        currentProfileImage={activeProfileImage}
+        viewer={{ ...currentUser, profileImage: activeProfileImage }}
+        onSaved={(meta) => {
+          setProfileImageOverride(meta);
+        }}
+        onRemoved={() => {
+          setProfileImageOverride(null);
+        }}
       />
     </div>
   );

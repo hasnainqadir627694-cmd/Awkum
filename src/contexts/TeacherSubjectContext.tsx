@@ -23,6 +23,11 @@ import {
   shouldApplyReactivationFocus,
   TeacherRevocationNoticeMode,
 } from '../lib/multiSubjectTeachingPolicy';
+import {
+  buildInstantTeacherStorageKey,
+  readInstantTeacherPortalSnapshot,
+  saveInstantTeacherAssignmentsSnapshot,
+} from '../lib/instantHydrationCache';
 
 interface TeacherSubjectContextValue {
   activeAssignments: SubjectTeacherAssignment[];
@@ -56,30 +61,61 @@ export const TeacherSubjectProvider: React.FC<TeacherSubjectProviderProps> = ({
   const storageKey = uid ? getTeacherPreferredAssignmentStorageKey(uid) : '';
   const reactivationAckKey = uid ? getTeacherLastReactivationAckStorageKey(uid) : '';
 
-  const [activeAssignments, setActiveAssignments] = useState<SubjectTeacherAssignment[]>([]);
-  const [activeSubjects, setActiveSubjects] = useState<SubjectConfig[]>([]);
+  const initialCachedTeacherSnapshot =
+    uid && currentUser.teacherStatus !== 'revoked'
+      ? readInstantTeacherPortalSnapshot(uid)
+      : null;
+  const initialCachedAssignments = initialCachedTeacherSnapshot?.activeAssignments ?? [];
+  const initialCachedSubjects =
+    initialCachedTeacherSnapshot?.activeSubjects &&
+    initialCachedTeacherSnapshot.activeSubjects.length > 0
+      ? initialCachedTeacherSnapshot.activeSubjects
+      : initialCachedAssignments.map((a) => sanitizeAssignmentToSubjectConfig(a));
+
+  const [activeAssignments, setActiveAssignments] = useState<SubjectTeacherAssignment[]>(
+    () => initialCachedAssignments
+  );
+  const [activeSubjects, setActiveSubjects] = useState<SubjectConfig[]>(
+    () => initialCachedSubjects
+  );
   const [selectedAssignmentId, setSelectedAssignmentId] = useState<string | null>(() => {
-    if (!storageKey || typeof window === 'undefined') return null;
-    try {
-      return window.localStorage.getItem(storageKey);
-    } catch {
-      return null;
+    let preferred: string | null = null;
+    if (storageKey && typeof window !== 'undefined') {
+      try {
+        preferred = window.localStorage.getItem(storageKey);
+      } catch {
+        preferred = null;
+      }
     }
+    if (initialCachedAssignments.length > 0) {
+      return (
+        resolveSelectedAssignment(initialCachedAssignments, preferred, null).selected?.id || null
+      );
+    }
+    return preferred;
   });
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [hasSyncedOnce, setHasSyncedOnce] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () => currentUser.teacherStatus !== 'revoked' && initialCachedAssignments.length === 0
+  );
+  const [hasSyncedOnce, setHasSyncedOnce] = useState<boolean>(
+    () => currentUser.teacherStatus === 'revoked' || initialCachedAssignments.length > 0
+  );
   const [syncError, setSyncError] = useState<string | null>(null);
   const [isSwitching, setIsSwitching] = useState<boolean>(false);
   const [reactivationFocusTick, setReactivationFocusTick] = useState<number>(0);
 
   const selectedIdRef = useRef<string | null>(selectedAssignmentId);
   selectedIdRef.current = selectedAssignmentId;
+  const activeAssignmentsCountRef = useRef<number>(activeAssignments.length);
+  activeAssignmentsCountRef.current = activeAssignments.length;
   const hadActivePreviouslyRef = useRef<boolean>(
-    Array.isArray(currentUser.assignedSubjects) && currentUser.assignedSubjects.length > 0
+    initialCachedAssignments.length > 0 ||
+      (Array.isArray(currentUser.assignedSubjects) && currentUser.assignedSubjects.length > 0)
   );
   const snapshotEpochRef = useRef<number>(0);
   const switchVersionRef = useRef<number>(0);
   const refreshSeqRef = useRef<number>(0);
+  const didTriggerSectionBackfillRef = useRef<string>('');
 
   const readPreferredId = useCallback((): string | null => {
     if (!storageKey || typeof window === 'undefined') return null;
@@ -123,11 +159,25 @@ export const TeacherSubjectProvider: React.FC<TeacherSubjectProviderProps> = ({
       setSelectedAssignmentId(nextId);
       // Persist valid selection OR clear stale selection when 0 active assignments remain
       writePreferredId(nextId);
+      if (uid) {
+        if (assignments.length > 0 && nextId && currentUser.teacherStatus !== 'revoked') {
+          saveInstantTeacherAssignmentsSnapshot({
+            uid,
+            assignmentId: nextId,
+            activeAssignments: assignments,
+            activeSubjects: subjects,
+          });
+        } else if (assignments.length === 0 && typeof window !== 'undefined') {
+          try {
+            window.localStorage.removeItem(buildInstantTeacherStorageKey(uid));
+          } catch {}
+        }
+      }
       setSyncError(null);
       setHasSyncedOnce(true);
       setIsLoading(false);
     },
-    [readPreferredId, writePreferredId]
+    [uid, currentUser.teacherStatus, readPreferredId, writePreferredId]
   );
 
   useEffect(() => {
@@ -136,13 +186,20 @@ export const TeacherSubjectProvider: React.FC<TeacherSubjectProviderProps> = ({
       setActiveSubjects([]);
       setSelectedAssignmentId(null);
       writePreferredId(null);
+      if (uid && typeof window !== 'undefined') {
+        try {
+          window.localStorage.removeItem(buildInstantTeacherStorageKey(uid));
+        } catch {}
+      }
       setSyncError(null);
       setHasSyncedOnce(true);
       setIsLoading(false);
       return;
     }
 
-    setIsLoading(true);
+    if (activeAssignmentsCountRef.current === 0) {
+      setIsLoading(true);
+    }
     setSyncError(null);
     const unsubscribe = subscribeToTeacherSubjectAssignments(
       { uid: currentUser.uid, email: currentUser.email, name: currentUser.name },
@@ -151,13 +208,17 @@ export const TeacherSubjectProvider: React.FC<TeacherSubjectProviderProps> = ({
         applyAssignmentsUpdate(assignments, subjects);
       },
       (errMessage) => {
-        setSyncError(errMessage || 'Unable to verify your teaching assignments.');
+        // Keep cached subjects intact when offline; only surface error state if no cached workspace exists
+        if (activeAssignmentsCountRef.current === 0) {
+          setSyncError(errMessage || 'Unable to verify your teaching assignments.');
+        }
         setIsLoading(false);
       }
     );
 
     return () => unsubscribe();
   }, [
+    uid,
     currentUser.uid,
     currentUser.email,
     currentUser.name,
@@ -226,6 +287,7 @@ export const TeacherSubjectProvider: React.FC<TeacherSubjectProviderProps> = ({
   );
 
   const refreshAssignments = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     const reqEpoch = snapshotEpochRef.current;
     const reqSeq = ++refreshSeqRef.current;
     const user = auth?.currentUser;
@@ -269,6 +331,15 @@ export const TeacherSubjectProvider: React.FC<TeacherSubjectProviderProps> = ({
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
   }, [refreshAssignments]);
+
+  // Backfill assignedSectionIds once for existing active teachers whose user doc predates section-scoped rules
+  useEffect(() => {
+    if (!uid || currentUser.role !== 'teacher' || currentUser.teacherStatus === 'revoked') return;
+    if (Array.isArray(currentUser.assignedSectionIds) && currentUser.assignedSectionIds.length > 0) return;
+    if (didTriggerSectionBackfillRef.current === uid) return;
+    didTriggerSectionBackfillRef.current = uid;
+    void refreshAssignments();
+  }, [uid, currentUser.role, currentUser.teacherStatus, currentUser.assignedSectionIds, refreshAssignments]);
 
   const selectedAssignment = useMemo(() => {
     if (!activeAssignments.length) return null;

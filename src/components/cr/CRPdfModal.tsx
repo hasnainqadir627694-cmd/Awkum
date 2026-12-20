@@ -2,7 +2,7 @@ import React from 'react';
 import { X, FileDown, Printer, ShieldCheck, Check, Calendar, Users } from 'lucide-react';
 import { AttendanceSession } from '../../lib/attendanceService';
 import { RepresentativeRoleType, StudentGender, normalizeStudentGender } from '../../data/adminData';
-import { downloadAttendancePDF } from '../../lib/pdfReportService';
+import { downloadAttendancePDF, isAttendanceTrackFinalizedForPdf } from '../../lib/pdfReportService';
 
 interface CRPdfModalProps {
   isOpen: boolean;
@@ -21,23 +21,35 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({
 }) => {
   if (!isOpen || !session) return null;
 
-  const isGR = representativeMode === 'gr';
+  const isGR = representativeMode === 'gr' || genderScope === 'female';
+  const resolvedGenderScope: StudentGender = genderScope || (isGR ? 'female' : 'male');
+  const activeTrack = isGR ? session.femaleTrack : session.maleTrack;
+  const isTrackFinalized = isAttendanceTrackFinalizedForPdf(session, {
+    representativeMode,
+    genderScope: resolvedGenderScope,
+  });
   const recordsList = Object.values(session.records || {})
-    .filter((rec) => !genderScope || normalizeStudentGender(rec.gender, 'male') === genderScope)
+    .filter((rec) => normalizeStudentGender(rec.gender, 'male') === resolvedGenderScope)
     .sort((a, b) => a.rollNumber.localeCompare(b.rollNumber));
 
-  const scopedTotal = genderScope ? recordsList.length : session.totalEnrolled;
-  const scopedPresent = genderScope
-    ? recordsList.filter((r) => r.status === 'present').length
-    : session.presentCount;
-  const scopedAbsent = genderScope
-    ? recordsList.filter((r) => r.status === 'absent').length
-    : session.absentCount;
-  const scopedRate = genderScope
-    ? scopedTotal > 0
-      ? Math.round((scopedPresent / scopedTotal) * 100)
-      : 0
-    : session.attendancePercentage;
+  const scopedTotal = activeTrack?.totalEnrolled ?? recordsList.length;
+  const scopedPresent = activeTrack?.presentCount ?? recordsList.filter((r) => r.status === 'present').length;
+  const scopedAbsent = activeTrack?.absentCount ?? recordsList.filter((r) => r.status === 'absent').length;
+  const scopedMarked = scopedPresent + scopedAbsent;
+  const scopedRate =
+    activeTrack?.attendancePercentage ??
+    (scopedMarked > 0 ? Math.round((scopedPresent / scopedMarked) * 100) : null);
+
+  const repDisplayName =
+    activeTrack?.finalizedByName ||
+    activeTrack?.confirmedByName ||
+    activeTrack?.submittedByName ||
+    session.recordedByName;
+  const repDisplayEmail =
+    activeTrack?.finalizedByEmail ||
+    activeTrack?.confirmedByEmail ||
+    session.recordedByEmail;
+  const repFinalizedAt = activeTrack?.finalizedAt || session.finalizedAt || 'Official Session';
 
   const reportId = `REP-${session.classId.replace(/\s+/g, '')}-${session.date.replace(/-/g, '')}-V${
     (session.revisions?.length || 0) + 1
@@ -67,18 +79,20 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
+              disabled={!isTrackFinalized}
               onClick={handlePrint}
-              className="p-1.5 sm:px-3 sm:py-1.5 bg-white/10 hover:bg-white/20 text-[#FFF9F1] rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
-              title="Print Report"
+              className="p-1.5 sm:px-3 sm:py-1.5 bg-white/10 hover:bg-white/20 text-[#FFF9F1] rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              title={isTrackFinalized ? 'Print Report' : 'Available once finalized'}
             >
               <Printer className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Print</span>
             </button>
             <button
               type="button"
-              onClick={() => downloadAttendancePDF(session)}
-              className="px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-[#38271C] rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
-              title="Download PDF"
+              disabled={!isTrackFinalized}
+              onClick={() => downloadAttendancePDF(session, { representativeMode, genderScope: resolvedGenderScope })}
+              className="px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-[#38271C] rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs disabled:opacity-40 disabled:cursor-not-allowed"
+              title={isTrackFinalized ? 'Download PDF' : 'Available once finalized'}
             >
               <FileDown className="w-3.5 h-3.5" />
               <span>Download PDF</span>
@@ -132,16 +146,16 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({
                 <div>
                   <span className="text-[#806A56] font-medium">Recorded By: </span>
                   <strong className="text-[#38271C]">
-                    {(isGR ? session.femaleTrack?.confirmedByName : session.maleTrack?.confirmedByName) || session.recordedByName} ({isGR ? 'GR' : 'CR'})
+                    {repDisplayName} ({isGR ? 'GR' : 'CR'})
                   </strong>
                 </div>
                 <div>
                   <span className="text-[#806A56] font-medium">Verified Email: </span>
-                  <span className="text-[#38271C]">{session.recordedByEmail}</span>
+                  <span className="text-[#38271C]">{repDisplayEmail}</span>
                 </div>
                 <div>
                   <span className="text-[#806A56] font-medium">Finalized At: </span>
-                  <span className="text-[#38271C]">{session.finalizedAt || 'Official Session'}</span>
+                  <span className="text-[#38271C]">{repFinalizedAt}</span>
                 </div>
               </div>
             </div>
@@ -162,9 +176,17 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({
               </div>
               <div className="p-2.5 bg-[#EFE3D3] border border-[#D8C7B4] rounded-xl text-center">
                 <span className="text-[10px] font-bold text-[#493222] uppercase block">Rate</span>
-                <span className="text-base sm:text-lg font-bold text-[#493222] tabular-nums">{scopedRate}%</span>
+                <span className="text-base sm:text-lg font-bold text-[#493222] tabular-nums">
+                  {scopedRate === null ? '—' : `${scopedRate}%`}
+                </span>
               </div>
             </div>
+
+            {!isTrackFinalized && (
+              <div className="p-2.5 bg-[#FFF3CD] border border-[#F0D597] rounded-xl text-xs font-semibold text-[#856404]">
+                Pending Finalization — PDF downloads and printing unlock once this track is finalized.
+              </div>
+            )}
 
             {/* 4. Student Attendance Roster Table */}
             <div>
@@ -178,7 +200,8 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({
               </div>
 
               <div className="border border-[#E6D8C7] rounded-xl overflow-hidden">
-                <table className="w-full text-left text-xs">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
                   <thead className="bg-[#493222] text-[#FFF9F1] font-bold text-[10px] uppercase">
                     <tr>
                       <th className="py-2 px-3 w-10 text-center">#</th>
@@ -191,6 +214,7 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({
                   <tbody className="divide-y divide-[#E6D8C7] bg-white">
                     {recordsList.map((rec, idx) => {
                       const isPresent = rec.status === 'present';
+                      const isUnmarked = rec.status === 'unmarked';
                       return (
                         <tr key={rec.rollNumber} className={idx % 2 === 1 ? 'bg-[#F8F0E5]/40' : 'bg-white'}>
                           <td className="py-2 px-3 text-center text-[#806A56] font-bold text-[11px]">{idx + 1}</td>
@@ -199,20 +223,25 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({
                           <td className="py-2 px-3 text-center">
                             <span
                               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold ${
-                                isPresent ? 'bg-[#EAF2E9] text-[#668064]' : 'bg-[#FDE8E4] text-[#C84B31]'
+                                isPresent
+                                  ? 'bg-[#EAF2E9] text-[#668064]'
+                                  : isUnmarked
+                                  ? 'bg-[#FFF3CD] text-[#856404]'
+                                  : 'bg-[#FDE8E4] text-[#C84B31]'
                               }`}
                             >
-                              {isPresent ? 'PRESENT' : 'ABSENT'}
+                              {isPresent ? 'PRESENT' : isUnmarked ? 'UNMARKED' : 'ABSENT'}
                             </span>
                           </td>
                           <td className="py-2 px-3 text-[11px] text-[#806A56]">
-                            {rec.notes || (isPresent ? 'Attended' : 'Unexcused')}
+                            {rec.notes || (isPresent ? 'Attended' : isUnmarked ? 'Unmarked' : 'Unexcused')}
                           </td>
                         </tr>
                       );
                     })}
                   </tbody>
-                </table>
+                  </table>
+                </div>
               </div>
             </div>
 
@@ -241,11 +270,12 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({
 
           <button
             type="button"
-            onClick={() => downloadAttendancePDF(session)}
-            className="px-5 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-xs flex items-center gap-2 cursor-pointer transition-colors"
+            disabled={!isTrackFinalized}
+            onClick={() => downloadAttendancePDF(session, { representativeMode, genderScope: resolvedGenderScope })}
+            className="px-5 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-xs flex items-center gap-2 cursor-pointer transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <FileDown className="w-4 h-4" />
-            <span>Download PDF Report</span>
+            <span>{isTrackFinalized ? 'Download PDF Report' : 'Pending Finalization'}</span>
           </button>
         </div>
       </div>

@@ -21,6 +21,7 @@ import {
 } from '../../lib/teacherInvitationService';
 import {
   computeEffectiveInvitationStatus,
+  isStandardInvitationCode,
   OfferingAssignmentLifecycleResult,
 } from '../../lib/multiSubjectTeachingPolicy';
 
@@ -107,6 +108,10 @@ export const OfferingInvitationPanel: React.FC<OfferingInvitationPanelProps> = (
       effectiveInvStatus === 'available' ||
       effectiveInvStatus === 'reserved' ||
       effectiveInvStatus === 'registration_pending_verification');
+  const isLegacyUnusedInvitation =
+    hasUnusedLiveInvitation &&
+    Boolean(latestInv?.invitationCode) &&
+    !isStandardInvitationCode(latestInv?.invitationCode);
 
   const activeNewCreds =
     newlyGenerated && newlyGenerated.offeringId === offering.id ? newlyGenerated : null;
@@ -458,6 +463,30 @@ export const OfferingInvitationPanel: React.FC<OfferingInvitationPanelProps> = (
                   {latestInv.teacherName ? ` (${latestInv.teacherName})` : ''}. Assignment activates automatically only after email verification and server redemption.
                 </p>
               </div>
+            </div>
+          )}
+
+          {/* Legacy Format Unused Invitation Warning */}
+          {isLegacyUnusedInvitation && (
+            <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-start gap-2">
+                <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <p className="font-bold">Legacy Format — Regeneration Required</p>
+                  <p className="text-[11px] text-amber-900">
+                    This unused invitation uses the older format ({latestInv?.invitationCode}). Regenerate it now to issue standardized <code className="font-mono font-bold">XXXX-XXXX</code> and <code className="font-mono font-bold">xxx-xxx-xxx</code> credentials.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => executeGenerate(true)}
+                disabled={isGenerating}
+                className="px-3 py-1.5 rounded-xl bg-[#493222] hover:bg-[#38271C] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isGenerating ? 'animate-spin' : ''}`} />
+                <span>{isGenerating ? 'Regenerating...' : 'Regenerate Now'}</span>
+              </button>
             </div>
           )}
 

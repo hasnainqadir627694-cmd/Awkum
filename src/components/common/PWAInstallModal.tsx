@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Download, X, Smartphone, CheckCircle2, Loader2, Share, MoreVertical } from 'lucide-react';
+import { Download, X, CheckCircle2, Loader2, Share, MoreVertical, Monitor } from 'lucide-react';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
 
 import { AwkumEmblem } from './AwkumLogo';
@@ -11,7 +11,8 @@ interface PWAInstallModalProps {
 }
 
 export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({ isOpen, onClose }) => {
-  const { isInstallable, isInstalled, isIOS, isAndroid, install } = usePWAInstall();
+  const { isInstallable, isInstalled, isIOS, isAndroid, isDesktop, desktopPlatform, install } =
+    usePWAInstall();
   const { pwaIconUrl, logoUrl } = useBranding();
   const [isInstalling, setIsInstalling] = useState(false);
   const [installSuccess, setInstallSuccess] = useState(false);
@@ -104,16 +105,32 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({ isOpen, onClos
               </ol>
             </div>
           ) : (
-            <button
-              type="button"
-              onClick={() => {
-                alert('To install AWKUM ClassHub, open your browser menu and select "Install App" or "Add to Home Screen".');
-              }}
-              className="mt-5 w-full py-3.5 px-4 bg-[#493222] hover:bg-[#342217] text-[#FFF9F1] text-xs font-bold rounded-2xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <Download className="w-4 h-4" />
-              <span>How to Install</span>
-            </button>
+            <div className="mt-5 p-4 bg-white border border-[#E6D8C7] rounded-2xl text-left space-y-2 text-xs text-[#38271C] w-full">
+              <div className="font-bold flex items-center gap-1.5 text-[#493222]">
+                <Monitor className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  {isDesktop && desktopPlatform === 'mac'
+                    ? 'Mac Desktop / Laptop Installation:'
+                    : 'Windows / Linux Desktop & Laptop Installation:'}
+                </span>
+              </div>
+              <ol className="list-decimal pl-4 space-y-1 text-[#806A56]">
+                <li>
+                  In <strong>Chrome</strong> or <strong>Edge</strong>, click the{' '}
+                  <strong>Install AWKUM ClassHub</strong> icon in the address bar (or open Menu →{' '}
+                  <strong>Cast, save, and share</strong> / <strong>Apps</strong> →{' '}
+                  <strong>Install</strong>).
+                </li>
+                {isDesktop && desktopPlatform === 'mac' && (
+                  <li>
+                    In <strong>macOS Safari</strong>, click <strong>File → Add to Dock</strong>.
+                  </li>
+                )}
+                <li>
+                  Launch the installed app anytime from your Desktop, Start Menu, or Dock—even without internet.
+                </li>
+              </ol>
+            </div>
           )}
 
           <button

@@ -10,6 +10,7 @@ import {
   Search,
   ChevronRight,
   Filter,
+  RefreshCw,
 } from 'lucide-react';
 import { AttendanceSession } from '../../lib/attendanceService';
 import { AdminUser, RepresentativeRoleType, StudentGender, normalizeStudentGender } from '../../data/adminData';
@@ -27,6 +28,8 @@ interface CRAttendanceHistoryViewProps {
   genderScope?: StudentGender;
   onBackToDashboard: () => void;
   onOpenSessionCorrection: (session: AttendanceSession) => void;
+  onRefresh?: () => void;
+  isRefreshing?: boolean;
 }
 
 export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = ({
@@ -38,6 +41,8 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
   genderScope,
   onBackToDashboard,
   onOpenSessionCorrection,
+  onRefresh,
+  isRefreshing = false,
 }) => {
   const isGR = representativeMode === 'gr';
   const resolvedGenderScope: StudentGender = genderScope || (isGR ? 'female' : 'male');
@@ -47,8 +52,19 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
   const [selectedSessionDetail, setSelectedSessionDetail] = useState<AttendanceSession | null>(null);
   const [previewSession, setPreviewSession] = useState<AttendanceSession | null>(null);
 
+  const isTrackFinalized = (s: AttendanceSession): boolean => {
+    const track = resolvedGenderScope === 'female' ? s.femaleTrack : s.maleTrack;
+    if (track) return Boolean(track.finalized);
+    return !isGR && Boolean(s.finalized && !s.femaleTrack);
+  };
+
+  const trackSessions = useMemo(
+    () => sessions.filter((s) => isTrackFinalized(s)),
+    [sessions, resolvedGenderScope, isGR]
+  );
+
   const uniqueSubjects = Array.from(
-    new Set(sessions.map((s) => s.subjectName).filter(Boolean) as string[])
+    new Set(trackSessions.map((s) => s.subjectName).filter(Boolean) as string[])
   );
 
   const rosterLookup = useMemo(() => {
@@ -62,7 +78,7 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
     return map;
   }, [roster]);
 
-  const filteredSessions = sessions.filter((s) => {
+  const filteredSessions = trackSessions.filter((s) => {
     if (selectedSubjectFilter !== 'all' && s.subjectName !== selectedSubjectFilter) {
       return false;
     }
@@ -80,7 +96,7 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
   });
 
   return (
-    <div className="space-y-4 pb-20">
+    <div className="space-y-4 pb-20 md:pb-4">
       {/* 1. Header with back button */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -96,13 +112,28 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
         </span>
       </div>
 
-      <div>
-        <h1 className="text-xl font-bold text-[#38271C] tracking-tight">
-          {groupLabel} Attendance History &amp; PDF Archive
-        </h1>
-        <p className="text-xs text-[#806A56] mt-0.5">
-          Archived {groupLabel.toLowerCase()} attendance tracks and official university PDF reports
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div>
+          <h1 className="text-xl font-bold text-[#38271C] tracking-tight">
+            {groupLabel} Attendance History &amp; PDF Archive
+          </h1>
+          <p className="text-xs text-[#806A56] mt-0.5">
+            Archived {groupLabel.toLowerCase()} attendance tracks and official university PDF reports
+          </p>
+        </div>
+
+        {onRefresh && (
+          <button
+            type="button"
+            disabled={isRefreshing}
+            onClick={onRefresh}
+            className="self-start sm:self-auto px-3 py-2 bg-[#FFF9F1] hover:bg-[#EFE3D3] border border-[#E6D8C7] text-[#493222] text-xs font-bold rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            title="Refresh attendance archive"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+            <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+          </button>
+        )}
       </div>
 
       {/* 2. Search & Filter Bar */}
@@ -126,7 +157,7 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
               onChange={(e) => setSelectedSubjectFilter(e.target.value)}
               className="px-3 py-2 bg-white border border-[#D8C7B4] rounded-xl text-xs font-semibold text-[#38271C] focus:outline-none focus:ring-2 focus:ring-[#493222] w-full sm:w-auto"
             >
-              <option value="all">All Subjects ({sessions.length})</option>
+              <option value="all">All Subjects ({trackSessions.length})</option>
               {uniqueSubjects.map((subj) => (
                 <option key={subj} value={subj}>
                   {subj}
@@ -139,7 +170,7 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
 
       {/* 3. History List */}
       <div className="space-y-3">
-        {sessions.length === 0 ? (
+        {trackSessions.length === 0 ? (
           <div className="p-8 text-center bg-white rounded-3xl border border-[#E6D8C7] space-y-2">
             <FileSpreadsheet className="w-8 h-8 mx-auto text-[#806A56]/60" />
             <h3 className="font-bold text-xs text-[#38271C]">No attendance reports available.</h3>
@@ -164,10 +195,12 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
             const track = resolvedGenderScope === 'female' ? sess.femaleTrack : sess.maleTrack;
             const scopedPresent = track?.presentCount ?? scopedRecords.filter((r) => r.status === 'present').length;
             const scopedAbsent = track?.absentCount ?? scopedRecords.filter((r) => r.status === 'absent').length;
+            const scopedMarked = scopedPresent + scopedAbsent;
             const scopedTotal = track?.totalEnrolled ?? scopedRecords.length;
             const scopedRate =
               track?.attendancePercentage ??
-              (scopedTotal > 0 ? Math.round((scopedPresent / scopedTotal) * 100) : 0);
+              (scopedMarked > 0 ? Math.round((scopedPresent / scopedMarked) * 100) : 0);
+            const finalizedForDownload = isTrackFinalized(sess);
 
             return (
               <div
@@ -222,9 +255,10 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
                     </button>
                     <button
                       type="button"
-                      onClick={() => downloadAttendancePDF(sess)}
-                      className="px-3 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-xl text-xs font-bold transition-all shadow-2xs flex items-center gap-1.5 cursor-pointer active:scale-95"
-                      title="Download Official PDF Report"
+                      disabled={!finalizedForDownload}
+                      onClick={() => downloadAttendancePDF(sess, { representativeMode, genderScope: resolvedGenderScope })}
+                      className="px-3 py-2 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-xl text-xs font-bold transition-all shadow-2xs flex items-center gap-1.5 cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                      title={finalizedForDownload ? 'Download Official PDF Report' : 'Available once finalized'}
                     >
                       <FileDown className="w-3.5 h-3.5" />
                       <span className="hidden sm:inline">Download PDF</span>
@@ -311,6 +345,8 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
                               className={`px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${
                                 r.status === 'present'
                                   ? 'bg-[#EAF2E9] text-[#668064]'
+                                  : r.status === 'unmarked'
+                                  ? 'bg-[#FFF3CD] text-[#856404]'
                                   : 'bg-[#FDE8E4] text-[#C84B31]'
                               }`}
                             >

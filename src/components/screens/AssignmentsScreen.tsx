@@ -9,43 +9,65 @@ import {
   Download,
   Search,
   Lock,
+  Loader2,
+  Eye,
 } from 'lucide-react';
-import { AssignmentItem, SubjectInfo } from '../../data/portalData';
+import { AssignmentItem, DocumentItem, SubjectInfo } from '../../data/portalData';
 import { VoiceInstructionPlayer } from '../common/VoiceInstructionPlayer';
 import { doesStudentContentMatchSubject } from '../../lib/multiSubjectTeachingPolicy';
-import { isPhysicalAssignment } from '../../lib/assignmentSubmissionPolicy';
+import {
+  isPhysicalAssignment,
+  resolveAssignmentDeadlineEpoch,
+} from '../../lib/assignmentSubmissionPolicy';
+import { StudentManualSyncBar, type StudentSyncStatus } from '../common/StudentManualSyncBar';
+import { extractFileExtension, inferMimeTypeFromFileName } from '../../lib/documentFiles';
+import { downloadDocumentFile } from '../../lib/documentParsers';
+import { DocumentPreviewModal } from '../common/DocumentPreviewModal';
 
 interface AssignmentsScreenProps {
   assignments: AssignmentItem[];
   subjects: SubjectInfo[];
   onOpenAssignment: (asg: AssignmentItem) => void;
+  isOffline?: boolean;
+  onRefreshAssignments?: () => void;
+  isRefreshingAssignments?: boolean;
+  assignmentsSyncStatus?: StudentSyncStatus;
+  assignmentsSyncMessage?: string | null;
+  assignmentsSyncError?: string | null;
+  assignmentsLastRefreshedAt?: number | null;
+  hasMoreAssignments?: boolean;
+  isLoadingMoreAssignments?: boolean;
+  onLoadMoreAssignments?: () => void;
 }
 
 export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
   assignments,
   subjects,
   onOpenAssignment,
+  isOffline = false,
+  onRefreshAssignments,
+  isRefreshingAssignments = false,
+  assignmentsSyncStatus = 'idle',
+  assignmentsSyncMessage = null,
+  assignmentsSyncError = null,
+  assignmentsLastRefreshedAt = null,
+  hasMoreAssignments = false,
+  isLoadingMoreAssignments = false,
+  onLoadMoreAssignments,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'todo' | 'submitted' | 'overdue'>('todo');
   const [selectedSubjectId, setSelectedSubjectId] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [previewDoc, setPreviewDoc] = useState<DocumentItem | null>(null);
 
   const now = Date.now();
 
   const isAssignmentOverdue = (item: AssignmentItem) => {
     if (item.status === 'submitted' || item.status === 'graded') return false;
     if (item.status === 'closed') return true;
-    if (item.deadlineAt) {
-      const deadlineEpoch = new Date(item.deadlineAt).getTime();
-      if (!isNaN(deadlineEpoch)) {
-        return now > deadlineEpoch;
-      }
-    }
-    if (item.dueDate) {
-      const dueEpoch = new Date(`${item.dueDate}T23:59:59`).getTime();
-      if (!isNaN(dueEpoch)) {
-        return now > dueEpoch;
-      }
+    const deadlineEpoch = resolveAssignmentDeadlineEpoch(item);
+    if (deadlineEpoch > 0) {
+      return now > deadlineEpoch;
     }
     return item.status === 'overdue';
   };
@@ -93,12 +115,7 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
     if (item.status === 'submitted') return 'Submitted';
     if (isPhysical) return 'Hardcopy · Pending Grading';
 
-    let targetDateEpoch = 0;
-    if (item.deadlineAt) {
-      targetDateEpoch = new Date(item.deadlineAt).getTime();
-    } else if (item.dueDate) {
-      targetDateEpoch = new Date(`${item.dueDate}T23:59:59`).getTime();
-    }
+    const targetDateEpoch = resolveAssignmentDeadlineEpoch(item);
 
     if (targetDateEpoch > 0) {
       const diffMs = targetDateEpoch - now;
@@ -129,6 +146,21 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
           </p>
         </div>
       </div>
+
+      {/* Controlled Manual Refresh Control & Sync Status */}
+      {(onRefreshAssignments || assignmentsLastRefreshedAt || assignmentsSyncStatus !== 'idle' || isOffline) && (
+        <StudentManualSyncBar
+          buttonLabel="Refresh Assignments"
+          onRefresh={onRefreshAssignments}
+          isRefreshing={isRefreshingAssignments}
+          isOffline={isOffline}
+          syncStatus={assignmentsSyncStatus}
+          syncMessage={assignmentsSyncMessage}
+          syncError={assignmentsSyncError}
+          lastRefreshedAt={assignmentsLastRefreshedAt}
+          fallbackLabel="Cached assignments · Tap Refresh Assignments to sync"
+        />
+      )}
 
       {/* Primary Filter Tabs: To Do / Submitted / Past Due */}
       <div className="flex items-center p-1 bg-[#EFE3D3] rounded-2xl border border-[#E6D8C7]">
@@ -240,7 +272,7 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
       {/* Assignment Cards List */}
       <div className="space-y-3 md:space-y-0 md:grid md:grid-cols-2 md:gap-4">
         {filteredAssignments.length === 0 ? (
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-8 text-center space-y-2">
+          <div className="md:col-span-2 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-8 text-center space-y-2">
             <CheckCircle2 className="w-8 h-8 text-[#668064] mx-auto opacity-70" />
             <h4 className="text-sm font-bold text-[#38271C]">
               {statusFilter === 'todo'
@@ -360,13 +392,14 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
                       return null;
                     }
                   })();
+                  const ext = extractFileExtension({
+                    fileName: asg.attachedFileName,
+                    fileUrl: safeAttachmentHref,
+                  });
                   return safeAttachmentHref ? (
-                    <a
-                      href={safeAttachmentHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
+                    <div
                       onClick={(e) => e.stopPropagation()}
-                      className="p-2.5 bg-white border border-[#E6D8C7] rounded-xl flex items-center justify-between text-xs text-[#493222] hover:bg-[#F8F0E5] transition-colors"
+                      className="p-2.5 bg-white border border-[#E6D8C7] rounded-xl flex items-center justify-between gap-2 text-xs text-[#493222]"
                     >
                       <div className="flex items-center gap-2 truncate font-semibold">
                         <Paperclip className="w-3.5 h-3.5 text-[#806A56] shrink-0" />
@@ -375,11 +408,53 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
                           <span className="text-[10px] text-[#806A56]">({asg.attachedFileSize})</span>
                         )}
                       </div>
-                      <span className="text-[11px] font-bold text-[#493222] flex items-center gap-1 shrink-0 ml-2">
-                        <Download className="w-3 h-3" />
-                        <span>Open</span>
-                      </span>
-                    </a>
+                      <div className="flex items-center gap-2 shrink-0 ml-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewDoc({
+                              id: `asg_att_${asg.id}`,
+                              title: asg.attachedFileName || `${asg.title} Reference`,
+                              subjectId: asg.subjectId,
+                              subjectName: asg.subjectName,
+                              category: 'Others',
+                              fileType: ext || 'file',
+                              fileExtension: ext || undefined,
+                              mimeType: inferMimeTypeFromFileName(asg.attachedFileName, ext),
+                              fileName: asg.attachedFileName,
+                              fileSize: asg.attachedFileSize || '',
+                              fileUrl: safeAttachmentHref,
+                              uploadDate: asg.dueDate || 'Reference',
+                              uploader: asg.teacher,
+                              description: '',
+                              previewSnippet: [],
+                            })
+                          }
+                          className="text-[11px] font-bold text-[#493222] flex items-center gap-1 hover:underline cursor-pointer"
+                        >
+                          <Eye className="w-3 h-3" />
+                          <span>Preview</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void downloadDocumentFile({
+                              fileUrl: safeAttachmentHref,
+                              fileName: asg.attachedFileName,
+                              title: asg.attachedFileName || asg.title,
+                              docId: `asg_att_${asg.id}`,
+                              isOffline,
+                              subjectId: asg.subjectId,
+                              subjectName: asg.subjectName,
+                            })
+                          }
+                          className="text-[11px] font-bold text-[#493222] flex items-center gap-1 hover:underline cursor-pointer"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>Save</span>
+                        </button>
+                      </div>
+                    </div>
                   ) : (
                     <div className="p-2.5 bg-white border border-[#E6D8C7] rounded-xl flex items-center justify-between text-xs text-[#493222]">
                       <div className="flex items-center gap-2 truncate font-semibold">
@@ -428,6 +503,25 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
           })
         )}
       </div>
+
+      {hasMoreAssignments && onLoadMoreAssignments && (
+        <div className="pt-1 flex justify-center">
+          <button
+            type="button"
+            onClick={onLoadMoreAssignments}
+            disabled={isLoadingMoreAssignments}
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#EFE3D3] hover:bg-[#E6D8C7] disabled:opacity-60 border border-[#D8C7B4] text-xs font-bold text-[#493222] inline-flex items-center gap-2 transition-colors cursor-pointer touch-manipulation"
+          >
+            {isLoadingMoreAssignments && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>{isLoadingMoreAssignments ? 'Loading earlier assignments...' : 'Load Earlier Assignments'}</span>
+          </button>
+        </div>
+      )}
+      <DocumentPreviewModal
+        document={previewDoc}
+        onClose={() => setPreviewDoc(null)}
+        isOffline={isOffline}
+      />
     </div>
   );
 };

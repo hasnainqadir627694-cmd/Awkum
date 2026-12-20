@@ -6,7 +6,6 @@ import {
   Download,
   Eye,
   CheckSquare,
-  Bell,
   Clock,
   MapPin,
   Mail,
@@ -15,41 +14,83 @@ import {
   ExternalLink,
   ChevronRight,
   Paperclip,
+  CloudDownload,
+  Check,
+  Loader2,
 } from 'lucide-react';
 import {
   SubjectInfo,
   DocumentItem,
   AssignmentItem,
-  NoticeItem,
 } from '../../data/portalData';
 import { VoiceInstructionPlayer } from '../common/VoiceInstructionPlayer';
 import { UserAvatar } from '../common/UserAvatar';
 import { useOptionalTeacherIdentity } from '../../contexts/TeacherIdentityContext';
 import { doesStudentContentMatchSubject } from '../../lib/multiSubjectTeachingPolicy';
 import { isPhysicalAssignment } from '../../lib/assignmentSubmissionPolicy';
+import { StudentManualSyncBar, type StudentSyncStatus } from '../common/StudentManualSyncBar';
+import { classifyDocumentFormat } from '../../lib/documentFiles';
+import { downloadDocumentFile } from '../../lib/documentParsers';
 
 interface SubjectDetailViewProps {
   subject: SubjectInfo;
   documents: DocumentItem[];
   assignments: AssignmentItem[];
-  notices: NoticeItem[];
   onBack: () => void;
   onOpenDocument: (doc: DocumentItem) => void;
   onOpenAssignment: (asg: AssignmentItem) => void;
+  isOffline?: boolean;
+  onRefreshDocuments?: () => void;
+  isRefreshingDocuments?: boolean;
+  documentsSyncStatus?: StudentSyncStatus;
+  documentsSyncMessage?: string | null;
+  documentsSyncError?: string | null;
+  documentsLastRefreshedAt?: number | null;
+  hasMoreDocuments?: boolean;
+  isLoadingMoreDocuments?: boolean;
+  onLoadMoreDocuments?: () => void;
+  onRefreshAssignments?: () => void;
+  isRefreshingAssignments?: boolean;
+  assignmentsSyncStatus?: StudentSyncStatus;
+  assignmentsSyncMessage?: string | null;
+  assignmentsSyncError?: string | null;
+  assignmentsLastRefreshedAt?: number | null;
+  offlineNoteDocIds?: Set<string>;
+  savingOfflineDocId?: string | null;
+  onToggleSaveNoteOffline?: (doc: DocumentItem) => void;
 }
 
 export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
   subject,
   documents,
   assignments,
-  notices,
   onBack,
   onOpenDocument,
   onOpenAssignment,
+  isOffline = false,
+  onRefreshDocuments,
+  isRefreshingDocuments = false,
+  documentsSyncStatus = 'idle',
+  documentsSyncMessage = null,
+  documentsSyncError = null,
+  documentsLastRefreshedAt = null,
+  hasMoreDocuments = false,
+  isLoadingMoreDocuments = false,
+  onLoadMoreDocuments,
+  onRefreshAssignments,
+  isRefreshingAssignments = false,
+  assignmentsSyncStatus = 'idle',
+  assignmentsSyncMessage = null,
+  assignmentsSyncError = null,
+  assignmentsLastRefreshedAt = null,
+  offlineNoteDocIds,
+  savingOfflineDocId = null,
+  onToggleSaveNoteOffline,
 }) => {
-  const [activeTab, setActiveTab] = useState<'documents' | 'assignments' | 'notices'>('documents');
+  const [activeTab, setActiveTab] = useState<'documents' | 'assignments'>('documents');
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [downloadingDocId, setDownloadingDocId] = useState<string | null>(null);
   const teacherIdentity = useOptionalTeacherIdentity();
   const teacherInput = {
     teacherUid: subject.teacherUid,
@@ -66,25 +107,35 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
 
   const subjectDocs = documents.filter((d) => doesStudentContentMatchSubject(d, subject));
   const subjectAsgs = assignments.filter((a) => doesStudentContentMatchSubject(a, subject));
-  const subjectNotices = notices.filter(
-    (n) =>
-      (!n.subjectId && !n.subjectName) ||
-      doesStudentContentMatchSubject(n, subject)
-  );
 
   const filteredDocs = subjectDocs.filter((doc) => {
     const matchesSearch =
       (doc.title || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (doc.fileName || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
       (doc.description || '').toLowerCase().includes(searchQuery.toLowerCase());
     const matchesCategory =
       categoryFilter === 'all' || doc.category === categoryFilter;
     return matchesSearch && matchesCategory;
   });
 
-  const categories = ['all', 'Lecture Notes', 'Lab Manual', 'Slides', 'Past Papers'];
+  const baseCategories = ['all', 'Lectures', 'Lab Work', 'Others', 'Lecture Notes', 'Lab Manual', 'Slides', 'Past Papers'];
+  const presentCategories = subjectDocs
+    .map((d) => String(d.category || '').trim())
+    .filter(Boolean);
+  const categories = Array.from(
+    new Set([
+      'all',
+      ...presentCategories,
+      ...baseCategories.filter((cat) =>
+        cat === 'all' ||
+        presentCategories.includes(cat) ||
+        ['Lecture Notes', 'Lab Manual', 'Slides', 'Past Papers'].includes(cat)
+      ),
+    ])
+  );
 
   return (
-    <div className="space-y-4 pb-20 lg:pb-8">
+    <div className="space-y-4 pb-20 md:pb-8">
       {/* Top Bar with Back Button */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -128,14 +179,16 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
             <MapPin className="w-3.5 h-3.5 text-[#493222]" />
             <span>{subject.room}</span>
           </div>
-          <div className="flex items-center gap-1.5 col-span-2">
-            <Mail className="w-3.5 h-3.5 text-[#493222]" />
-            <span className="text-[11px]">{subject.teacherEmail}</span>
-          </div>
+          {subject.teacherEmail && subject.teacherEmail !== 'faculty@awkum.edu.pk' && (
+            <div className="flex items-center gap-1.5 col-span-2">
+              <Mail className="w-3.5 h-3.5 text-[#493222]" />
+              <span className="text-[11px]">{subject.teacherEmail}</span>
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Subject Sub-tabs (Documents, Assignments, Notices) */}
+      {/* Subject Sub-tabs (Documents, Assignments) */}
       <div className="flex items-center p-1 bg-[#EFE3D3] rounded-xl border border-[#E6D8C7]">
         <button
           onClick={() => setActiveTab('documents')}
@@ -157,21 +210,26 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
         >
           Assignments ({subjectAsgs.length})
         </button>
-        <button
-          onClick={() => setActiveTab('notices')}
-          className={`flex-1 py-1.5 text-xs font-bold rounded-lg transition-all ${
-            activeTab === 'notices'
-              ? 'bg-[#493222] text-[#FFF9F1] shadow-xs'
-              : 'text-[#806A56] hover:text-[#38271C]'
-          }`}
-        >
-          Notices ({subjectNotices.length})
-        </button>
       </div>
 
       {/* TAB 1: DOCUMENTS */}
       {activeTab === 'documents' && (
         <div className="space-y-3">
+          {(onRefreshDocuments || documentsLastRefreshedAt || documentsSyncStatus !== 'idle' || isOffline) && (
+            <StudentManualSyncBar
+              compact
+              buttonLabel="Refresh Documents"
+              onRefresh={onRefreshDocuments}
+              isRefreshing={isRefreshingDocuments}
+              isOffline={isOffline}
+              syncStatus={documentsSyncStatus}
+              syncMessage={documentsSyncMessage}
+              syncError={documentsSyncError}
+              lastRefreshedAt={documentsLastRefreshedAt}
+              fallbackLabel="Cached study material · Tap Refresh Documents to sync"
+            />
+          )}
+
           {/* Search files */}
           <div className="relative">
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#806A56]" />
@@ -212,46 +270,138 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
             </div>
           ) : (
             <div className="space-y-2 md:space-y-0 md:grid md:grid-cols-2 md:gap-3">
-              {filteredDocs.map((doc) => (
+              {filteredDocs.map((doc) => {
+                const isCachedOffline = Boolean(offlineNoteDocIds?.has(doc.id));
+                const isSavingThis = savingOfflineDocId === doc.id;
+                const isDownloadingThis = downloadingDocId === doc.id;
+                const formatInfo = classifyDocumentFormat(doc);
+                return (
                 <div
                   key={doc.id}
                   onClick={() => onOpenDocument(doc)}
                   className="p-3 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl hover:border-[#493222] transition-colors cursor-pointer group shadow-2xs"
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-start gap-3">
-                      <div className="w-9 h-9 rounded-lg bg-[#FDE8E4] text-[#C84B31] font-bold text-xs uppercase flex items-center justify-center shrink-0 mt-0.5">
-                        {doc.fileType}
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div
+                        className={`w-10 h-10 rounded-xl font-extrabold text-[10px] tracking-tight uppercase flex items-center justify-center shrink-0 mt-0.5 border px-1 ${formatInfo.badgeClasses}`}
+                      >
+                        {formatInfo.badgeLabel}
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         <span className="text-[10px] font-semibold text-[#806A56]">
-                          {doc.category}
+                          {doc.category || formatInfo.categoryLabel}
                         </span>
                         <h4 className="text-xs font-bold text-[#38271C] group-hover:text-[#493222] line-clamp-1">
                           {doc.title}
                         </h4>
-                        <div className="flex items-center gap-2 text-[10px] text-[#806A56] mt-1">
-                          <span>{doc.fileSize}</span>
-                          <span>·</span>
+                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-[#806A56] mt-1">
+                          <span>{doc.fileSize || formatInfo.categoryLabel}</span>
+                          <span aria-hidden="true">·</span>
                           <span>{doc.uploadDate}</span>
-                          <span>·</span>
+                          <span aria-hidden="true">·</span>
                           <span>{doc.uploader}</span>
+                          {isCachedOffline && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-[#446342] font-semibold inline-flex items-center gap-0.5">
+                                <Check className="w-3 h-3" />
+                                <span>Available offline</span>
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenDocument(doc);
-                      }}
-                      className="p-2 text-[#806A56] hover:text-[#493222] hover:bg-[#F3E9DD] rounded-lg transition-colors"
-                      title="Open Document"
-                    >
-                      <Download className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {onToggleSaveNoteOffline && doc.fileUrl && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleSaveNoteOffline(doc);
+                          }}
+                          disabled={isSavingThis || (isOffline && !isCachedOffline)}
+                          className={`min-h-[36px] min-w-[36px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                            isCachedOffline
+                              ? 'bg-[#EAF2E9] border-[#C5DEC3] text-[#446342] hover:bg-[#DDEBD9]'
+                              : 'bg-[#F8F0E5] border-[#E6D8C7] text-[#493222] hover:bg-[#EFE3D3]'
+                          }`}
+                          title={isCachedOffline ? 'Saved for offline reading (click to remove)' : 'Save for offline reading'}
+                          aria-label={isCachedOffline ? 'Remove offline copy' : 'Save Offline'}
+                        >
+                          {isSavingThis ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : isCachedOffline ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : (
+                            <CloudDownload className="w-3.5 h-3.5" />
+                          )}
+                          <span className="hidden sm:inline">
+                            {isSavingThis ? 'Saving...' : isCachedOffline ? 'Saved' : 'Save Offline'}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenDocument(doc);
+                        }}
+                        className="min-h-[36px] min-w-[36px] p-2 text-[#806A56] hover:text-[#493222] hover:bg-[#F3E9DD] rounded-lg transition-colors flex items-center justify-center cursor-pointer"
+                        title="View Document"
+                        aria-label="View Document"
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                      {doc.fileUrl && (
+                        <button
+                          type="button"
+                          disabled={isDownloadingThis || (isOffline && !isCachedOffline)}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            setDownloadingDocId(doc.id);
+                            await downloadDocumentFile({
+                              fileUrl: doc.fileUrl,
+                              fileName: doc.fileName,
+                              fileType: doc.fileExtension || doc.fileType,
+                              title: doc.title,
+                              docId: doc.id,
+                              isOffline,
+                              subjectId: doc.subjectId,
+                              subjectName: doc.subjectName,
+                            });
+                            setDownloadingDocId(null);
+                          }}
+                          className="min-h-[36px] min-w-[36px] p-2 text-[#806A56] hover:text-[#493222] hover:bg-[#F3E9DD] rounded-lg transition-colors flex items-center justify-center cursor-pointer disabled:opacity-40"
+                          title="Download Document"
+                          aria-label="Download Document"
+                        >
+                          {isDownloadingThis ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <Download className="w-4 h-4" />
+                          )}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
-              ))}
+                );
+              })}
+            </div>
+          )}
+
+          {hasMoreDocuments && onLoadMoreDocuments && (
+            <div className="pt-1 flex justify-center">
+              <button
+                type="button"
+                onClick={onLoadMoreDocuments}
+                disabled={isLoadingMoreDocuments}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#EFE3D3] hover:bg-[#E6D8C7] disabled:opacity-60 border border-[#D8C7B4] text-xs font-bold text-[#493222] transition-colors cursor-pointer touch-manipulation"
+              >
+                {isLoadingMoreDocuments ? 'Loading earlier documents...' : 'Load Earlier Documents'}
+              </button>
             </div>
           )}
         </div>
@@ -259,7 +409,23 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
 
       {/* TAB 2: ASSIGNMENTS */}
       {activeTab === 'assignments' && (
-        <div className="space-y-2.5 md:space-y-0 md:grid md:grid-cols-2 md:gap-4">
+        <div className="space-y-3">
+          {(onRefreshAssignments || assignmentsLastRefreshedAt || assignmentsSyncStatus !== 'idle' || isOffline) && (
+            <StudentManualSyncBar
+              compact
+              buttonLabel="Refresh Assignments"
+              onRefresh={onRefreshAssignments}
+              isRefreshing={isRefreshingAssignments}
+              isOffline={isOffline}
+              syncStatus={assignmentsSyncStatus}
+              syncMessage={assignmentsSyncMessage}
+              syncError={assignmentsSyncError}
+              lastRefreshedAt={assignmentsLastRefreshedAt}
+              fallbackLabel="Cached assignments · Tap Refresh Assignments to sync"
+            />
+          )}
+
+          <div className="space-y-2.5 md:space-y-0 md:grid md:grid-cols-2 md:gap-4">
           {subjectAsgs.length === 0 ? (
             <div className="p-8 text-center bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl">
               <CheckSquare className="w-8 h-8 text-[#806A56] mx-auto mb-2 opacity-50" />
@@ -374,35 +540,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
               );
             })
           )}
-        </div>
-      )}
-
-      {/* TAB 3: NOTICES */}
-      {activeTab === 'notices' && (
-        <div className="space-y-2.5">
-          {subjectNotices.map((notice) => (
-            <div
-              key={notice.id}
-              className="p-3.5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-semibold text-[#806A56]">
-                  {notice.date} · {notice.department}
-                </span>
-                {notice.urgent && (
-                  <span className="text-[9px] font-bold text-[#C84B31] bg-[#FDE8E4] px-1.5 py-0.2 rounded">
-                    Important
-                  </span>
-                )}
-              </div>
-              <h4 className="text-xs font-bold text-[#38271C] mt-1">
-                {notice.title}
-              </h4>
-              <p className="text-xs text-[#806A56] mt-1 leading-relaxed">
-                {notice.content}
-              </p>
-            </div>
-          ))}
+          </div>
         </div>
       )}
     </div>

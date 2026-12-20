@@ -1087,3 +1087,302 @@ export function computeGenderTrackSummary(
     currentAssistantExpiresAtMs: existingTrack?.currentAssistantExpiresAtMs ?? null,
   };
 }
+
+export type CombinedSectionTrackStatus =
+  | 'completed'
+  | 'boys_only'
+  | 'girls_only'
+  | 'pending'
+  | 'empty';
+
+export interface CombinedGenderTrackSummary {
+  enrolled: number;
+  present: number;
+  absent: number;
+  percentage: number;
+  finalized: boolean;
+  repName: string | null;
+  repEmail: string | null;
+  finalizedAt: string | null;
+}
+
+export interface CombinedSectionAttendanceSummary {
+  status: CombinedSectionTrackStatus;
+  statusLabel: string;
+  allTracksFinalized: boolean;
+  hasAnyTrackFinalized: boolean;
+  combinedEnrolled: number;
+  combinedMarkedEnrolled: number;
+  combinedPresent: number;
+  combinedAbsent: number;
+  combinedPercentage: number;
+  boys: CombinedGenderTrackSummary;
+  girls: CombinedGenderTrackSummary;
+  authorityLabel: string;
+}
+
+export interface SectionRepresentativeCoverage {
+  hasCR: boolean;
+  hasGR: boolean;
+  missingCR: boolean;
+  missingGR: boolean;
+  hasFullCoverage: boolean;
+  missingBoth: boolean;
+}
+
+export function computeSectionRepresentativeCoverage(params: {
+  hasCR: boolean;
+  hasGR: boolean;
+}): SectionRepresentativeCoverage {
+  const hasCR = Boolean(params.hasCR);
+  const hasGR = Boolean(params.hasGR);
+  return {
+    hasCR,
+    hasGR,
+    missingCR: !hasCR,
+    missingGR: !hasGR,
+    hasFullCoverage: hasCR && hasGR,
+    missingBoth: !hasCR && !hasGR,
+  };
+}
+
+export interface CombinedAttendanceSessionLike {
+  finalized?: boolean;
+  finalizedAt?: string | null;
+  recordedByName?: string | null;
+  recordedByEmail?: string | null;
+  totalEnrolled?: number;
+  presentCount?: number;
+  absentCount?: number;
+  attendancePercentage?: number;
+  maleTrack?: Partial<AttendanceGenderTrackState> | null;
+  femaleTrack?: Partial<AttendanceGenderTrackState> | null;
+  records?: Record<
+    string,
+    {
+      gender?: string;
+      status?: string;
+    }
+  > | null;
+}
+
+export function computeCombinedSectionAttendanceSummary(params: {
+  session?: CombinedAttendanceSessionLike | null;
+  enrolledMaleCount?: number;
+  enrolledFemaleCount?: number;
+  assignedCRName?: string | null;
+  assignedGRName?: string | null;
+}): CombinedSectionAttendanceSummary {
+  const {
+    session,
+    enrolledMaleCount,
+    enrolledFemaleCount,
+    assignedCRName,
+    assignedGRName,
+  } = params;
+
+  const records = Object.values(session?.records || {});
+  const maleRecords = records.filter(
+    (r) => normalizeAttendanceEntryGender(r?.gender) === 'male'
+  );
+  const femaleRecords = records.filter(
+    (r) => normalizeAttendanceEntryGender(r?.gender) === 'female'
+  );
+
+  const legacyOnlyFlag = Boolean(
+    session?.finalized && !session?.maleTrack && !session?.femaleTrack
+  );
+
+  const maleTrack = session?.maleTrack;
+  const femaleTrack = session?.femaleTrack;
+
+  const boysFinalized = Boolean(
+    maleTrack?.finalized || (legacyOnlyFlag && (maleRecords.length > 0 || femaleRecords.length === 0))
+  );
+  const girlsFinalized = Boolean(
+    femaleTrack?.finalized || (legacyOnlyFlag && femaleRecords.length > 0)
+  );
+
+  const boysRecordTotal = maleRecords.length;
+  const boysRecordPresent = maleRecords.filter(
+    (r) => r?.status === 'present' || r?.status === 'late'
+  ).length;
+  const boysRecordAbsent = maleRecords.filter((r) => r?.status === 'absent').length;
+
+  const girlsRecordTotal = femaleRecords.length;
+  const girlsRecordPresent = femaleRecords.filter(
+    (r) => r?.status === 'present' || r?.status === 'late'
+  ).length;
+  const girlsRecordAbsent = femaleRecords.filter((r) => r?.status === 'absent').length;
+
+  const boysEnrolledFromTrack = maleTrack?.totalEnrolled ?? maleTrack?.total;
+  const girlsEnrolledFromTrack = femaleTrack?.totalEnrolled ?? femaleTrack?.total;
+
+  const boysEnrolled = Math.max(
+    0,
+    boysFinalized
+      ? (boysEnrolledFromTrack ?? (boysRecordTotal || (enrolledMaleCount ?? 0)))
+      : (enrolledMaleCount ?? boysEnrolledFromTrack ?? boysRecordTotal)
+  );
+  const girlsEnrolled = Math.max(
+    0,
+    girlsFinalized
+      ? (girlsEnrolledFromTrack ?? (girlsRecordTotal || (enrolledFemaleCount ?? 0)))
+      : (enrolledFemaleCount ?? girlsEnrolledFromTrack ?? girlsRecordTotal)
+  );
+
+  const boysPresent = boysFinalized
+    ? (maleTrack?.presentCount ?? maleTrack?.present ?? boysRecordPresent)
+    : 0;
+  const boysAbsent = boysFinalized
+    ? (maleTrack?.absentCount ?? maleTrack?.absent ?? Math.max(0, boysEnrolled - boysPresent))
+    : 0;
+  const boysPercentage =
+    boysFinalized && boysEnrolled > 0
+      ? (maleTrack?.attendancePercentage ?? Math.round((boysPresent / boysEnrolled) * 100))
+      : 0;
+
+  const girlsPresent = girlsFinalized
+    ? (femaleTrack?.presentCount ?? femaleTrack?.present ?? girlsRecordPresent)
+    : 0;
+  const girlsAbsent = girlsFinalized
+    ? (femaleTrack?.absentCount ?? femaleTrack?.absent ?? Math.max(0, girlsEnrolled - girlsPresent))
+    : 0;
+  const girlsPercentage =
+    girlsFinalized && girlsEnrolled > 0
+      ? (femaleTrack?.attendancePercentage ?? Math.round((girlsPresent / girlsEnrolled) * 100))
+      : 0;
+
+  const boysRepName =
+    maleTrack?.finalizedByName ||
+    maleTrack?.confirmedByName ||
+    maleTrack?.submittedByName ||
+    (boysFinalized && !femaleTrack ? session?.recordedByName || null : null) ||
+    assignedCRName ||
+    null;
+
+  const girlsRepName =
+    femaleTrack?.finalizedByName ||
+    femaleTrack?.confirmedByName ||
+    femaleTrack?.submittedByName ||
+    (girlsFinalized && !maleTrack ? session?.recordedByName || null : null) ||
+    assignedGRName ||
+    null;
+
+  const boys: CombinedGenderTrackSummary = {
+    enrolled: boysEnrolled,
+    present: boysPresent,
+    absent: boysAbsent,
+    percentage: boysPercentage,
+    finalized: boysFinalized,
+    repName: boysRepName,
+    repEmail:
+      maleTrack?.finalizedByEmail ||
+      maleTrack?.confirmedByEmail ||
+      (boysFinalized && !femaleTrack ? session?.recordedByEmail || null : null),
+    finalizedAt: maleTrack?.finalizedAt || (boysFinalized ? session?.finalizedAt || null : null),
+  };
+
+  const girls: CombinedGenderTrackSummary = {
+    enrolled: girlsEnrolled,
+    present: girlsPresent,
+    absent: girlsAbsent,
+    percentage: girlsPercentage,
+    finalized: girlsFinalized,
+    repName: girlsRepName,
+    repEmail:
+      femaleTrack?.finalizedByEmail ||
+      femaleTrack?.confirmedByEmail ||
+      (girlsFinalized && !maleTrack ? session?.recordedByEmail || null : null),
+    finalizedAt: femaleTrack?.finalizedAt || (girlsFinalized ? session?.finalizedAt || null : null),
+  };
+
+  const hasAnyTrackFinalized = boysFinalized || girlsFinalized || Boolean(session?.finalized);
+  const totalSectionEnrolled = boysEnrolled + girlsEnrolled;
+
+  // Combined totals count finalized track enrollments + unmarked enrolled counts when provided
+  const combinedEnrolled =
+    totalSectionEnrolled > 0 ? totalSectionEnrolled : (session?.totalEnrolled ?? 0);
+
+  const combinedPresent = boysPresent + girlsPresent;
+  const combinedAbsent = boysAbsent + girlsAbsent;
+  const combinedMarkedPool =
+    (boysFinalized ? boysEnrolled : 0) + (girlsFinalized ? girlsEnrolled : 0);
+
+  const boysNeeded = boysEnrolled > 0;
+  const girlsNeeded = girlsEnrolled > 0;
+
+  let allTracksFinalized = false;
+  if (boysNeeded && girlsNeeded) {
+    allTracksFinalized = boysFinalized && girlsFinalized;
+  } else if (boysNeeded) {
+    allTracksFinalized = boysFinalized;
+  } else if (girlsNeeded) {
+    allTracksFinalized = girlsFinalized;
+  } else {
+    allTracksFinalized = Boolean(session?.finalized && hasAnyTrackFinalized);
+  }
+
+  // Only count finalized/marked tracks in the denominator while opposite track is pending,
+  // preventing unsubmitted students from being counted as absent in the combined percentage.
+  const percentageDenominator = allTracksFinalized
+    ? combinedEnrolled > 0
+      ? combinedEnrolled
+      : combinedMarkedPool
+    : combinedMarkedPool > 0
+      ? combinedMarkedPool
+      : combinedEnrolled;
+  const combinedPercentage =
+    hasAnyTrackFinalized && percentageDenominator > 0
+      ? Math.round((combinedPresent / percentageDenominator) * 100)
+      : 0;
+
+  let status: CombinedSectionTrackStatus = 'pending';
+  let statusLabel = 'Not Marked Yet';
+
+  if (combinedEnrolled === 0 && !hasAnyTrackFinalized) {
+    status = 'empty';
+    statusLabel = 'No Students Enrolled';
+  } else if (allTracksFinalized && hasAnyTrackFinalized) {
+    status = 'completed';
+    statusLabel =
+      boysNeeded && girlsNeeded
+        ? 'Completed (CR & GR)'
+        : boysFinalized
+          ? 'Completed (CR)'
+          : 'Completed (GR)';
+  } else if (boysFinalized && !girlsFinalized) {
+    status = 'boys_only';
+    statusLabel = 'Boys Marked · Awaiting GR';
+  } else if (girlsFinalized && !boysFinalized) {
+    status = 'girls_only';
+    statusLabel = 'Girls Marked · Awaiting CR';
+  } else {
+    status = 'pending';
+    statusLabel = 'Not Marked Yet';
+  }
+
+  const authorityParts: string[] = [];
+  if (boysRepName) authorityParts.push(`CR: ${boysRepName}`);
+  if (girlsRepName) authorityParts.push(`GR: ${girlsRepName}`);
+  const authorityLabel =
+    authorityParts.length > 0
+      ? authorityParts.join(' · ')
+      : session?.recordedByName || 'Unassigned';
+
+  return {
+    status,
+    statusLabel,
+    allTracksFinalized,
+    hasAnyTrackFinalized,
+    combinedEnrolled,
+    combinedMarkedEnrolled: combinedMarkedPool,
+    combinedPresent,
+    combinedAbsent,
+    combinedPercentage,
+    boys,
+    girls,
+    authorityLabel,
+  };
+}
+

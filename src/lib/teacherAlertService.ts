@@ -1,13 +1,16 @@
-import { db } from './firebase';
+import { auth, db } from './firebase';
 import {
   collection,
   addDoc,
   query,
   where,
+  limit,
   getDocs,
   onSnapshot,
   serverTimestamp,
 } from 'firebase/firestore';
+import { createSharedSubscription, waitForFirebaseAuthReady } from './firestoreSharedCache';
+import { isSnapshotFromCache, recordListenerStart } from './clientFirestoreMetrics';
 import { recordAuditLog } from './authService';
 
 export interface TeacherAlertRecord {
@@ -146,7 +149,7 @@ export async function getTeacherAlertHistory(classId: string): Promise<TeacherAl
   }
 
   try {
-    const q = query(collection(db, 'teacherAlerts'), where('classId', '==', classId));
+    const q = query(collection(db, 'teacherAlerts'), where('classId', '==', classId), limit(40));
     const snap = await getDocs(q);
     const remote: TeacherAlertRecord[] = [];
     snap.forEach((d) => {
@@ -167,7 +170,7 @@ export async function getTeacherAlertHistory(classId: string): Promise<TeacherAl
 
 /**
  * Subscribes to real-time incoming class arrival alerts from CRs/GRs strictly scoped
- * to the authenticated teacher's UID (or exact email fallback).
+ * to the authenticated teacher's UID (or exact email fallback). Bounded to 40 docs & deduplicated.
  */
 export function subscribeToTeacherIncomingAlerts(
   teacherEmail: string,
@@ -181,20 +184,65 @@ export function subscribeToTeacherIncomingAlerts(
       (cleanUid && a.teacherUid === cleanUid) ||
       (cleanEmail && a.teacherEmail.toLowerCase() === cleanEmail)
   );
-  onUpdate(memoryAlerts);
+  if (memoryAlerts.length > 0 || !db || (!cleanUid && !cleanEmail)) {
+    onUpdate(memoryAlerts);
+  }
 
   if (!db || (!cleanUid && !cleanEmail)) return () => {};
 
-  try {
-    const alertsQuery = cleanUid
-      ? query(collection(db, 'teacherAlerts'), where('teacherUid', '==', cleanUid))
-      : query(collection(db, 'teacherAlerts'), where('teacherEmail', '==', cleanEmail));
+  const scopeKey = cleanUid ? `uid:${cleanUid}` : `email:${cleanEmail}`;
+  return createSharedSubscription<TeacherAlertRecord[]>(
+    `teacherAlerts:${scopeKey}`,
+    (emit) => {
+      try {
+        const tracker = recordListenerStart({
+          collection: 'teacherAlerts',
+          label: 'teacher_incoming_alerts_bounded_40',
+          source: 'teacherAlertService.subscribeToTeacherIncomingAlerts',
+        });
+        const alertsQuery = cleanUid
+          ? query(collection(db, 'teacherAlerts'), where('teacherUid', '==', cleanUid), limit(40))
+          : query(collection(db, 'teacherAlerts'), where('teacherEmail', '==', cleanEmail), limit(40));
 
-    const unsubscribe = onSnapshot(
-      alertsQuery,
-      (snapshot: any) => {
+        const unsub = onSnapshot(
+          alertsQuery,
+          (snapshot: any) => {
+            tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+            const list: TeacherAlertRecord[] = [];
+            snapshot.forEach((d: any) => {
+              if (d.exists()) {
+                list.push({ ...(d.data() as TeacherAlertRecord), id: d.id });
+              }
+            });
+            list.sort((a, b) =>
+              String(b.timestamp || b.id).localeCompare(String(a.timestamp || a.id))
+            );
+            emit(list);
+          },
+          (err: any) => {
+            console.info('[Teacher Alert Service] Alert listener notice:', err?.message || err);
+          }
+        );
+        return () => {
+          unsub();
+          tracker.recordEnd();
+        };
+      } catch {
+        return () => {};
+      }
+    },
+    onUpdate,
+    {
+      userScoped: true,
+      pauseOnHidden: true,
+      fetchOnce: async () => {
+        await waitForFirebaseAuthReady(auth);
+        const alertsQuery = cleanUid
+          ? query(collection(db, 'teacherAlerts'), where('teacherUid', '==', cleanUid), limit(40))
+          : query(collection(db, 'teacherAlerts'), where('teacherEmail', '==', cleanEmail), limit(40));
+        const snapshot = await getDocs(alertsQuery);
         const list: TeacherAlertRecord[] = [];
-        snapshot.forEach((d: any) => {
+        snapshot.forEach((d) => {
           if (d.exists()) {
             list.push({ ...(d.data() as TeacherAlertRecord), id: d.id });
           }
@@ -202,16 +250,15 @@ export function subscribeToTeacherIncomingAlerts(
         list.sort((a, b) =>
           String(b.timestamp || b.id).localeCompare(String(a.timestamp || a.id))
         );
-        onUpdate(list);
+        return list;
       },
-      (err: any) => {
-        console.info('[Teacher Alert Service] Alert listener notice:', err?.message || err);
-      }
-    );
-    return unsubscribe;
-  } catch {
-    return () => {};
-  }
+      metrics: {
+        collection: 'teacherAlerts',
+        label: 'teacher_incoming_alerts_bounded_40',
+        source: 'teacherAlertService.subscribeToTeacherIncomingAlerts',
+      },
+    }
+  );
 }
 
 /**

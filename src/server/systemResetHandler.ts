@@ -9,10 +9,14 @@ import {
   RESET_CONFIRMATION_PHRASE,
   RESET_OPERATION_TTL_SECONDS,
   ResettableScopeId,
-  isMasterAdminEmailPolicy,
   isProtectedCollection,
   resolveCollectionsForScopes,
 } from '../lib/systemResetPolicy';
+import {
+  redactSensitiveErrorText,
+  requireMasterAdminRequest,
+  sendSanitizedApiError,
+} from './masterAdminAuth';
 
 export interface ResetVerifiedCaller {
   uid: string;
@@ -80,36 +84,6 @@ export function computeBackupChecksumSha256(data: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
 }
 
-function isMasterAdminProfileAuthorized(
-  profile: Record<string, any> | null,
-  adminRecord: Record<string, any> | null
-): { allowed: boolean; reason?: string } {
-  if (adminRecord) {
-    if (adminRecord.revoked === true || adminRecord.active === false || adminRecord.status === 'revoked') {
-      return { allowed: false, reason: 'Master Admin authorization record has been revoked.' };
-    }
-  }
-
-  if (profile) {
-    if (profile.status === 'suspended' || profile.status === 'deleted' || profile.deleted === true) {
-      return { allowed: false, reason: 'Account is suspended or deleted.' };
-    }
-    const role = String(profile.role || '').toLowerCase();
-    const roles = Array.isArray(profile.roles)
-      ? profile.roles.map((r: unknown) => String(r).toLowerCase())
-      : [];
-    const hasAdminRole = role === 'master_admin' || roles.includes('master_admin');
-    if (role && !hasAdminRole) {
-      return {
-        allowed: false,
-        reason: `Account role "${role}" does not hold active Master Admin authorization.`,
-      };
-    }
-  }
-
-  return { allowed: true };
-}
-
 export function createSystemResetRouter(deps: SystemResetRouterDeps) {
   const router = express.Router();
   const operationsCache = new Map<string, ResetOperationRecord>();
@@ -117,49 +91,16 @@ export function createSystemResetRouter(deps: SystemResetRouterDeps) {
   const getNowMs = deps.now || (() => Date.now());
 
   async function requireMasterAdmin(req: Request, res: Response): Promise<ResetVerifiedCaller | null> {
-    const caller = await deps.authenticate(req);
-    if (!caller) {
-      res.status(401).json({
-        error: 'Authentication required for Danger Zone access.',
-        code: 'UNAUTHENTICATED',
-      });
-      return null;
-    }
-
-    if (caller.emailVerified === false) {
-      res.status(403).json({
-        error: 'Verified email authentication is required.',
-        code: 'EMAIL_NOT_VERIFIED',
-      });
-      return null;
-    }
-
-    if (!isMasterAdminEmailPolicy(caller.email)) {
-      res.status(403).json({
-        error: 'Forbidden: Only the authorized Master Administrator can access System Data Reset.',
-        code: 'FORBIDDEN_NON_MASTER_ADMIN',
-      });
-      return null;
-    }
-
-    const emailSlug = caller.email.trim().toLowerCase().replace(/[@.]/g, '_');
-    const [adminDoc, uidProfile, emailProfile] = await Promise.all([
-      deps.db.getDoc('admins', caller.uid, caller.idToken).catch(() => null),
-      deps.db.getDoc('users', caller.uid, caller.idToken).catch(() => null),
-      deps.db.getDoc('users', emailSlug, caller.idToken).catch(() => null),
-    ]);
-
-    const effectiveProfile = uidProfile || emailProfile;
-    const authDecision = isMasterAdminProfileAuthorized(effectiveProfile, adminDoc);
-    if (!authDecision.allowed) {
-      res.status(403).json({
-        error: authDecision.reason || 'Master Admin authorization denied.',
-        code: 'AUTHORIZATION_REVOKED',
-      });
-      return null;
-    }
-
-    return caller;
+    return requireMasterAdminRequest({
+      req,
+      res,
+      authenticate: deps.authenticate,
+      getDoc: deps.db.getDoc,
+      options: {
+        emailVerificationMode: 'strict',
+        forbiddenMessage: 'Forbidden: Only the authorized Master Administrator can access System Data Reset.',
+      },
+    });
   }
 
   function requireRecentReauth(caller: ResetVerifiedCaller, res: Response): boolean {
@@ -349,9 +290,12 @@ export function createSystemResetRouter(deps: SystemResetRouterDeps) {
         targetCollections: op.targetCollections,
       });
     } catch (err: any) {
-      res.status(500).json({
-        error: err?.message || 'Failed to persist reset authorization challenge.',
-        code: 'AUTHORIZATION_PERSIST_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'system_reset.authorize',
+        fallbackCode: 'AUTHORIZATION_PERSIST_FAILED',
+        fallbackMessage: 'Failed to persist reset authorization challenge.',
       });
     }
   });
@@ -478,7 +422,7 @@ export function createSystemResetRouter(deps: SystemResetRouterDeps) {
       });
     } catch (err: any) {
       op.backupVerified = false;
-      op.errorDetails = err?.message || 'Backup creation failed.';
+      op.errorDetails = redactSensitiveErrorText(err?.message, 160) || 'Backup creation failed.';
       op.stages.push({
         stage: 'backup_verification',
         status: 'failed',
@@ -487,9 +431,12 @@ export function createSystemResetRouter(deps: SystemResetRouterDeps) {
       });
       await persistOperation(op, caller.idToken).catch(() => {});
 
-      res.status(500).json({
-        error: err?.message || 'Failed to create verified pre-reset backup. Reset aborted.',
-        code: 'BACKUP_FAILED',
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'system_reset.backup',
+        fallbackCode: 'BACKUP_FAILED',
+        fallbackMessage: 'Failed to create verified pre-reset backup. Reset aborted.',
       });
     }
   });
@@ -701,25 +648,27 @@ export function createSystemResetRouter(deps: SystemResetRouterDeps) {
       op.deletedCount = deletedCount;
       op.collectionsCleared = collectionsCleared;
       op.collectionsFailed = collectionsFailed;
-      op.errorDetails = execErr?.message || 'Reset execution failed.';
+      const safeExecMessage =
+        redactSensitiveErrorText(execErr?.message, 180) || 'Reset execution failed.';
+      op.errorDetails = safeExecMessage;
       op.stages.push({
         stage: 'execution_failed',
         status: 'failed',
         timestamp: failedAt,
-        detail: op.errorDetails || undefined,
+        detail: safeExecMessage,
       });
       await persistOperation(op, caller.idToken).catch(() => {});
 
       await appendAuditEvent(
         caller,
         'System Operational Data Reset Interrupted / Failed',
-        `Operation ${op.operationId} ended with status ${op.status}. Backup ID: ${op.backupId}. Error: ${op.errorDetails}`,
+        `Operation ${op.operationId} ended with status ${op.status}. Backup ID: ${op.backupId}. Error: ${safeExecMessage}`,
         'error'
       );
 
       res.status(500).json({
         success: false,
-        error: op.errorDetails,
+        error: 'System operational data reset failed during execution. Refer to your backup reference.',
         code: 'RESET_EXECUTION_FAILED',
         operationId: op.operationId,
         status: op.status,

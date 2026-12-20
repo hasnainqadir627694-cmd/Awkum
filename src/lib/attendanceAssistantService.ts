@@ -7,12 +7,14 @@
 import {
   collection,
   doc,
+  limit,
   onSnapshot,
   query,
   where,
   Unsubscribe,
 } from 'firebase/firestore';
 import { auth, db } from './firebase';
+import { isSnapshotFromCache, recordListenerStart } from './clientFirestoreMetrics';
 import {
   AttendanceActorRole,
   AttendanceAssistantTaskDoc,
@@ -503,14 +505,21 @@ export function subscribeToStudentActiveAttendanceTasks(
     }
   };
 
+  const tracker = recordListenerStart({
+    collection: 'attendanceAssistantTasks',
+    label: 'student_attendance_tasks_bounded',
+    source: 'attendanceAssistantService.subscribeToStudentActiveAttendanceTasks',
+  });
   const q = query(
     collection(db, 'attendanceAssistantTasks'),
-    where('assistantUid', '==', effectiveUid)
+    where('assistantUid', '==', effectiveUid),
+    limit(40)
   );
 
   const unsubscribe = onSnapshot(
     q,
     (snapshot) => {
+      tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
       const all: AttendanceAssistantTaskDoc[] = [];
       snapshot.forEach((docSnap) => {
         if (!docSnap.exists()) return;
@@ -530,6 +539,7 @@ export function subscribeToStudentActiveAttendanceTasks(
   return () => {
     clearTimer();
     unsubscribe();
+    tracker.recordEnd();
   };
 }
 
@@ -546,14 +556,21 @@ export function subscribeToSectionAttendanceTasks(
     return () => {};
   }
 
+  const tracker = recordListenerStart({
+    collection: 'attendanceAssistantTasks',
+    label: 'section_attendance_tasks_bounded',
+    source: 'attendanceAssistantService.subscribeToSectionAttendanceTasks',
+  });
   const q = query(
     collection(db, 'attendanceAssistantTasks'),
-    where('classId', '==', assignedClass)
+    where('classId', '==', assignedClass),
+    limit(60)
   );
 
-  return onSnapshot(
+  const unsub = onSnapshot(
     q,
     (snapshot) => {
+      tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
       const items: AttendanceAssistantTaskDoc[] = [];
       snapshot.forEach((docSnap) => {
         if (!docSnap.exists()) return;
@@ -569,6 +586,10 @@ export function subscribeToSectionAttendanceTasks(
       if (onError) onError(err);
     }
   );
+  return () => {
+    unsub();
+    tracker.recordEnd();
+  };
 }
 
 /**

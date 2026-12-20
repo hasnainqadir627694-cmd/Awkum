@@ -101,7 +101,7 @@ export const CRAccessGrantedModal: React.FC<CRAccessGrantedModalProps> = ({
                 <div className="p-1 rounded-md bg-[#EFE3D3] text-[#493222]">
                   <BellRing className="w-4 h-4" />
                 </div>
-                <span>Publish class announcements &amp; coordinate with faculty</span>
+                <span>Send class schedule alerts &amp; coordinate with faculty</span>
               </div>
             </div>
 

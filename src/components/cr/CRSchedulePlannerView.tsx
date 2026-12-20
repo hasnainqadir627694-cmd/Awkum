@@ -56,14 +56,15 @@ import {
   resolveInitialWorkingSchedule,
   getScheduleHistory,
   restoreScheduleVersion,
+  enrichScheduleEntriesWithSubjects,
   ScheduleHistoryRecord,
 } from '../../lib/scheduleService';
 import {
   getCachedSubjects,
   subscribeToCurriculumSubjects,
   getAllSubjectsFromFirestore,
-  subscribeToSubjectTeacherAssignment,
 } from '../../lib/subjectService';
+import { doesOfferingMatchStudentSection } from '../../lib/academicStructurePolicy';
 import { SubjectConfig } from '../../data/adminData';
 import { WheelTimePicker } from '../common/WheelTimePicker';
 import {
@@ -75,10 +76,8 @@ import {
   findCalendarConflictsForScheduleWindow,
   isValidIsoDateString,
 } from '../../lib/academicCalendarPolicy';
-import {
-  subscribeToAcademicCalendarEntries,
-  subscribeToAcademicCalendarSettings,
-} from '../../lib/academicCalendarService';
+import { fetchAcademicCalendarBundle } from '../../lib/academicCalendarService';
+import { subscribeHeartbeatSync } from '../../lib/heartbeatSync';
 
 interface CRSchedulePlannerViewProps {
   assignedClass: string;
@@ -110,6 +109,10 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
   const [workingSchedule, setWorkingSchedule] = useState<RecurringSchedule>({
     id: `draft_${assignedClass.toLowerCase().replace(/[^a-z0-9]/g, '_')}`,
     classId: assignedClass,
+    assignedClass,
+    sectionId: sectionId || undefined,
+    className,
+    sectionName,
     semester: 'Fall 2026',
     startDate: '2026-09-01',
     endDate: '2027-01-31',
@@ -131,6 +134,21 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     useState<AcademicCalendarSettings | null>(null);
   const [institutionalCalendarEntries, setInstitutionalCalendarEntries] =
     useState<AcademicCalendarEntry[]>([]);
+  const [isRefreshingInstitutionalCalendar, setIsRefreshingInstitutionalCalendar] =
+    useState<boolean>(false);
+
+  const loadInstitutionalCalendar = React.useCallback(async (forceRefresh = false) => {
+    if (forceRefresh) setIsRefreshingInstitutionalCalendar(true);
+    try {
+      const bundle = await fetchAcademicCalendarBundle({ forceRefresh });
+      if (bundle.success) {
+        if (bundle.settings) setInstitutionalCalendarSettings(bundle.settings);
+        setInstitutionalCalendarEntries(bundle.entries);
+      }
+    } finally {
+      if (forceRefresh) setIsRefreshingInstitutionalCalendar(false);
+    }
+  }, []);
 
   // Planner Weekday Selection (canonical lowercase matching WEEKDAYS_ORDER)
   const [selectedDay, setSelectedDay] = useState<WeekdayCode>('mon');
@@ -172,6 +190,9 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
   const [rescheduleStartTime, setRescheduleStartTime] = useState<string>('11:00 AM');
   const [rescheduleEndTime, setRescheduleEndTime] = useState<string>('12:25 PM');
   const [rescheduleRoom, setRescheduleRoom] = useState<string>('');
+  const [exceptionValidationError, setExceptionValidationError] = useState<string | null>(null);
+  const [isSavingException, setIsSavingException] = useState<boolean>(false);
+  const [deletingOverrideId, setDeletingOverrideId] = useState<string | null>(null);
 
   // UI & Feedback States
   const [isSavingDraft, setIsSavingDraft] = useState<boolean>(false);
@@ -210,10 +231,25 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
       const initialWorking = resolveInitialWorkingSchedule(draft, pub);
       if (initialWorking) {
-        setWorkingSchedule(initialWorking);
+        setWorkingSchedule({
+          ...initialWorking,
+          assignedClass: initialWorking.assignedClass || assignedClass,
+          sectionId: sectionId || initialWorking.sectionId,
+          className: className || initialWorking.className,
+          sectionName: sectionName || initialWorking.sectionName,
+        });
         if (initialWorking.semester) setValiditySemester(initialWorking.semester);
         if (initialWorking.startDate) setValidityStartDate(initialWorking.startDate);
         if (initialWorking.endDate) setValidityEndDate(initialWorking.endDate);
+      } else {
+        setWorkingSchedule((prev) => ({
+          ...prev,
+          classId: assignedClass,
+          assignedClass,
+          sectionId: sectionId || prev.sectionId,
+          className: className || prev.className,
+          sectionName: sectionName || prev.sectionName,
+        }));
       }
     });
 
@@ -226,45 +262,50 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
     // D. Real-time overrides listener
     const unsubOverrides = subscribeToScheduleOverrides(assignedClass, (ovs) => {
-      setOverrides(ovs);
+      if (!cancelled) {
+        setOverrides(ovs);
+      }
     });
 
-    // E. Real-time curriculum subjects
-    setIsLoadingSubjects(true);
+    // E. Real-time curriculum subjects (reuses shared bounded subscription scoped to sectionId when available)
     setSubjectsError(null);
-    const cached = getCachedSubjects();
+    const cleanSectionId = String(sectionId || '').trim();
+    const cached = cleanSectionId
+      ? getCachedSubjects().filter((s) =>
+          doesOfferingMatchStudentSection(s, {
+            sectionId: cleanSectionId,
+            classId,
+            assignedClass,
+          })
+        )
+      : getCachedSubjects();
     if (cached.length > 0) {
       setAvailableSubjects(cached);
       setIsLoadingSubjects(false);
+    } else {
+      setIsLoadingSubjects(true);
     }
 
-    getAllSubjectsFromFirestore()
-      .then((subs) => {
+    const unsubSubjects = subscribeToCurriculumSubjects(
+      (subs) => {
+        if (cancelled) return;
         setAvailableSubjects(subs);
         setIsLoadingSubjects(false);
-      })
-      .catch((err) => {
-        console.info('[CR Schedule Planner] Error fetching subjects:', err);
-        setSubjectsError('Failed to load registered subjects from database.');
-        setIsLoadingSubjects(false);
-      });
-
-    const unsubSubjects = subscribeToCurriculumSubjects((subs) => {
-      setAvailableSubjects(subs);
-      setIsLoadingSubjects(false);
-    });
+      },
+      cleanSectionId ? { sectionId: cleanSectionId } : undefined
+    );
 
     // F. Schedule version history
     getScheduleHistory(assignedClass).then((hist) => {
-      setHistoryRecords(hist);
+      if (!cancelled) {
+        setHistoryRecords(hist);
+      }
     });
 
-    // G. Read-only Institutional Academic Calendar context (Admin-managed semester dates & closures)
-    const unsubCalSettings = subscribeToAcademicCalendarSettings((calSettings) => {
-      if (!cancelled) setInstitutionalCalendarSettings(calSettings);
-    });
-    const unsubCalEntries = subscribeToAcademicCalendarEntries((calEntries) => {
-      if (!cancelled) setInstitutionalCalendarEntries(calEntries);
+    // G. Read-only Institutional Academic Calendar context (boot + 6-hour heartbeat)
+    void loadInstitutionalCalendar(false);
+    const unsubHeartbeat = subscribeHeartbeatSync(() => {
+      if (!cancelled) void loadInstitutionalCalendar(true);
     });
 
     return () => {
@@ -272,13 +313,39 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       unsubPublished();
       unsubOverrides();
       unsubSubjects();
-      unsubCalSettings();
-      unsubCalEntries();
+      unsubHeartbeat();
     };
-  }, [assignedClass]);
+  }, [assignedClass, classId, className, sectionId, sectionName, loadInstitutionalCalendar]);
+
+  // 1b. Live-sync faculty metadata onto saved timetable entries whenever subject assignments update
+  useEffect(() => {
+    if (availableSubjects.length === 0) return;
+    setWorkingSchedule((prev) => {
+      if (!prev.items || prev.items.length === 0) return prev;
+      const synced = enrichScheduleEntriesWithSubjects(prev.items, availableSubjects);
+      if (synced.updatedCount === 0) return prev;
+      return {
+        ...prev,
+        items: synced.items,
+      };
+    });
+  }, [availableSubjects]);
 
   // 2. Filter subjects relevant to CR's authorized section
   const authorizedSubjects = useMemo(() => {
+    const cleanSectionId = String(sectionId || '').trim();
+    if (cleanSectionId) {
+      return availableSubjects.filter(
+        (subj) =>
+          subj.isActive &&
+          doesOfferingMatchStudentSection(subj, {
+            sectionId: cleanSectionId,
+            classId,
+            assignedClass,
+          })
+      );
+    }
+
     const cleanTargetClass = assignedClass.trim().toLowerCase().replace(/\s+/g, '');
     const scoped = availableSubjects.filter((subj) => {
       if (!subj.isActive) return false;
@@ -291,9 +358,9 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       );
     });
 
-    // If section-specific filter returns empty, fallback to all active subjects so CR is not blocked
+    // If legacy class filter returns empty without sectionId, fallback to active subjects so legacy CR is not blocked
     return scoped.length > 0 ? scoped : availableSubjects.filter((s) => s.isActive);
-  }, [availableSubjects, assignedClass]);
+  }, [availableSubjects, assignedClass, sectionId, classId]);
 
   // 3. Search-filtered subjects in dropdown
   const filteredDropdownSubjects = useMemo(() => {
@@ -320,7 +387,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       return;
     }
 
-    // A. Check immediate properties on subject document
+    // Check sanitized curriculum offering metadata (live-synced from publicSubjectOfferings)
     if (matchedSubject.assignedTeacher && matchedSubject.status !== 'Unassigned') {
       setResolvedTeacher({
         name: matchedSubject.assignedTeacher,
@@ -334,23 +401,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
         status: 'unassigned',
       });
     }
-
-    // B. Real-time validation against subjectTeacherAssignments
-    const unsubAssignment = subscribeToSubjectTeacherAssignment(formSubjectId, (activeAssignment) => {
-      if (activeAssignment && activeAssignment.status === 'active') {
-        setResolvedTeacher({
-          name: activeAssignment.teacherName,
-          email: activeAssignment.teacherEmail,
-          uid: activeAssignment.teacherUid,
-          status: 'active',
-        });
-      } else if (!matchedSubject.assignedTeacher) {
-        setResolvedTeacher({ name: '', status: 'unassigned' });
-      }
-    });
-
-    return () => unsubAssignment();
-  }, [formSubjectId, availableSubjects]);
+  }, [formSubjectId, availableSubjects, sectionId, assignedClass]);
 
   // 5. Reset Class Entry Form
   const handleResetForm = () => {
@@ -468,6 +519,10 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
     const nextSchedule: RecurringSchedule = {
       ...workingSchedule,
+      assignedClass: workingSchedule.assignedClass || assignedClass,
+      sectionId: sectionId || workingSchedule.sectionId,
+      className: className || workingSchedule.className,
+      sectionName: sectionName || workingSchedule.sectionName,
       items: updatedItems,
       activeDays: extractActiveWeekdays(updatedItems),
       updatedAt: new Date().toISOString(),
@@ -497,12 +552,17 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     setDeleteError(null);
 
     const res = await deleteScheduleEntries({
-      workingDraft: workingSchedule,
+      workingDraft: {
+        ...workingSchedule,
+        assignedClass: workingSchedule.assignedClass || assignedClass,
+        sectionId: sectionId || workingSchedule.sectionId,
+      },
       entryIdsToDelete: [entryToDelete.id],
       crUser: {
         uid: crUser.uid || crUser.id,
         email: crUser.email,
         name: crUser.name,
+        role: representativeMode,
       },
       reasonLabel: `${entryToDelete.subjectCode || entryToDelete.subjectName} on ${WEEKDAY_FULL_NAMES[normalizeWeekday(entryToDelete.day)]}`,
     });
@@ -546,12 +606,17 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     const dayLabel = WEEKDAY_FULL_NAMES[normalizeWeekday(dayToClear.day)];
 
     const res = await deleteScheduleEntries({
-      workingDraft: workingSchedule,
+      workingDraft: {
+        ...workingSchedule,
+        assignedClass: workingSchedule.assignedClass || assignedClass,
+        sectionId: sectionId || workingSchedule.sectionId,
+      },
       entryIdsToDelete: targetIds,
       crUser: {
         uid: crUser.uid || crUser.id,
         email: crUser.email,
         name: crUser.name,
+        role: representativeMode,
       },
       reasonLabel: `Cleared all ${targetIds.length} classes on ${dayLabel}`,
     });
@@ -673,7 +738,19 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
   // 12. Publish Schedule to Students
   const handlePublishSchedule = async () => {
-    const validation = validateScheduleDraft(workingSchedule);
+    if (isPublishing) return;
+    const synced = enrichScheduleEntriesWithSubjects(workingSchedule.items, availableSubjects);
+    const scheduleToPublish: RecurringSchedule = {
+      ...workingSchedule,
+      assignedClass: workingSchedule.assignedClass || assignedClass,
+      sectionId: sectionId || workingSchedule.sectionId,
+      className: className || workingSchedule.className,
+      sectionName: sectionName || workingSchedule.sectionName,
+      items: synced.items,
+      activeDays: extractActiveWeekdays(synced.items),
+    };
+
+    const validation = validateScheduleDraft(scheduleToPublish);
     if (!validation.isValid) {
       showToast(validation.errors[0] || 'Please fix schedule validation errors before publishing.', 'error');
       setShowConfirmPublishModal(false);
@@ -682,16 +759,22 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
     setIsPublishing(true);
     try {
-      const res = await publishSchedule(workingSchedule, {
+      const res = await publishSchedule(scheduleToPublish, {
         uid: crUser.uid || crUser.id,
         email: crUser.email,
         name: crUser.name,
+        role: representativeMode,
       });
 
       if (!res.success) {
         throw new Error(res.error || 'Failed to publish schedule.');
       }
 
+      setWorkingSchedule((prev) => ({
+        ...scheduleToPublish,
+        publishedVersion: res.version || prev.publishedVersion,
+        status: 'published',
+      }));
       setShowConfirmPublishModal(false);
       showToast(`Weekly Schedule v${res.version || 1} published! Live for all students.`);
 
@@ -706,47 +789,76 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
   // 13. Save Single-Day Override (Cancel or Reschedule)
   const handleSaveException = async () => {
-    if (!exceptionModalItem) return;
+    if (!exceptionModalItem || isSavingException) return;
+    setExceptionValidationError(null);
+
+    if (exceptionModalItem.type === 'rescheduled') {
+      const startMins = timeStringToMinutes(rescheduleStartTime);
+      const endMins = timeStringToMinutes(rescheduleEndTime);
+      if (endMins <= startMins) {
+        setExceptionValidationError('New end time must be after start time.');
+        return;
+      }
+      if (endMins - startMins < 15) {
+        setExceptionValidationError('Rescheduled class duration must be at least 15 minutes.');
+        return;
+      }
+    }
 
     const overrideItem: ScheduleOverrideItem = {
       id: `${assignedClass.toLowerCase().replace(/[^a-z0-9]/g, '_')}_${exceptionModalItem.date}_${exceptionModalItem.entryId}`,
       classId: assignedClass,
+      sectionId: sectionId || workingSchedule.sectionId || undefined,
       date: exceptionModalItem.date,
       entryId: exceptionModalItem.entryId,
       type: exceptionModalItem.type,
       reason: exceptionReason.trim() || undefined,
       rescheduledStartTime: exceptionModalItem.type === 'rescheduled' ? rescheduleStartTime : undefined,
       rescheduledEndTime: exceptionModalItem.type === 'rescheduled' ? rescheduleEndTime : undefined,
-      rescheduledRoom: exceptionModalItem.type === 'rescheduled' && rescheduleRoom ? rescheduleRoom : undefined,
+      rescheduledRoom: exceptionModalItem.type === 'rescheduled' && rescheduleRoom.trim() ? rescheduleRoom.trim() : undefined,
       createdAt: new Date().toISOString(),
       createdBy: {
         uid: crUser.uid || crUser.id,
         email: crUser.email,
         name: crUser.name,
+        role: representativeMode,
       },
     };
 
-    const res = await saveScheduleOverride(overrideItem);
-    if (res.success) {
-      showToast(
-        exceptionModalItem.type === 'cancelled'
-          ? `Class cancelled for ${exceptionModalItem.date} only.`
-          : `Class rescheduled for ${exceptionModalItem.date} only.`
-      );
-      setExceptionModalItem(null);
-      setExceptionReason('');
-    } else {
-      showToast(res.error || 'Failed to save date exception.', 'error');
+    setIsSavingException(true);
+    try {
+      const res = await saveScheduleOverride(overrideItem);
+      if (res.success) {
+        showToast(
+          exceptionModalItem.type === 'cancelled'
+            ? `Class cancelled for ${exceptionModalItem.date} only.`
+            : `Class rescheduled for ${exceptionModalItem.date} only.`
+        );
+        setExceptionModalItem(null);
+        setExceptionReason('');
+        setExceptionValidationError(null);
+      } else {
+        setExceptionValidationError(res.error || 'Failed to save date exception.');
+        showToast(res.error || 'Failed to save date exception.', 'error');
+      }
+    } finally {
+      setIsSavingException(false);
     }
   };
 
   // 14. Delete Exception
   const handleDeleteException = async (overrideId: string) => {
-    const res = await deleteScheduleOverride(overrideId, crUser.email);
-    if (res.success) {
-      showToast('Exception removed. Recurring schedule restored for that date.');
-    } else {
-      showToast(res.error || 'Failed to delete exception.', 'error');
+    if (deletingOverrideId) return;
+    setDeletingOverrideId(overrideId);
+    try {
+      const res = await deleteScheduleOverride(overrideId, crUser.email, assignedClass);
+      if (res.success) {
+        showToast('Exception removed. Recurring schedule restored for that date.');
+      } else {
+        showToast(res.error || 'Failed to delete exception.', 'error');
+      }
+    } finally {
+      setDeletingOverrideId(null);
     }
   };
 
@@ -755,29 +867,56 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     if (!versionToRestore || isRestoringVersion) return;
 
     setIsRestoringVersion(true);
-    const record = versionToRestore;
+    const enrichedRestore = enrichScheduleEntriesWithSubjects(
+      (versionToRestore.items || []).map((it) => ({
+        ...it,
+        day: normalizeWeekday(it.day),
+      })),
+      availableSubjects
+    );
+    const record: ScheduleHistoryRecord = {
+      ...versionToRestore,
+      assignedClass: versionToRestore.assignedClass || assignedClass,
+      sectionId: sectionId || versionToRestore.sectionId || workingSchedule.sectionId,
+      items: enrichedRestore.items,
+    };
+
     const res = await restoreScheduleVersion(assignedClass, record, {
       uid: crUser.uid || crUser.id,
       email: crUser.email,
       name: crUser.name,
+      role: representativeMode,
     });
     setIsRestoringVersion(false);
 
     if (res.success) {
-      const restoredItems = (record.items || []).map((it) => ({
-        ...it,
-        day: normalizeWeekday(it.day),
-      }));
+      const nextSemester = record.semester || workingSchedule.semester || 'Fall 2026';
+      const nextStartDate = record.startDate || workingSchedule.startDate;
+      const nextEndDate = record.endDate || workingSchedule.endDate;
+      const nextActiveDays = extractActiveWeekdays(record.items);
+
       setWorkingSchedule((prev) => ({
         ...prev,
-        startDate: record.startDate || prev.startDate,
-        endDate: record.endDate || prev.endDate,
-        items: restoredItems,
-        activeDays: extractActiveWeekdays(restoredItems),
+        assignedClass: record.assignedClass || assignedClass,
+        sectionId: record.sectionId || prev.sectionId,
+        semester: nextSemester,
+        startDate: nextStartDate,
+        endDate: nextEndDate,
+        publishedVersion: res.version || record.version,
+        status: 'published',
+        items: record.items,
+        activeDays: nextActiveDays,
         updatedAt: new Date().toISOString(),
       }));
+      if (nextSemester) setValiditySemester(nextSemester);
+      if (nextStartDate) setValidityStartDate(nextStartDate);
+      if (nextEndDate) setValidityEndDate(nextEndDate);
+
       setVersionToRestore(null);
       showToast(`Schedule Version ${record.version} restored and published!`);
+      getPublishedSchedule(assignedClass).then((pub) => {
+        if (pub) setPublishedSchedule(pub);
+      });
       getScheduleHistory(assignedClass).then((hist) => setHistoryRecords(hist));
       setViewMode('planner');
     } else {
@@ -811,6 +950,8 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
             it.startTime,
             it.endTime,
             it.subjectId,
+            it.teacherUid || '',
+            it.teacherName || '',
             it.room || '',
             it.notes || '',
           ].join('|')
@@ -938,7 +1079,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     : [];
 
   return (
-    <div className="space-y-5 pb-24 max-w-4xl mx-auto">
+    <div className="space-y-5 pb-24 md:pb-6 w-full">
       {/* Toast Notification */}
       {toastMessage && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-[#493222] text-[#FFF9F1] px-4 py-2.5 rounded-full text-xs font-semibold shadow-lg flex items-center gap-2 animate-in fade-in slide-in-from-top-2">
@@ -1130,14 +1271,27 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                     <ShieldCheck className="w-3.5 h-3.5 text-[#493222]" />
                     <span>Institutional Academic Calendar (Read-Only · Admin Managed)</span>
                   </span>
-                  {institutionalCalendarSettings?.semesterStartDate &&
-                    institutionalCalendarSettings?.semesterEndDate && (
-                      <span className="text-[11px] font-semibold text-[#6B5442] tabular-nums">
-                        {institutionalCalendarSettings.activeAcademicSession || 'Active Semester'}:{' '}
-                        {institutionalCalendarSettings.semesterStartDate} to{' '}
-                        {institutionalCalendarSettings.semesterEndDate}
-                      </span>
-                    )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {institutionalCalendarSettings?.semesterStartDate &&
+                      institutionalCalendarSettings?.semesterEndDate && (
+                        <span className="text-[11px] font-semibold text-[#6B5442] tabular-nums">
+                          {institutionalCalendarSettings.activeAcademicSession || 'Active Semester'}:{' '}
+                          {institutionalCalendarSettings.semesterStartDate} to{' '}
+                          {institutionalCalendarSettings.semesterEndDate}
+                        </span>
+                      )}
+                    <button
+                      type="button"
+                      onClick={() => void loadInstitutionalCalendar(true)}
+                      disabled={isRefreshingInstitutionalCalendar}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E6D8C7] bg-[#FFF9F1] hover:bg-[#EFE3D3] disabled:opacity-50 text-[11px] font-bold text-[#493222] cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${isRefreshingInstitutionalCalendar ? 'animate-spin' : ''}`}
+                      />
+                      <span>{isRefreshingInstitutionalCalendar ? 'Refreshing...' : 'Refresh'}</span>
+                    </button>
+                  </div>
                 </div>
 
                 {upcomingCalendarConflicts.length > 0 && (
@@ -1333,7 +1487,22 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                         <span>{subjectsError}</span>
                         <button
                           type="button"
-                          onClick={() => getAllSubjectsFromFirestore().then((s) => setAvailableSubjects(s))}
+                          onClick={() =>
+                            getAllSubjectsFromFirestore().then((s) => {
+                              const cleanSectionId = String(sectionId || '').trim();
+                              setAvailableSubjects(
+                                cleanSectionId
+                                  ? s.filter((item) =>
+                                      doesOfferingMatchStudentSection(item, {
+                                        sectionId: cleanSectionId,
+                                        classId,
+                                        assignedClass,
+                                      })
+                                    )
+                                  : s
+                              );
+                            })
+                          }
                           className="font-bold underline cursor-pointer"
                         >
                           Retry
@@ -1787,39 +1956,47 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                       {occ.override ? (
                         <button
                           type="button"
+                          disabled={deletingOverrideId === occ.override.id}
                           onClick={() => handleDeleteException(occ.override!.id)}
-                          className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-[#38271C] text-xs font-semibold rounded-xl cursor-pointer"
+                          className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-[#38271C] text-xs font-semibold rounded-xl cursor-pointer disabled:opacity-50"
                         >
-                          Restore Regular
+                          {deletingOverrideId === occ.override.id ? 'Restoring...' : 'Restore Regular'}
                         </button>
                       ) : (
                         <>
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              setExceptionReason('');
+                              setExceptionValidationError(null);
                               setExceptionModalItem({
                                 entryId: occ.entryId,
                                 subjectName: occ.subjectName,
                                 time: `${occ.startTime} – ${occ.endTime}`,
                                 date: exceptionDate,
                                 type: 'cancelled',
-                              })
-                            }
+                              });
+                            }}
                             className="px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold rounded-xl border border-red-200 cursor-pointer"
                           >
                             Cancel Today
                           </button>
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              setRescheduleStartTime(occ.startTime || '11:00 AM');
+                              setRescheduleEndTime(occ.endTime || '12:25 PM');
+                              setRescheduleRoom(occ.room || '');
+                              setExceptionReason('');
+                              setExceptionValidationError(null);
                               setExceptionModalItem({
                                 entryId: occ.entryId,
                                 subjectName: occ.subjectName,
                                 time: `${occ.startTime} – ${occ.endTime}`,
                                 date: exceptionDate,
                                 type: 'rescheduled',
-                              })
-                            }
+                              });
+                            }}
                             className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-semibold rounded-xl border border-amber-200 cursor-pointer"
                           >
                             Reschedule Today
@@ -2333,25 +2510,25 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
             {exceptionModalItem.type === 'rescheduled' && (
               <div className="space-y-3">
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-bold text-[#493222] mb-1">New Start Time</label>
-                    <input
-                      type="text"
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="bg-[#F8F0E5] p-2.5 rounded-2xl border border-[#E6D8C7]">
+                    <WheelTimePicker
+                      label="New Start Time"
                       value={rescheduleStartTime}
-                      onChange={(e) => setRescheduleStartTime(e.target.value)}
-                      placeholder="11:00 AM"
-                      className="w-full px-3 py-1.5 bg-white border border-[#E6D8C7] rounded-xl text-xs outline-none"
+                      onChange={(t) => {
+                        setRescheduleStartTime(t);
+                        setExceptionValidationError(null);
+                      }}
                     />
                   </div>
-                  <div>
-                    <label className="block text-[11px] font-bold text-[#493222] mb-1">New End Time</label>
-                    <input
-                      type="text"
+                  <div className="bg-[#F8F0E5] p-2.5 rounded-2xl border border-[#E6D8C7]">
+                    <WheelTimePicker
+                      label="New End Time"
                       value={rescheduleEndTime}
-                      onChange={(e) => setRescheduleEndTime(e.target.value)}
-                      placeholder="12:25 PM"
-                      className="w-full px-3 py-1.5 bg-white border border-[#E6D8C7] rounded-xl text-xs outline-none"
+                      onChange={(t) => {
+                        setRescheduleEndTime(t);
+                        setExceptionValidationError(null);
+                      }}
                     />
                   </div>
                 </div>
@@ -2380,22 +2557,34 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
               />
             </div>
 
+            {exceptionValidationError && (
+              <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                <span>{exceptionValidationError}</span>
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E6D8C7]">
               <button
                 type="button"
-                onClick={() => setExceptionModalItem(null)}
-                className="px-3.5 py-1.5 text-xs font-semibold text-[#806A56] cursor-pointer"
+                disabled={isSavingException}
+                onClick={() => {
+                  setExceptionModalItem(null);
+                  setExceptionValidationError(null);
+                }}
+                className="px-3.5 py-1.5 text-xs font-semibold text-[#806A56] cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isSavingException}
                 onClick={handleSaveException}
-                className={`px-4 py-2 text-xs font-bold rounded-xl text-white cursor-pointer ${
+                className={`px-4 py-2 text-xs font-bold rounded-xl text-white cursor-pointer disabled:opacity-50 ${
                   exceptionModalItem.type === 'cancelled' ? 'bg-red-600 hover:bg-red-700' : 'bg-[#493222] hover:bg-[#341F12]'
                 }`}
               >
-                Save Single-Day Exception
+                {isSavingException ? 'Saving...' : 'Save Single-Day Exception'}
               </button>
             </div>
           </div>

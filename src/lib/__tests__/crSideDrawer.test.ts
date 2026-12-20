@@ -14,7 +14,7 @@ function readSource(relPath: string): string {
   return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
 }
 
-test('CRSideDrawer covers all ten CRTabType views cleanly with zero duplicates', () => {
+test('CRSideDrawer covers all ten CRTabType views cleanly with zero duplicates and omits Coordination Hub', () => {
   const combined = [
     ...CR_DRAWER_OPERATIONS_TABS,
     ...CR_DRAWER_REPORTS_TABS,
@@ -26,8 +26,8 @@ test('CRSideDrawer covers all ten CRTabType views cleanly with zero duplicates',
   assert.deepEqual(
     [...unique].sort(),
     [
+      'about-developer',
       'attendance',
-      'coordination',
       'dashboard',
       'history',
       'monthly',
@@ -39,10 +39,10 @@ test('CRSideDrawer covers all ten CRTabType views cleanly with zero duplicates',
     ]
   );
 
-  // Confirm weekly/monthly reports and coordination hub live in Reports & Communication
+  // Confirm weekly/monthly reports live in Reports & Communication and Coordination Hub is removed
   assert.ok(CR_DRAWER_REPORTS_TABS.includes('weekly'));
   assert.ok(CR_DRAWER_REPORTS_TABS.includes('monthly'));
-  assert.ok(CR_DRAWER_REPORTS_TABS.includes('coordination'));
+  assert.equal((CR_DRAWER_REPORTS_TABS as readonly string[]).includes('coordination'), false);
 });
 
 test('CRSideDrawer implements Student-style rich profile drawer, accessibility, and dual-experience switcher', () => {
@@ -65,10 +65,11 @@ test('CRSideDrawer implements Student-style rich profile drawer, accessibility, 
   assert.match(drawerSrc, /Abdul Wali Khan University Mardan/);
   assert.match(drawerSrc, /Garden Campus · \{repShort\} Workspace/);
 
-  // Required user-selected shortcuts
+  // Required user-selected shortcuts & complete Coordination Hub removal
   assert.match(drawerSrc, /Weekly Attendance Report/);
   assert.match(drawerSrc, /Monthly Attendance Report/);
-  assert.match(drawerSrc, /Coordination Hub & Notices/);
+  assert.equal(drawerSrc.includes('Coordination Hub'), false);
+  assert.equal(readSource('src/components/cr/CRDashboardView.tsx').includes('Coordination Hub'), false);
   assert.match(drawerSrc, /Switch to Student Portal/);
   assert.match(drawerSrc, /onReturnToStudentPortal\(\)/);
 

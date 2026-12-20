@@ -1,7 +1,13 @@
-import React, { useState, useEffect } from 'react';
-import { Search, MoreVertical, FileText } from 'lucide-react';
-import { db } from '../../lib/firebase';
-import { collection, onSnapshot, query, orderBy } from 'firebase/firestore';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Search, MoreVertical, FileText, RefreshCw } from 'lucide-react';
+import { auth, db } from '../../lib/firebase';
+import { collection, getDocs, onSnapshot, query, orderBy, limit } from 'firebase/firestore';
+import {
+  createSharedSubscription,
+  invalidateSharedChannels,
+  waitForFirebaseAuthReady,
+} from '../../lib/firestoreSharedCache';
+import { isSnapshotFromCache, recordListenerStart, recordOneShotRead } from '../../lib/clientFirestoreMetrics';
 import { subscribeToCurriculumSubjects } from '../../lib/subjectService';
 import { subscribeToClasses } from '../../lib/classService';
 import { SubjectConfig, ClassSection } from '../../data/adminData';
@@ -25,6 +31,8 @@ export const AssignmentsOverviewView: React.FC = () => {
   const [subjects, setSubjects] = useState<SubjectConfig[]>([]);
   const [classes, setClasses] = useState<ClassSection[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [lastUpdatedLabel, setLastUpdatedLabel] = useState<string | null>(null);
 
   const [subjectFilter, setSubjectFilter] = useState('All');
   const [classFilter, setClassFilter] = useState('All');
@@ -46,7 +54,41 @@ export const AssignmentsOverviewView: React.FC = () => {
     return () => unsub();
   }, []);
 
-  // 3. Subscribe to real-time assignments from Firestore
+  const fetchAssignmentsLatest100 = useCallback(async (isManual = false): Promise<AssignmentRecord[]> => {
+    if (!db) return [];
+    await waitForFirebaseAuthReady(auth);
+    const startedAt = Date.now();
+    const qAsg = query(collection(db, 'assignments'), orderBy('createdAt', 'desc'), limit(100));
+    const snap = await getDocs(qAsg);
+    recordOneShotRead({
+      collection: 'assignments',
+      label: 'admin_assignments_latest_100',
+      source: 'AssignmentsOverviewView',
+      operation: 'getDocs',
+      docCount: snap.size,
+      fromCache: isSnapshotFromCache(snap),
+      durationMs: Date.now() - startedAt,
+      fetchMode: isManual ? 'manual' : 'initial',
+    });
+    const list: AssignmentRecord[] = [];
+    snap.forEach((docSnap) => {
+      const data = docSnap.data();
+      list.push({
+        id: docSnap.id,
+        title: data.title || 'Untitled Assignment',
+        subjectName: data.subjectName || data.subject || 'General',
+        targetClass: data.targetClass || data.class || 'All Classes',
+        dueDate: data.dueDate || data.deadline || 'No due date',
+        totalSubmissions: Number(data.totalSubmissions) || 0,
+        totalStudents: Number(data.totalStudents) || 0,
+        status: data.status || 'Active',
+        teacherName: data.teacherName || data.createdByName || 'Faculty Instructor',
+      });
+    });
+    return list;
+  }, []);
+
+  // 3. Cached TTL fetch (10 min, zero persistent listener) with instant manual refresh
   useEffect(() => {
     if (!db) {
       setAssignments([]);
@@ -54,39 +96,87 @@ export const AssignmentsOverviewView: React.FC = () => {
       return;
     }
 
-    try {
-      const q = query(collection(db, 'assignments'), orderBy('createdAt', 'desc'));
-      const unsub = onSnapshot(
-        q,
-        (snapshot) => {
-          const list: AssignmentRecord[] = [];
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data();
-            list.push({
-              id: docSnap.id,
-              title: data.title || 'Untitled Assignment',
-              subjectName: data.subjectName || data.subject || 'General',
-              targetClass: data.targetClass || data.class || 'All Classes',
-              dueDate: data.dueDate || data.deadline || 'No due date',
-              totalSubmissions: Number(data.totalSubmissions) || 0,
-              totalStudents: Number(data.totalStudents) || 0,
-              status: data.status || 'Active',
-              teacherName: data.teacherName || data.createdByName || 'Faculty Instructor',
-            });
-          });
-          setAssignments(list);
+    const unsub = createSharedSubscription<AssignmentRecord[]>(
+      'admin:assignments:latest100',
+      (emit) => {
+        const tracker = recordListenerStart({
+          collection: 'assignments',
+          label: 'admin_assignments_latest_100',
+          source: 'AssignmentsOverviewView',
+        });
+        try {
+          const q = query(collection(db, 'assignments'), orderBy('createdAt', 'desc'), limit(100));
+          const innerUnsub = onSnapshot(
+            q,
+            (snapshot) => {
+              tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+              const list: AssignmentRecord[] = [];
+              snapshot.forEach((docSnap) => {
+                const data = docSnap.data();
+                list.push({
+                  id: docSnap.id,
+                  title: data.title || 'Untitled Assignment',
+                  subjectName: data.subjectName || data.subject || 'General',
+                  targetClass: data.targetClass || data.class || 'All Classes',
+                  dueDate: data.dueDate || data.deadline || 'No due date',
+                  totalSubmissions: Number(data.totalSubmissions) || 0,
+                  totalStudents: Number(data.totalStudents) || 0,
+                  status: data.status || 'Active',
+                  teacherName: data.teacherName || data.createdByName || 'Faculty Instructor',
+                });
+              });
+              emit(list);
+            },
+            (error) => {
+              console.info('[Assignments Overview] Listener notice:', error.message);
+              setIsLoading(false);
+            }
+          );
+          return () => {
+            innerUnsub();
+            tracker.recordEnd();
+          };
+        } catch {
+          tracker.recordEnd();
           setIsLoading(false);
-        },
-        (error) => {
-          console.info('[Assignments Overview] Listener notice:', error.message);
-          setIsLoading(false);
+          return () => {};
         }
+      },
+      (list) => {
+        setAssignments(list);
+        setIsLoading(false);
+        setLastUpdatedLabel(
+          new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        );
+      },
+      {
+        mode: 'cached_ttl',
+        fetchOnceTtlMs: 10 * 60 * 1000,
+        fetchOnce: () => fetchAssignmentsLatest100(false),
+        metrics: {
+          collection: 'assignments',
+          label: 'admin_assignments_latest_100',
+          source: 'AssignmentsOverviewView',
+        },
+      }
+    );
+    return () => unsub();
+  }, [fetchAssignmentsLatest100]);
+
+  const handleManualRefresh = async () => {
+    if (isRefreshing || !db) return;
+    setIsRefreshing(true);
+    try {
+      invalidateSharedChannels('admin:assignments:latest100');
+      const fresh = await fetchAssignmentsLatest100(true);
+      setAssignments(fresh);
+      setLastUpdatedLabel(
+        new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       );
-      return () => unsub();
-    } catch {
-      setIsLoading(false);
+    } finally {
+      setIsRefreshing(false);
     }
-  }, []);
+  };
 
   const filtered = assignments.filter((asg) => {
     const subj = asg.subjectName || asg.subject || '';
@@ -101,11 +191,31 @@ export const AssignmentsOverviewView: React.FC = () => {
   return (
     <div className="space-y-5">
       {/* 1. Header */}
-      <div>
-        <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Assignments Overview</h1>
-        <p className="text-xs text-[#806A56] mt-0.5">
-          Monitor assignments and submission rates across all academic subjects and sections
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Assignments Overview</h1>
+          <p className="text-xs text-[#806A56] mt-0.5">
+            Monitor assignments and submission rates across all academic subjects and sections
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          {lastUpdatedLabel && (
+            <span className="text-[11px] font-medium text-[#806A56]">
+              Synced {lastUpdatedLabel}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleManualRefresh()}
+            disabled={isRefreshing || isLoading}
+            className="min-h-[34px] px-3 py-1.5 bg-[#FFF9F1] hover:bg-[#EFE3D3] border border-[#E6D8C7] rounded-xl text-xs font-bold text-[#493222] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            title="Refresh latest assignments"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+            <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+          </button>
+        </div>
       </div>
 
       {/* 2. Filters & Search */}

@@ -56,8 +56,14 @@ export const DangerZoneResetView: React.FC<DangerZoneResetViewProps> = ({
   viewer,
   onReturnToDashboard,
 }) => {
-  // Gate 1: Inspection & Backend Authorization
-  const [isInspecting, setIsInspecting] = useState<boolean>(true);
+  // Gate 0: Immediate Entry Gate — Master Admin password verification required on entry
+  const [isEntryUnlocked, setIsEntryUnlocked] = useState<boolean>(false);
+  const [entryPassword, setEntryPassword] = useState<string>('');
+  const [isVerifyingEntry, setIsVerifyingEntry] = useState<boolean>(false);
+  const [entryError, setEntryError] = useState<string | null>(null);
+
+  // Gate 1: Inspection & Backend Authorization (loaded only after entry is verified)
+  const [isInspecting, setIsInspecting] = useState<boolean>(false);
   const [inspection, setInspection] = useState<SystemResetInspectionResponse | null>(null);
   const [authDeniedError, setAuthDeniedError] = useState<string | null>(null);
 
@@ -86,6 +92,8 @@ export const DangerZoneResetView: React.FC<DangerZoneResetViewProps> = ({
   const executionLockRef = useRef<boolean>(false);
   const cancelWarningBtnRef = useRef<HTMLButtonElement | null>(null);
 
+  const authCapabilities = getAdminReauthCapabilities();
+
   const loadInspection = async () => {
     setIsInspecting(true);
     setAuthDeniedError(null);
@@ -102,9 +110,47 @@ export const DangerZoneResetView: React.FC<DangerZoneResetViewProps> = ({
     }
   };
 
-  useEffect(() => {
-    loadInspection();
-  }, []);
+  const handleEntryPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isVerifyingEntry) return;
+
+    setIsVerifyingEntry(true);
+    setEntryError(null);
+    const passwordSnapshot = entryPassword;
+    setEntryPassword('');
+
+    try {
+      await reauthenticateMasterAdminWithPassword(passwordSnapshot);
+      setIsEntryUnlocked(true);
+      await loadInspection();
+    } catch (err: any) {
+      setEntryError(
+        err?.message || 'Master Admin password verification failed. Access to Danger Zone denied.'
+      );
+    } finally {
+      setIsVerifyingEntry(false);
+    }
+  };
+
+  const handleEntryGoogleSubmit = async () => {
+    if (isVerifyingEntry) return;
+
+    setIsVerifyingEntry(true);
+    setEntryError(null);
+    setEntryPassword('');
+
+    try {
+      await reauthenticateMasterAdminWithGoogle();
+      setIsEntryUnlocked(true);
+      await loadInspection();
+    } catch (err: any) {
+      setEntryError(
+        err?.message || 'Google account verification failed. Access to Danger Zone denied.'
+      );
+    } finally {
+      setIsVerifyingEntry(false);
+    }
+  };
 
   // Ensure "Cancel Reset" holds default keyboard focus in Confirmation 2
   useEffect(() => {
@@ -127,8 +173,6 @@ export const DangerZoneResetView: React.FC<DangerZoneResetViewProps> = ({
     selectedScopes.includes(s.id)
   );
   const totalSelectedDocs = selectedScopeDetails.reduce((sum, s) => sum + s.totalDocuments, 0);
-
-  const authCapabilities = getAdminReauthCapabilities();
 
   const closeAndClearReauthModal = () => {
     if (isReauthenticating) return;
@@ -297,6 +341,164 @@ export const DangerZoneResetView: React.FC<DangerZoneResetViewProps> = ({
       executionLockRef.current = false;
     }
   };
+
+  // Immediate Security Entry Gate — Master Admin password required before viewing scopes or controls
+  if (!isEntryUnlocked) {
+    return (
+      <div className="max-w-2xl mx-auto space-y-6 py-4">
+        {/* Top Action Bar */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={onReturnToDashboard}
+            className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#FFF9F1] hover:bg-[#EFE3D3] border border-[#D8C7B4] text-[#493222] text-xs font-bold rounded-xl transition-colors cursor-pointer self-start"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Cancel / Return to Dashboard</span>
+          </button>
+          <div className="flex items-center gap-2 text-[11px] font-semibold text-[#806A56]">
+            <Lock className="w-3.5 h-3.5 text-[#C84B31]" />
+            <span>Entry Protected · Master Admin Verification Required</span>
+          </div>
+        </div>
+
+        {/* Security Lockout Card */}
+        <div className="bg-[#FFF9F1] border-2 border-[#C84B31]/40 rounded-3xl p-6 sm:p-8 shadow-sm space-y-5">
+          <div className="flex items-start gap-4">
+            <div className="w-12 h-12 rounded-2xl bg-[#FDE8E4] border border-[#C84B31]/30 text-[#C84B31] flex items-center justify-center shrink-0">
+              <ShieldAlert className="w-6 h-6" />
+            </div>
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="px-2.5 py-0.5 bg-[#C84B31] text-white text-[10px] font-extrabold tracking-widest uppercase rounded-md">
+                  DANGER ZONE
+                </span>
+                <span className="text-[11px] font-mono text-[#806A56]">
+                  Authorized Admin: {viewer.email}
+                </span>
+              </div>
+              <h1 className="text-xl sm:text-2xl font-bold text-[#38271C] tracking-tight">
+                System Data Reset
+              </h1>
+              <p className="text-xs sm:text-sm text-[#9B2C1B] font-medium leading-relaxed">
+                This operation can permanently remove application data and academic records. Proceed
+                only if you fully understand the consequences.
+              </p>
+            </div>
+          </div>
+
+          <div className="p-4 bg-white border border-[#E6D8C7] rounded-2xl space-y-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-[#38271C]">
+              <Lock className="w-4 h-4 text-[#C84B31]" />
+              <span>Gate 0: Immediate Master Admin Authentication Required</span>
+            </div>
+            <p className="text-xs text-[#806A56] leading-relaxed">
+              To safeguard university data against accidental resets or unauthorized access, the
+              Danger Zone requires immediate Master Admin verification upon entry. No scopes, reset
+              options, or records can be viewed or wiped without entering your password.
+            </p>
+          </div>
+
+          {entryError && (
+            <div className="p-3.5 bg-[#FDE8E4] border border-[#C84B31]/40 rounded-2xl text-xs text-[#9B2C1B] flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{entryError}</span>
+            </div>
+          )}
+
+          {authCapabilities.supportsPassword ? (
+            <form onSubmit={handleEntryPasswordSubmit} className="space-y-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="danger-zone-entry-password"
+                  className="block text-xs font-bold text-[#38271C]"
+                >
+                  Master Admin Password
+                </label>
+                <input
+                  id="danger-zone-entry-password"
+                  type="password"
+                  value={entryPassword}
+                  onChange={(e) => setEntryPassword(e.target.value)}
+                  autoComplete="current-password"
+                  required
+                  disabled={isVerifyingEntry}
+                  placeholder="Enter your current Master Admin password"
+                  className="w-full px-3.5 py-2.5 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] focus:outline-none focus:ring-2 focus:ring-[#C84B31]"
+                />
+                <p className="text-[10px] text-[#806A56]">
+                  Verified directly with Firebase Authentication. Never stored or sent to Firestore.
+                </p>
+              </div>
+
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={onReturnToDashboard}
+                  disabled={isVerifyingEntry}
+                  className="px-4 py-2.5 bg-white hover:bg-[#EFE3D3] border border-[#D8C7B4] text-xs font-bold text-[#493222] rounded-xl cursor-pointer disabled:opacity-50"
+                >
+                  Cancel / Return to Dashboard
+                </button>
+                <button
+                  type="submit"
+                  disabled={isVerifyingEntry || !entryPassword.trim()}
+                  className="px-5 py-2.5 bg-[#C84B31] hover:bg-[#A63A24] disabled:opacity-40 text-xs font-bold text-white rounded-xl cursor-pointer flex items-center justify-center gap-2 shadow-xs transition-colors"
+                >
+                  {isVerifyingEntry ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      <span>Verifying Credentials...</span>
+                    </>
+                  ) : (
+                    <>
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>Verify &amp; Enter Danger Zone</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          ) : authCapabilities.supportsGoogle ? (
+            <div className="space-y-4">
+              <p className="text-xs text-[#806A56]">
+                Your Master Admin account authenticates via Google. Re-verify your identity to enter
+                the Danger Zone.
+              </p>
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={onReturnToDashboard}
+                  disabled={isVerifyingEntry}
+                  className="px-4 py-2.5 bg-white hover:bg-[#EFE3D3] border border-[#D8C7B4] text-xs font-bold text-[#493222] rounded-xl cursor-pointer disabled:opacity-50"
+                >
+                  Cancel / Return to Dashboard
+                </button>
+                <button
+                  type="button"
+                  onClick={handleEntryGoogleSubmit}
+                  disabled={isVerifyingEntry}
+                  className="px-5 py-2.5 bg-[#C84B31] hover:bg-[#A63A24] disabled:opacity-40 text-xs font-bold text-white rounded-xl cursor-pointer flex items-center justify-center gap-2 shadow-xs transition-colors"
+                >
+                  {isVerifyingEntry ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      <span>Verifying Google Account...</span>
+                    </>
+                  ) : (
+                    <>
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>Verify with Google &amp; Enter</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-5xl mx-auto space-y-6">

@@ -22,14 +22,14 @@ import type {
   TeacherInvitationDbAdapter,
 } from './teacherInvitationHandler';
 import { isMasterAdminEmailPolicy } from '../lib/systemResetPolicy';
+import { evaluateMasterAdminAuthorization, sendSanitizedApiError } from './masterAdminAuth';
 import type { PwaNotificationCategory } from '../lib/pwaNotificationService';
 import {
   normalizeStudentGender,
-  type AnnouncementGenderTarget,
+  type BroadcastGenderTarget,
   type PwaNotificationPreferences,
 } from '../data/adminData';
 import {
-  authorizeAndResolveAnnouncementRecipients,
   resolveAuthoritativeSystemEventRecipients,
   resolveSubscribedDevicesForUids,
   type ResolvedPushDevice,
@@ -291,7 +291,6 @@ function cleanStr(val: unknown): string {
 function normalizePrefs(raw: any): PwaNotificationPreferences {
   return {
     enabled: raw?.enabled !== undefined ? Boolean(raw.enabled) : true,
-    announcements: raw?.announcements !== undefined ? Boolean(raw.announcements) : true,
     cancellations: raw?.cancellations !== undefined ? Boolean(raw.cancellations) : true,
     assignments: raw?.assignments !== undefined ? Boolean(raw.assignments) : true,
     marks: raw?.marks !== undefined ? Boolean(raw.marks) : true,
@@ -378,16 +377,11 @@ export async function validateStaffBroadcastScope(
   }
 
   const roles = normalizeRoleList(userDoc?.role, userDoc?.roles);
-  let isAdmin =
-    isMasterAdminEmailPolicy(caller.email) ||
-    roles.includes('admin') ||
-    roles.includes('master_admin');
-  if (!isAdmin) {
-    const adminDoc = await db.getDoc('admins', caller.uid, caller.idToken).catch(() => null);
-    if (adminDoc && cleanStr(adminDoc.status || 'active').toLowerCase() === 'active') {
-      isAdmin = true;
-    }
-  }
+  const adminVerdict = await evaluateMasterAdminAuthorization({
+    caller,
+    getDoc: (collection, docId, token) => db.getDoc(collection, docId, token),
+  });
+  const isAdmin = adminVerdict.allowed;
 
   const teacherStatus = cleanStr(userDoc?.teacherStatus).toLowerCase();
   const isTeacher =
@@ -456,13 +450,32 @@ export async function validateStaffBroadcastScope(
   if (isTeacher) {
     const allowedSectionIds = new Set<string>();
     const allowedClassIds = new Set<string>();
+    const allowedWholeClassIds = new Set<string>();
     const allowedClassLabels = new Set<string>();
     const allowedSubjectIds = new Set<string>();
 
     const callerEmail = cleanStr(caller.email || userDoc?.email).toLowerCase();
     const [assignments, subjects] = await Promise.all([
-      db.listDocs('subjectTeacherAssignments', caller.idToken, 400).catch(() => []),
-      db.listDocs('subjects', caller.idToken, 400).catch(() => []),
+      typeof db.queryDocs === 'function'
+        ? db
+            .queryDocs(
+              'subjectTeacherAssignments',
+              [{ field: 'teacherUid', op: 'EQUAL', value: caller.uid }],
+              caller.idToken,
+              400
+            )
+            .catch(() => [])
+        : db.listDocs('subjectTeacherAssignments', caller.idToken, 400).catch(() => []),
+      typeof db.queryDocs === 'function'
+        ? db
+            .queryDocs(
+              'subjects',
+              [{ field: 'teacherUid', op: 'EQUAL', value: caller.uid }],
+              caller.idToken,
+              400
+            )
+            .catch(() => [])
+        : db.listDocs('subjects', caller.idToken, 400).catch(() => []),
     ]);
 
     for (const a of assignments) {
@@ -472,8 +485,13 @@ export async function validateStaffBroadcastScope(
         cleanStr(d.teacherUid) === caller.uid ||
         (callerEmail && cleanStr(d.teacherEmail).toLowerCase() === callerEmail);
       if (!matchesTeacher) continue;
-      if (cleanStr(d.sectionId)) allowedSectionIds.add(cleanStr(d.sectionId).toLowerCase());
-      if (cleanStr(d.classId)) allowedClassIds.add(cleanStr(d.classId).toLowerCase());
+      const sec = cleanStr(d.sectionId).toLowerCase();
+      const cls = cleanStr(d.classId).toLowerCase();
+      if (sec) allowedSectionIds.add(sec);
+      if (cls) {
+        allowedClassIds.add(cls);
+        if (!sec) allowedWholeClassIds.add(cls);
+      }
       if (cleanStr(d.assignedClass)) allowedClassLabels.add(normalizeSectionLabel(d.assignedClass));
       if (cleanStr(d.subjectId)) allowedSubjectIds.add(cleanStr(d.subjectId).toLowerCase());
     }
@@ -489,8 +507,13 @@ export async function validateStaffBroadcastScope(
             cleanStr(d.assignedTeacherEmail).toLowerCase() === callerEmail));
       if (!matchesTeacher) continue;
       allowedSubjectIds.add(cleanStr(s.id).toLowerCase());
-      if (cleanStr(d.sectionId)) allowedSectionIds.add(cleanStr(d.sectionId).toLowerCase());
-      if (cleanStr(d.classId)) allowedClassIds.add(cleanStr(d.classId).toLowerCase());
+      const sec = cleanStr(d.sectionId).toLowerCase();
+      const cls = cleanStr(d.classId).toLowerCase();
+      if (sec) allowedSectionIds.add(sec);
+      if (cls) {
+        allowedClassIds.add(cls);
+        if (!sec) allowedWholeClassIds.add(cls);
+      }
       if (cleanStr(d.assignedClass)) allowedClassLabels.add(normalizeSectionLabel(d.assignedClass));
     }
 
@@ -519,9 +542,18 @@ export async function validateStaffBroadcastScope(
       clsId: string | null,
       clsLabel: string | null
     ): boolean => {
-      if (secId && allowedSectionIds.has(secId.toLowerCase())) return true;
+      if (secId) {
+        if (allowedSectionIds.has(secId.toLowerCase())) return true;
+        if (clsId && allowedWholeClassIds.has(clsId.toLowerCase())) return true;
+        if (allowedSectionIds.size > 0) return false;
+      }
       if (clsLabel && allowedClassLabels.has(normalizeSectionLabel(clsLabel))) return true;
-      if (clsId && (allowedClassIds.has(clsId.toLowerCase()) || allowedClassLabels.has(normalizeSectionLabel(clsId)))) {
+      if (
+        clsId &&
+        (allowedWholeClassIds.has(clsId.toLowerCase()) ||
+          allowedClassLabels.has(normalizeSectionLabel(clsId)) ||
+          (allowedSectionIds.size === 0 && allowedClassIds.has(clsId.toLowerCase())))
+      ) {
         return true;
       }
       return false;
@@ -650,7 +682,24 @@ export async function validateStaffBroadcastScope(
   if (explicitUids.length > 0) {
     // Allow CR/GR to target classmates in their own section OR teachers actively teaching their section
     const teacherUidsForSection = new Set<string>();
-    const assignments = await db.listDocs('subjectTeacherAssignments', caller.idToken, 400).catch(() => []);
+    const [publicOfferings, assignments] = await Promise.all([
+      db.listDocs('publicSubjectOfferings', caller.idToken, 400).catch(() => []),
+      db.listDocs('subjectTeacherAssignments', caller.idToken, 400).catch(() => []),
+    ]);
+    for (const o of publicOfferings) {
+      const d = o.data || {};
+      if (cleanStr(d.status).toLowerCase() !== 'assigned' || d.isArchived === true) continue;
+      if (
+        matchesRepSection(
+          cleanStr(d.sectionId) || null,
+          cleanStr(d.classId) || null,
+          cleanStr(d.assignedClass) || null
+        )
+      ) {
+        const tUid = cleanStr(d.teacherUid);
+        if (tUid) teacherUidsForSection.add(tUid);
+      }
+    }
     for (const a of assignments) {
       const d = a.data || {};
       if (cleanStr(d.status).toLowerCase() !== 'active') continue;
@@ -757,11 +806,10 @@ export async function sendPushToMatchingSubscribers(params: {
   url?: string;
   eventId?: string;
   eventType?: string;
-  announcementId?: string | null;
   senderUid?: string | null;
   isAdmin?: boolean;
   audienceRoles?: string[];
-  targetGender?: AnnouncementGenderTarget;
+  targetGender?: BroadcastGenderTarget;
   classId?: string | null;
   sectionId?: string | null;
   targetClass?: string | null;
@@ -864,7 +912,6 @@ export async function sendPushToMatchingSubscribers(params: {
   const nowMs = params.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const eventId = cleanStr(params.eventId) || `evt_${nowMs}`;
-  const announcementId = cleanStr(params.announcementId) || (params.category === 'announcements' ? eventId : null);
   const eventType = cleanStr(params.eventType) || params.category;
   const senderUid = cleanStr(params.senderUid) || null;
   const fsCategory = mapPwaCategoryToFirestoreCategory(params.category);
@@ -875,7 +922,6 @@ export async function sendPushToMatchingSubscribers(params: {
     url: sanitizeNotificationTargetUrl(params.url),
     category: params.category,
     eventId,
-    ...(announcementId ? { announcementId } : {}),
     icon: '/pwa-192x192.png',
     badge: '/pwa-badge-96x96.png',
   });
@@ -916,7 +962,7 @@ export async function sendPushToMatchingSubscribers(params: {
     await Promise.all(
       chunk.map(async (device) => {
         const idempotencyKey = buildDeliveryIdempotencyKey(
-          announcementId || eventId,
+          eventId,
           device.uid,
           device.subscriptionDocId
         );
@@ -960,7 +1006,6 @@ export async function sendPushToMatchingSubscribers(params: {
                 {
                   id: idempotencyKey,
                   idempotencyKey,
-                  announcementId,
                   eventId,
                   eventType,
                   senderUid,
@@ -1012,7 +1057,6 @@ export async function sendPushToMatchingSubscribers(params: {
                   {
                     id: idempotencyKey,
                     idempotencyKey,
-                    announcementId,
                     eventId,
                     eventType,
                     senderUid,
@@ -1039,7 +1083,6 @@ export async function sendPushToMatchingSubscribers(params: {
                   {
                     id: idempotencyKey,
                     idempotencyKey,
-                    announcementId,
                     eventId,
                     eventType,
                     senderUid,
@@ -1097,14 +1140,12 @@ export async function sendPushToMatchingSubscribers(params: {
 
 export function mapPwaCategoryToFirestoreCategory(
   category: PwaNotificationCategory
-): 'assignment' | 'material' | 'announcement' | 'schedule' | 'attendance' | 'marks' | 'system' {
+): 'assignment' | 'material' | 'schedule' | 'attendance' | 'marks' | 'system' {
   switch (category) {
     case 'assignments':
       return 'assignment';
     case 'marks':
       return 'marks';
-    case 'announcements':
-      return 'announcement';
     case 'attendance':
       return 'attendance';
     case 'cancellations':
@@ -1136,7 +1177,6 @@ export async function fanOutNotificationsAndPush(params: {
   body: string;
   url?: string;
   eventId?: string;
-  announcementId?: string | null;
   senderUid?: string | null;
   nowMs?: number;
   actionTab?: string;
@@ -1186,7 +1226,6 @@ export async function fanOutNotificationsAndPush(params: {
   let inAppSkippedDuplicate = 0;
   let inAppFailed = 0;
   const recipientList = Array.from(deduped.values());
-  const announcementId = cleanStr(params.announcementId) || null;
   const senderUid = cleanStr(params.senderUid) || null;
 
   const CHUNK_SIZE = 25;
@@ -1211,7 +1250,6 @@ export async function fanOutNotificationsAndPush(params: {
             {
               id: docId,
               idempotencyKey: docId,
-              ...(announcementId ? { announcementId } : {}),
               ...(senderUid ? { senderUid } : {}),
               recipientUid: recipient.uid,
               recipientEmail: recipient.email || '',
@@ -1291,7 +1329,6 @@ export async function fanOutNotificationsAndPush(params: {
           url: sanitizeNotificationTargetUrl(params.url),
           eventId: params.eventId || params.docIdPrefix,
           eventType: params.eventType,
-          announcementId,
           senderUid,
           recipientUids: targetPushUids,
           usersByUid: params.usersByUid,
@@ -1369,7 +1406,7 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
 
   async function loadCallerActiveSubscriptions(
     caller: PushVerifiedCaller,
-    options?: { deviceKeyHash?: string }
+    options?: { deviceKeyHash?: string; allowDirectLookupOnEmptyQuery?: boolean }
   ): Promise<ResolvedPushDevice[]> {
     const deviceKeyHash = sanitizeOpaqueDeviceKeyHash(options?.deviceKeyHash);
     const expectedDocId = deviceKeyHash ? `${caller.uid}_${deviceKeyHash}` : '';
@@ -1387,6 +1424,9 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
           50
         );
       } catch (queryErr) {
+        if (isAdminFirestoreFailure(queryErr)) {
+          throw queryErr;
+        }
         primaryQueryFailed = true;
         primaryQueryError = queryErr;
       }
@@ -1395,31 +1435,48 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
     }
 
     if (primaryQueryFailed) {
-      try {
-        rawSubs = (await db.listDocs('pushSubscriptions', caller.idToken, 200)).filter(
-          (d) => cleanStr(d.data?.uid) === caller.uid
-        );
-      } catch (listErr) {
-        // Under firestore.rules, unfiltered listDocs on pushSubscriptions is forbidden (403)
-        // for non-admin users, whereas direct getDoc('pushSubscriptions', `${uid}_${deviceKeyHash}`)
-        // IS explicitly allowed by `allow get` even when resource == null!
-        if (expectedDocId) {
+      if (expectedDocId) {
+        try {
           const directDoc = await db.getDoc('pushSubscriptions', expectedDocId, caller.idToken);
           rawSubs = directDoc ? [{ id: expectedDocId, data: directDoc }] : [];
-        } else {
+        } catch (directErr) {
+          if (isAdminFirestoreFailure(directErr)) {
+            throw directErr;
+          }
+          rawSubs = (await db.listDocs('pushSubscriptions', caller.idToken, 200)).filter(
+            (d) => cleanStr(d.data?.uid) === caller.uid
+          );
+        }
+      } else {
+        try {
+          rawSubs = (await db.listDocs('pushSubscriptions', caller.idToken, 200)).filter(
+            (d) => cleanStr(d.data?.uid) === caller.uid
+          );
+        } catch (listErr) {
+          if (isAdminFirestoreFailure(listErr)) {
+            throw listErr;
+          }
           throw primaryQueryError || listErr;
         }
       }
-    } else if (expectedDocId && !rawSubs.some((r) => r?.id === expectedDocId)) {
-      // Read-after-write consistency: if the caller just saved `${uid}_${deviceKeyHash}` and
-      // the secondary `uid` index has not caught up yet, check the deterministic document ID directly.
+    } else if (
+      expectedDocId &&
+      !rawSubs.some((r) => r?.id === expectedDocId) &&
+      (options?.allowDirectLookupOnEmptyQuery || rawSubs.length > 0)
+    ) {
+      // Read-after-write consistency: when verifying immediately after subscribe (?afterWrite=1)
+      // or when user has other active devices, check the deterministic document ID directly
+      // without issuing redundant reads on passive checks that cleanly returned 0 docs.
       try {
         const directDoc = await db.getDoc('pushSubscriptions', expectedDocId, caller.idToken);
         if (directDoc) {
           rawSubs = [...rawSubs, { id: expectedDocId, data: directDoc }];
         }
-      } catch {
-        // Non-fatal if primary queryDocs already succeeded
+      } catch (directErr) {
+        if (isAdminFirestoreFailure(directErr)) {
+          throw directErr;
+        }
+        // Non-fatal in REST fallback if primary queryDocs already succeeded
       }
     }
 
@@ -1459,43 +1516,357 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
     return /^[a-f0-9]{12,40}$/.test(cleaned) ? cleaned : '';
   }
 
-  function isFirestorePermissionDeniedError(err: unknown): boolean {
+  function createPushCorrelationId(): string {
+    return `corr_${crypto.randomBytes(4).toString('hex')}`;
+  }
+
+  function isAdminFirestoreFailure(err: unknown): boolean {
+    return Boolean(err && typeof err === 'object' && (err as any).isAdminFirestoreError === true);
+  }
+
+  function getFirestoreErrorKind(err: unknown):
+    | 'permission_denied'
+    | 'deadline_exceeded'
+    | 'unavailable'
+    | 'resource_exhausted'
+    | 'unauthenticated'
+    | 'other' {
+    const rawCode = (err as any)?.rawErrorCode ?? (err as any)?.code;
+    const fbCode = cleanStr((err as any)?.firebaseErrorCode || rawCode).toUpperCase();
     const msg = cleanStr((err as any)?.message || err).toLowerCase();
-    const code = cleanStr((err as any)?.code).toLowerCase();
-    return (
-      code === 'permission-denied' ||
-      code === 'permission_denied' ||
+    const name = cleanStr((err as any)?.name).toLowerCase();
+
+    if (
+      rawCode === 4 ||
+      fbCode === '4' ||
+      fbCode === 'DEADLINE_EXCEEDED' ||
+      fbCode === 'FIRESTORE_TIMEOUT' ||
+      name === 'aborterror' ||
+      name === 'deadlineexceedederror' ||
+      msg.includes('deadline_exceeded') ||
+      msg.includes('timed out')
+    ) {
+      return 'deadline_exceeded';
+    }
+    if (
+      rawCode === 8 ||
+      fbCode === '8' ||
+      fbCode === 'RESOURCE_EXHAUSTED' ||
+      fbCode === 'FIRESTORE_QUOTA_EXHAUSTED' ||
+      msg.includes('resource_exhausted') ||
+      msg.includes('quota exceeded')
+    ) {
+      return 'resource_exhausted';
+    }
+    if (
+      rawCode === 14 ||
+      fbCode === '14' ||
+      fbCode === 'UNAVAILABLE' ||
+      fbCode === 'FIRESTORE_UNAVAILABLE' ||
+      msg.includes('14 unavailable') ||
+      msg.includes('service unavailable') ||
+      msg.includes('(503)')
+    ) {
+      return 'unavailable';
+    }
+    if (
+      rawCode === 16 ||
+      fbCode === '16' ||
+      fbCode === 'UNAUTHENTICATED' ||
+      msg.includes('16 unauthenticated')
+    ) {
+      return 'unauthenticated';
+    }
+    if (
+      rawCode === 7 ||
+      fbCode === '7' ||
+      fbCode === 'PERMISSION-DENIED' ||
+      fbCode === 'PERMISSION_DENIED' ||
+      fbCode === 'ADMIN_FIRESTORE_PERMISSION_DENIED' ||
       msg.includes('(403)') ||
       msg.includes('permission_denied') ||
       msg.includes('missing or insufficient permissions')
+    ) {
+      return 'permission_denied';
+    }
+    return 'other';
+  }
+
+  function isPermanentOrDailyQuotaError(err: unknown): boolean {
+    const fbCode = cleanStr((err as any)?.firebaseErrorCode || (err as any)?.code).toUpperCase();
+    const msg = cleanStr((err as any)?.message || err).toLowerCase();
+    if (fbCode === 'QUOTA_EXCEEDED_PERMANENT' || fbCode === 'SPARK_QUOTA_EXHAUSTED') {
+      return true;
+    }
+    return (
+      msg.includes('daily') ||
+      msg.includes('monthly') ||
+      msg.includes('billing') ||
+      msg.includes('project quota') ||
+      msg.includes('spark plan') ||
+      msg.includes('free tier') ||
+      msg.includes('plan limit') ||
+      msg.includes('quota limit reached')
     );
+  }
+
+  function isExplicitTransientResourceExhausted(err: unknown): boolean {
+    if (isPermanentOrDailyQuotaError(err)) return false;
+    if (getFirestoreErrorKind(err) !== 'resource_exhausted') return false;
+    const rawHttp = Number((err as any)?.status ?? (err as any)?.statusCode ?? (err as any)?.httpStatus ?? 0);
+    const fbCode = cleanStr((err as any)?.firebaseErrorCode || (err as any)?.code).toUpperCase();
+    const msg = cleanStr((err as any)?.message || err).toLowerCase();
+    if (
+      rawHttp === 429 ||
+      fbCode === 'RATE_LIMITED' ||
+      fbCode === 'TOO_MANY_REQUESTS' ||
+      fbCode === 'RESOURCE_EXHAUSTED_RATE_LIMIT'
+    ) {
+      return true;
+    }
+    return (
+      msg.includes('rate limit') ||
+      msg.includes('rate-limit') ||
+      msg.includes('ratelimit') ||
+      msg.includes('too many requests') ||
+      msg.includes('burst') ||
+      msg.includes('per minute') ||
+      msg.includes('per-minute') ||
+      msg.includes('per second') ||
+      msg.includes('requests per') ||
+      msg.includes('write rate') ||
+      msg.includes('read rate') ||
+      msg.includes('concurrent') ||
+      msg.includes('throttl') ||
+      msg.includes('429') ||
+      msg.includes('slow down')
+    );
+  }
+
+  function extractRetryAfterSeconds(err: unknown): number | null {
+    const direct = Number(
+      (err as any)?.retryAfterSeconds ??
+        (err as any)?.retryAfter ??
+        (err as any)?.headers?.['retry-after'] ??
+        (err as any)?.headers?.['Retry-After']
+    );
+    if (Number.isFinite(direct) && direct > 0) {
+      return Math.min(300, Math.ceil(direct));
+    }
+    return null;
+  }
+
+  function isFirestoreTransientOrTimeoutError(err: unknown): boolean {
+    if (isPermanentOrDailyQuotaError(err)) return false;
+    const kind = getFirestoreErrorKind(err);
+    if (kind === 'permission_denied' || kind === 'unauthenticated') return false;
+    if (kind === 'deadline_exceeded' || kind === 'unavailable') return true;
+    if (kind === 'resource_exhausted') {
+      return isExplicitTransientResourceExhausted(err);
+    }
+    return false;
+  }
+
+  function isFirestorePermissionDeniedError(err: unknown): boolean {
+    return getFirestoreErrorKind(err) === 'permission_denied';
   }
 
   function sanitizePushRouteErrorTag(err: unknown): string {
     const msg = cleanStr((err as any)?.message || (typeof err === 'string' ? err : '') || 'unknown');
     const statusMatch = msg.match(/\((\d{3})\)/);
     const statusTag = statusMatch ? `http_${statusMatch[1]}` : '';
-    const codeTag = cleanStr((err as any)?.code)
-      .replace(/[^a-zA-Z0-9_.-]/g, '_')
-      .slice(0, 40);
-    if (isFirestorePermissionDeniedError(err)) {
+    const kind = getFirestoreErrorKind(err);
+    if (kind === 'permission_denied') {
+      if (isAdminFirestoreFailure(err)) return 'ADMIN_PERMISSION_DENIED';
       return statusTag ? `PERMISSION_DENIED_${statusTag}` : 'PERMISSION_DENIED';
     }
+    if (kind === 'deadline_exceeded') return 'DEADLINE_EXCEEDED';
+    if (kind === 'unavailable') return 'UNAVAILABLE';
+    if (kind === 'resource_exhausted') return 'RESOURCE_EXHAUSTED';
+    if (kind === 'unauthenticated') return 'ADMIN_UNAUTHENTICATED';
+    const codeTag = cleanStr((err as any)?.firebaseErrorCode || (err as any)?.code)
+      .replace(/[^a-zA-Z0-9_.-]/g, '_')
+      .slice(0, 40);
     return [codeTag, statusTag].filter(Boolean).join(':') || cleanStr((err as any)?.name || 'INTERNAL_ERROR').slice(0, 40);
   }
 
-  async function loadCallerUserDoc(caller: PushVerifiedCaller): Promise<Record<string, any> | null> {
-    const byUid = await db.getDoc('users', caller.uid, caller.idToken).catch(() => null);
-    if (byUid) return byUid;
-    const cleanEmail = cleanStr(caller.email).toLowerCase();
-    if (cleanEmail) {
-      const emailSlug = cleanEmail.replace(/[@.]/g, '_');
-      if (emailSlug) {
-        const byEmail = await db.getDoc('users', emailSlug, caller.idToken).catch(() => null);
-        if (byEmail) return byEmail;
+  function classifyPushRouteHttpError(
+    err: unknown,
+    fallback: {
+      code: string;
+      message: string;
+      rulesDeniedMessage: string;
+    }
+  ): {
+    status: number;
+    code: string;
+    error: string;
+    reasonTag: string;
+    retryAfterSeconds?: number;
+  } {
+    const kind = getFirestoreErrorKind(err);
+    const isAdminErr = isAdminFirestoreFailure(err);
+    const reasonTag = sanitizePushRouteErrorTag(err);
+    const explicitRetryAfter = extractRetryAfterSeconds(err);
+    const rawHttp = Number((err as any)?.status ?? (err as any)?.statusCode ?? (err as any)?.httpStatus ?? 0);
+
+    if (isAdminErr) {
+      if (kind === 'permission_denied' || kind === 'unauthenticated') {
+        return {
+          status: 503,
+          code: 'ADMIN_FIRESTORE_PERMISSION_DENIED',
+          error:
+            'Server Firestore Admin SDK access was denied by project IAM permissions. Please retry shortly or contact the administrator.',
+          reasonTag,
+          retryAfterSeconds: explicitRetryAfter ?? 60,
+        };
+      }
+      if (kind === 'deadline_exceeded') {
+        return {
+          status: 504,
+          code: 'FIRESTORE_TIMEOUT',
+          error: 'Firestore timed out while communicating with the database. Please retry.',
+          reasonTag,
+        };
+      }
+      if (kind === 'resource_exhausted') {
+        return {
+          status: rawHttp === 429 ? 429 : 503,
+          code: 'FIRESTORE_QUOTA_EXHAUSTED',
+          error: 'Firestore service quota is temporarily exhausted. Please retry shortly.',
+          reasonTag,
+          retryAfterSeconds: explicitRetryAfter ?? 30,
+        };
+      }
+      return {
+        status: 503,
+        code: 'FIRESTORE_UNAVAILABLE',
+        error: 'Firestore service is temporarily unavailable. Please retry shortly.',
+        reasonTag,
+        retryAfterSeconds: explicitRetryAfter ?? 15,
+      };
+    }
+
+    if (kind === 'permission_denied') {
+      return {
+        status: 403,
+        code: 'FIRESTORE_RULES_PERMISSION_DENIED',
+        error: fallback.rulesDeniedMessage,
+        reasonTag,
+      };
+    }
+    if (kind === 'deadline_exceeded') {
+      return {
+        status: 504,
+        code: 'FIRESTORE_TIMEOUT',
+        error: 'Firestore timed out while communicating with the database. Please retry.',
+        reasonTag,
+      };
+    }
+    if (kind === 'unavailable') {
+      return {
+        status: 503,
+        code: 'FIRESTORE_UNAVAILABLE',
+        error: 'Firestore service is temporarily unavailable. Please retry shortly.',
+        reasonTag,
+        retryAfterSeconds: explicitRetryAfter ?? 15,
+      };
+    }
+    if (kind === 'resource_exhausted') {
+      return {
+        status: rawHttp === 429 ? 429 : 503,
+        code: 'FIRESTORE_QUOTA_EXHAUSTED',
+        error: 'Firestore service quota is temporarily exhausted. Please retry shortly.',
+        reasonTag,
+        retryAfterSeconds: explicitRetryAfter ?? 30,
+      };
+    }
+    return {
+      status: 500,
+      code: fallback.code,
+      error: fallback.message,
+      reasonTag,
+    };
+  }
+
+  const inFlightUserDocPromises = new Map<string, Promise<Record<string, any> | null>>();
+  const diagnosticCounters = {
+    subscriptionRequestsTotal: 0,
+    concurrentSubscriptionRequestsMax: 0,
+    activeSubscriptionRequests: 0,
+    adminSdkOperationsTotal: 0,
+    userDocReadsTotal: 0,
+    userDocReadsCoalesced: 0,
+    resourceExhaustedCount: 0,
+    retryAttemptsCount: 0,
+    retrySuccessCount: 0,
+    readLatencyMsTotal: 0,
+    readLatencyCount: 0,
+  };
+
+  async function retryTransientFirestoreOperation<T>(op: () => Promise<T>, maxRetries = 2): Promise<T> {
+    let attempt = 0;
+    while (true) {
+      const startOpMs = Date.now();
+      diagnosticCounters.adminSdkOperationsTotal += 1;
+      try {
+        const res = await op();
+        const latency = Date.now() - startOpMs;
+        diagnosticCounters.readLatencyMsTotal += latency;
+        diagnosticCounters.readLatencyCount += 1;
+        if (attempt > 0) {
+          diagnosticCounters.retrySuccessCount += 1;
+        }
+        return res;
+      } catch (err: any) {
+        const kind = getFirestoreErrorKind(err);
+        if (kind === 'resource_exhausted') {
+          diagnosticCounters.resourceExhaustedCount += 1;
+        }
+        const canRetry = isFirestoreTransientOrTimeoutError(err);
+        if (canRetry && attempt < maxRetries) {
+          attempt += 1;
+          diagnosticCounters.retryAttemptsCount += 1;
+          const retryAfterSec = extractRetryAfterSeconds(err);
+          const backoffMs = retryAfterSec
+            ? Math.min(2500, retryAfterSec * 1000)
+            : Math.min(2500, Math.floor(150 * Math.pow(2, attempt) + Math.random() * 150));
+          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          continue;
+        }
+        throw err;
       }
     }
-    return null;
+  }
+
+  async function loadCallerUserDoc(caller: PushVerifiedCaller): Promise<Record<string, any> | null> {
+    diagnosticCounters.userDocReadsTotal += 1;
+    const cacheKey = caller.uid;
+    if (inFlightUserDocPromises.has(cacheKey)) {
+      diagnosticCounters.userDocReadsCoalesced += 1;
+      return inFlightUserDocPromises.get(cacheKey)!;
+    }
+
+    const promise = (async (): Promise<Record<string, any> | null> => {
+      try {
+        const byUid = await retryTransientFirestoreOperation(() => db.getDoc('users', caller.uid, caller.idToken));
+        if (byUid) return byUid;
+        const cleanEmail = cleanStr(caller.email).toLowerCase();
+        if (cleanEmail) {
+          const emailSlug = cleanEmail.replace(/[@.]/g, '_');
+          if (emailSlug) {
+            const byEmail = await retryTransientFirestoreOperation(() => db.getDoc('users', emailSlug, caller.idToken));
+            if (byEmail) return byEmail;
+          }
+        }
+        return null;
+      } finally {
+        inFlightUserDocPromises.delete(cacheKey);
+      }
+    })();
+
+    inFlightUserDocPromises.set(cacheKey, promise);
+    return promise;
   }
 
   function mapSafePushErrorReason(err: any): string {
@@ -1517,6 +1888,43 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
     }
     return 'Unable to reach the browser push service. Please check server connectivity and try again.';
   }
+
+  // 0. Sanitized Push Diagnostics & Quota Telemetry (Admin Only)
+  router.get('/diagnostics', async (req: Request, res: Response) => {
+    const correlationId = createPushCorrelationId();
+    const caller = await authenticate(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED', correlationId });
+      return;
+    }
+    const adminVerdict = await evaluateMasterAdminAuthorization({
+      caller,
+      getDoc: (collection, docId, token) => db.getDoc(collection, docId, token),
+    });
+    if (!adminVerdict.allowed) {
+      res.status(adminVerdict.statusCode).json({
+        error: adminVerdict.error || 'Admin access required.',
+        code: adminVerdict.code || 'FORBIDDEN_DIAGNOSTICS',
+        correlationId,
+      });
+      return;
+    }
+
+    res.json({
+      counters: {
+        ...diagnosticCounters,
+        avgReadLatencyMs: diagnosticCounters.readLatencyCount > 0 ? Math.round(diagnosticCounters.readLatencyMsTotal / diagnosticCounters.readLatencyCount) : 0,
+        inFlightUserDocsCoalescingCount: inFlightUserDocPromises.size,
+      },
+      cloudRun: {
+        revision: process.env.K_REVISION || null,
+        service: process.env.K_SERVICE || null,
+        job: process.env.CLOUD_RUN_JOB || null,
+      },
+      correlationId,
+      timestamp: new Date().toISOString(),
+    });
+  });
 
   // 1. Public VAPID Key endpoint (safe public key for browser PushManager; never exposes private key)
   router.get('/vapid-public-key', (_req: Request, res: Response) => {
@@ -1540,9 +1948,11 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
 
   // 1b. Privacy-safe authenticated status check for caller's saved push subscriptions (never returns endpoints or keys)
   router.get('/subscription-status', async (req: Request, res: Response) => {
+    const startedMs = Date.now();
+    const correlationId = createPushCorrelationId();
     const caller = await authenticate(req);
     if (!caller) {
-      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED', correlationId });
       return;
     }
 
@@ -1550,41 +1960,78 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
       const vapidState = getVapidConfigurationState();
       const vapidConfigured = vapidState.ok && (!vapidState.bundle.ephemeral || Boolean(sendNotificationFn));
       const deviceKeyHash = sanitizeOpaqueDeviceKeyHash(req.query?.deviceKeyHash);
-      const activeDevices = await loadCallerActiveSubscriptions(caller, { deviceKeyHash });
+      const allowDirectLookupOnEmptyQuery =
+        req.query?.afterWrite === '1' || req.query?.afterWrite === 'true';
+      const activeDevices = await loadCallerActiveSubscriptions(caller, {
+        deviceKeyHash,
+        allowDirectLookupOnEmptyQuery,
+      });
       const expectedDocId = deviceKeyHash ? `${caller.uid}_${deviceKeyHash}` : '';
       const currentDeviceMatched = expectedDocId
         ? activeDevices.some((d) => d.subscriptionDocId === expectedDocId)
         : false;
+      const durationMs = Math.max(0, Date.now() - startedMs);
+
+      if (process.env.NODE_ENV !== 'test') {
+        console.info(
+          JSON.stringify({
+            component: 'push_api',
+            event: 'subscription_status_ok',
+            correlationId,
+            durationMs,
+            activeDeviceCount: activeDevices.length,
+            currentDeviceMatched,
+          })
+        );
+      }
 
       res.json({
         subscriptionExists: activeDevices.length > 0,
         activeDeviceCount: activeDevices.length,
         currentDeviceMatched,
         vapidConfigured,
+        correlationId,
       });
     } catch (err: any) {
-      const errorTag = sanitizePushRouteErrorTag(err);
-      console.error(`[AWKUM Push] GET /subscription-status failed (reason=${errorTag}).`);
-      if (isFirestorePermissionDeniedError(err)) {
-        res.status(403).json({
-          error:
-            'Firestore security rules denied push subscription access for this account. Deploy the updated firestore.rules to Firebase project awku-mardan.',
-          code: 'FIRESTORE_RULES_PERMISSION_DENIED',
-        });
-        return;
-      }
-      res.status(500).json({
-        error: 'Failed to check push subscription status.',
+      const durationMs = Math.max(0, Date.now() - startedMs);
+      const classified = classifyPushRouteHttpError(err, {
         code: 'SUBSCRIPTION_STATUS_ERROR',
+        message: 'Failed to check push subscription status.',
+        rulesDeniedMessage:
+          'Firestore security rules denied push subscription access for this account. Deploy the updated firestore.rules to Firebase project awku-mardan.',
+      });
+      const effectiveCorrelationId = cleanStr(err?.correlationId) || correlationId;
+      console.error(
+        JSON.stringify({
+          component: 'push_api',
+          severity: 'ERROR',
+          event: 'subscription_status_failed',
+          correlationId: effectiveCorrelationId,
+          durationMs,
+          httpStatus: classified.status,
+          code: classified.code,
+          reason: classified.reasonTag,
+        })
+      );
+      if (classified.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(classified.retryAfterSeconds));
+      }
+      res.status(classified.status).json({
+        error: classified.error,
+        code: classified.code,
+        correlationId: effectiveCorrelationId,
+        ...(classified.retryAfterSeconds ? { retryAfterSeconds: classified.retryAfterSeconds } : {}),
       });
     }
   });
 
   // 2. Subscribe authenticated user's browser PushSubscription
   router.post('/subscribe', async (req: Request, res: Response) => {
+    const startedMs = Date.now();
+    const correlationId = createPushCorrelationId();
     const caller = await authenticate(req);
     if (!caller) {
-      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED', correlationId });
       return;
     }
 
@@ -1611,6 +2058,7 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
       res.status(422).json({
         error: 'Valid HTTPS push subscription with encryption keys is required.',
         code: 'INVALID_SUBSCRIPTION',
+        correlationId,
       });
       return;
     }
@@ -1622,6 +2070,7 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
         res.status(403).json({
           error: 'Suspended or inactive accounts cannot register push subscriptions.',
           code: 'ACCOUNT_SUSPENDED',
+          correlationId,
         });
         return;
       }
@@ -1631,8 +2080,14 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
       const docId = `${caller.uid}_${deviceKeyHash}`;
       const nowIso = new Date(now()).toISOString();
       const prefs = normalizePrefs(req.body?.preferences || userDoc?.notificationPreferences);
-      const roles = normalizeRoleList(userDoc?.role || 'student', userDoc?.roles);
-      if (isMasterAdminEmailPolicy(caller.email) && !roles.includes('master_admin')) {
+      const roles = normalizeRoleList(userDoc?.role || 'student', userDoc?.roles).filter(
+        (r) => r !== 'master_admin'
+      );
+      const subscribeAdminVerdict = await evaluateMasterAdminAuthorization({
+        caller,
+        getDoc: (collection, docId, token) => db.getDoc(collection, docId, token),
+      });
+      if (subscribeAdminVerdict.allowed) {
         roles.push('master_admin');
       }
       const isActiveGR =
@@ -1683,10 +2138,24 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
         caller.idToken
       );
 
+      // Enqueue non-critical section-index maintenance AFTER subscription persistence succeeds.
+      // Never block the HTTP response on background index maintenance.
       if (options.onSubscriptionChanged) {
-        await Promise.resolve(
+        void Promise.resolve(
           options.onSubscriptionChanged({ uid: caller.uid, idToken: caller.idToken })
         ).catch(() => {});
+      }
+
+      const durationMs = Math.max(0, Date.now() - startedMs);
+      if (process.env.NODE_ENV !== 'test') {
+        console.info(
+          JSON.stringify({
+            component: 'push_api',
+            event: 'subscribe_saved',
+            correlationId,
+            durationMs,
+          })
+        );
       }
 
       res.json({
@@ -1695,36 +2164,54 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
         id: docId,
         deviceKeyHash,
         preferences: prefs,
+        correlationId,
       });
     } catch (err: any) {
-      const errorTag = sanitizePushRouteErrorTag(err);
-      console.error(`[AWKUM Push] POST /subscribe failed (reason=${errorTag}).`);
-      if (isFirestorePermissionDeniedError(err)) {
-        res.status(403).json({
-          error:
-            'Firestore security rules denied saving push subscription for this account. Deploy the updated firestore.rules to Firebase project awku-mardan.',
-          code: 'FIRESTORE_RULES_PERMISSION_DENIED',
-        });
-        return;
-      }
-      res.status(500).json({
-        error: 'Failed to save push subscription.',
+      const durationMs = Math.max(0, Date.now() - startedMs);
+      const classified = classifyPushRouteHttpError(err, {
         code: 'SUBSCRIPTION_SAVE_FAILED',
+        message: 'Failed to save push subscription.',
+        rulesDeniedMessage:
+          'Firestore security rules denied saving push subscription for this account. Deploy the updated firestore.rules to Firebase project awku-mardan.',
+      });
+      const effectiveCorrelationId = cleanStr(err?.correlationId) || correlationId;
+      console.error(
+        JSON.stringify({
+          component: 'push_api',
+          severity: 'ERROR',
+          event: 'subscribe_failed',
+          correlationId: effectiveCorrelationId,
+          durationMs,
+          httpStatus: classified.status,
+          code: classified.code,
+          reason: classified.reasonTag,
+        })
+      );
+      if (classified.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(classified.retryAfterSeconds));
+      }
+      res.status(classified.status).json({
+        error: classified.error,
+        code: classified.code,
+        correlationId: effectiveCorrelationId,
+        ...(classified.retryAfterSeconds ? { retryAfterSeconds: classified.retryAfterSeconds } : {}),
       });
     }
   });
 
   // 3. Unsubscribe browser PushSubscription
   router.post('/unsubscribe', async (req: Request, res: Response) => {
+    const startedMs = Date.now();
+    const correlationId = createPushCorrelationId();
     const caller = await authenticate(req);
     if (!caller) {
-      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED', correlationId });
       return;
     }
 
     const rawEndpoint = cleanStr(req.body?.endpoint);
     if (!rawEndpoint) {
-      res.status(400).json({ error: 'Endpoint is required.' });
+      res.status(400).json({ error: 'Endpoint is required.', code: 'INVALID_ENDPOINT', correlationId });
       return;
     }
 
@@ -1738,41 +2225,69 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
     try {
       const docId = `${caller.uid}_${hashEndpoint(endpoint)}`;
       if (db.deleteDoc) {
-        await db.deleteDoc('pushSubscriptions', docId, caller.idToken).catch(() => {});
+        await db.deleteDoc('pushSubscriptions', docId, caller.idToken);
       } else {
-        const existing = await db.getDoc('pushSubscriptions', docId, caller.idToken).catch(() => null);
+        const existing = await db.getDoc('pushSubscriptions', docId, caller.idToken);
         if (existing) {
-          await db
-            .setDoc(
-              'pushSubscriptions',
-              docId,
-              {
-                ...existing,
-                preferences: { ...normalizePrefs(existing.preferences), enabled: false },
-                unsubscribedAt: new Date(now()).toISOString(),
-              },
-              caller.idToken
-            )
-            .catch(() => {});
+          await db.setDoc(
+            'pushSubscriptions',
+            docId,
+            {
+              ...existing,
+              preferences: { ...normalizePrefs(existing.preferences), enabled: false },
+              unsubscribedAt: new Date(now()).toISOString(),
+            },
+            caller.idToken
+          );
         }
       }
       if (options.onSubscriptionChanged) {
-        await Promise.resolve(
+        void Promise.resolve(
           options.onSubscriptionChanged({ uid: caller.uid, idToken: caller.idToken })
         ).catch(() => {});
       }
 
-      res.json({ success: true });
+      res.json({ success: true, correlationId });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to remove push subscription.' });
+      const durationMs = Math.max(0, Date.now() - startedMs);
+      const classified = classifyPushRouteHttpError(err, {
+        code: 'UNSUBSCRIBE_FAILED',
+        message: 'Failed to remove push subscription.',
+        rulesDeniedMessage:
+          'Firestore security rules denied removing push subscription for this account. Deploy the updated firestore.rules to Firebase project awku-mardan.',
+      });
+      const effectiveCorrelationId = cleanStr(err?.correlationId) || correlationId;
+      console.error(
+        JSON.stringify({
+          component: 'push_api',
+          severity: 'ERROR',
+          event: 'unsubscribe_failed',
+          correlationId: effectiveCorrelationId,
+          durationMs,
+          httpStatus: classified.status,
+          code: classified.code,
+          reason: classified.reasonTag,
+        })
+      );
+      if (classified.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(classified.retryAfterSeconds));
+      }
+      res.status(classified.status).json({
+        error: classified.error,
+        code: classified.code,
+        correlationId: effectiveCorrelationId,
+        ...(classified.retryAfterSeconds ? { retryAfterSeconds: classified.retryAfterSeconds } : {}),
+      });
     }
   });
 
   // 4. Update user notification category preferences
   router.put('/preferences', async (req: Request, res: Response) => {
+    const startedMs = Date.now();
+    const correlationId = createPushCorrelationId();
     const caller = await authenticate(req);
     if (!caller) {
-      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED', correlationId });
       return;
     }
 
@@ -1785,6 +2300,7 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
       let existingSubs: Array<{ id: string; data: Record<string, any> }> = [];
       let queryError: unknown = null;
       let listError: unknown = null;
+      let queryRanCleanly = false;
       if (db.queryDocs) {
         try {
           existingSubs = await db.queryDocs(
@@ -1793,70 +2309,123 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
             caller.idToken,
             20
           );
+          queryRanCleanly = true;
         } catch (err) {
+          if (isAdminFirestoreFailure(err)) {
+            throw err;
+          }
           queryError = err;
         }
       }
-      if (existingSubs.length === 0) {
+      if (!queryRanCleanly && expectedDocId) {
+        try {
+          const directDoc = await db.getDoc('pushSubscriptions', expectedDocId, caller.idToken);
+          if (directDoc && cleanStr(directDoc.uid) === caller.uid) {
+            existingSubs = [{ id: expectedDocId, data: directDoc }];
+          }
+        } catch (directErr) {
+          if (isAdminFirestoreFailure(directErr)) {
+            throw directErr;
+          }
+          listError = directErr;
+        }
+      }
+      if (!queryRanCleanly && existingSubs.length === 0 && !expectedDocId) {
         try {
           existingSubs = (await db.listDocs('pushSubscriptions', caller.idToken, 100)).filter(
             (d) => cleanStr(d.data?.uid) === caller.uid
           );
         } catch (err) {
+          if (isAdminFirestoreFailure(err)) {
+            throw err;
+          }
           listError = err;
         }
       }
-      if (expectedDocId && !existingSubs.some((sub) => sub?.id === expectedDocId)) {
-        const directDoc = await db.getDoc('pushSubscriptions', expectedDocId, caller.idToken);
-        if (directDoc && cleanStr(directDoc.uid) === caller.uid) {
-          existingSubs = [...existingSubs, { id: expectedDocId, data: directDoc }];
+      if (queryRanCleanly && expectedDocId && !existingSubs.some((sub) => sub?.id === expectedDocId)) {
+        try {
+          const directDoc = await db.getDoc('pushSubscriptions', expectedDocId, caller.idToken);
+          if (directDoc && cleanStr(directDoc.uid) === caller.uid) {
+            existingSubs = [...existingSubs, { id: expectedDocId, data: directDoc }];
+          }
+        } catch (directErr) {
+          if (isAdminFirestoreFailure(directErr) || isFirestorePermissionDeniedError(directErr)) {
+            throw directErr;
+          }
         }
-      } else if (!expectedDocId && existingSubs.length === 0 && (queryError || listError)) {
-        throw queryError || listError;
+      } else if (existingSubs.length === 0 && (listError || (!expectedDocId && queryError))) {
+        throw listError || queryError;
       }
 
-      await Promise.all(
-        existingSubs.map((sub) =>
-          db.setDoc(
-            'pushSubscriptions',
-            sub.id,
-            {
-              ...sub.data,
-              preferences: prefs,
-              updatedAt: nowIso,
-            },
-            caller.idToken
-          )
-        )
+      const targetPrefsJson = JSON.stringify(prefs);
+      const subsToUpdate = existingSubs.filter(
+        (sub) => JSON.stringify(normalizePrefs(sub.data?.preferences)) !== targetPrefsJson
       );
 
-      if (options.onSubscriptionChanged) {
-        await Promise.resolve(
-          options.onSubscriptionChanged({ uid: caller.uid, idToken: caller.idToken })
-        ).catch(() => {});
+      if (subsToUpdate.length > 0) {
+        await Promise.all(
+          subsToUpdate.map((sub) =>
+            db.setDoc(
+              'pushSubscriptions',
+              sub.id,
+              {
+                ...sub.data,
+                preferences: prefs,
+                updatedAt: nowIso,
+              },
+              caller.idToken
+            )
+          )
+        );
+
+        if (options.onSubscriptionChanged) {
+          void Promise.resolve(
+            options.onSubscriptionChanged({ uid: caller.uid, idToken: caller.idToken })
+          ).catch(() => {});
+        }
       }
 
-      res.json({ success: true, preferences: prefs });
+      res.json({ success: true, preferences: prefs, correlationId });
     } catch (err: any) {
-      const errorTag = sanitizePushRouteErrorTag(err);
-      console.error(`[AWKUM Push] PUT /preferences failed (reason=${errorTag}).`);
-      if (isFirestorePermissionDeniedError(err)) {
-        res.status(403).json({
-          error:
-            'Firestore security rules denied updating push notification preferences. Deploy the updated firestore.rules to Firebase project awku-mardan.',
-          code: 'FIRESTORE_RULES_PERMISSION_DENIED',
-        });
-        return;
+      const durationMs = Math.max(0, Date.now() - startedMs);
+      const classified = classifyPushRouteHttpError(err, {
+        code: 'PREFERENCES_SYNC_FAILED',
+        message: 'Failed to sync notification preferences.',
+        rulesDeniedMessage:
+          'Firestore security rules denied updating push notification preferences. Deploy the updated firestore.rules to Firebase project awku-mardan.',
+      });
+      const effectiveCorrelationId = cleanStr(err?.correlationId) || correlationId;
+      console.error(
+        JSON.stringify({
+          component: 'push_api',
+          severity: 'ERROR',
+          event: 'preferences_failed',
+          correlationId: effectiveCorrelationId,
+          durationMs,
+          httpStatus: classified.status,
+          code: classified.code,
+          reason: classified.reasonTag,
+        })
+      );
+      if (classified.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(classified.retryAfterSeconds));
       }
-      res.status(500).json({ error: 'Failed to sync notification preferences.' });
+      res.status(classified.status).json({
+        error: classified.error,
+        code: classified.code,
+        correlationId: effectiveCorrelationId,
+        ...(classified.retryAfterSeconds ? { retryAfterSeconds: classified.retryAfterSeconds } : {}),
+      });
     }
   });
 
   // 4b. Safe Self-Test Push Notification (strictly caller's own UID from verified Firebase ID token)
   router.post('/test-self', async (req: Request, res: Response) => {
+    const startedMs = Date.now();
+    const correlationId = createPushCorrelationId();
     const caller = await authenticate(req);
     if (!caller) {
-      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED', correlationId });
       return;
     }
 
@@ -1876,6 +2445,7 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
         res.status(400).json({
           error: 'Self-test push notifications can only target your own signed-in account.',
           code: 'SELF_TEST_TARGET_FORBIDDEN',
+          correlationId,
         });
         return;
       }
@@ -1891,6 +2461,7 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
         error: `Too many test push requests. Please wait ${rateCheck.retryAfterSeconds}s and try again.`,
         code: 'RATE_LIMITED',
         retryAfterSeconds: rateCheck.retryAfterSeconds,
+        correlationId,
       });
       return;
     }
@@ -1904,6 +2475,7 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
           status: 'delivery_failed',
           error: 'Suspended or inactive accounts cannot send test push notifications.',
           code: 'ACCOUNT_SUSPENDED',
+          correlationId,
         });
         return;
       }
@@ -1911,7 +2483,46 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
       const vapidState = getVapidConfigurationState();
       const vapidConfigured = vapidState.ok && (!vapidState.bundle.ephemeral || Boolean(sendNotificationFn));
       const deviceKeyHash = sanitizeOpaqueDeviceKeyHash(bodyObj.deviceKeyHash);
-      const activeDevices = await loadCallerActiveSubscriptions(caller, { deviceKeyHash });
+      const expectedDocId = deviceKeyHash ? `${caller.uid}_${deviceKeyHash}` : '';
+      let activeDevices: ResolvedPushDevice[] = [];
+      if (expectedDocId) {
+        const directDoc = await db.getDoc('pushSubscriptions', expectedDocId, caller.idToken);
+        const directEndpoint = cleanStr(directDoc?.subscription?.endpoint || directDoc?.endpoint);
+        const directP256dh = cleanStr(directDoc?.subscription?.keys?.p256dh);
+        const directAuth = cleanStr(directDoc?.subscription?.keys?.auth);
+        if (
+          directDoc &&
+          cleanStr(directDoc.uid) === caller.uid &&
+          !directDoc.expiredAt &&
+          !directDoc.unsubscribedAt &&
+          directEndpoint.startsWith('https://') &&
+          directP256dh &&
+          directAuth
+        ) {
+          activeDevices = [
+            {
+              subscriptionDocId: expectedDocId,
+              uid: caller.uid,
+              subscription: {
+                endpoint: directEndpoint,
+                expirationTime:
+                  typeof directDoc.subscription?.expirationTime === 'number' ||
+                  directDoc.subscription?.expirationTime === null
+                    ? directDoc.subscription.expirationTime
+                    : null,
+                keys: { p256dh: directP256dh, auth: directAuth },
+              },
+              preferences: normalizePrefs(directDoc.preferences),
+            },
+          ];
+        }
+      }
+      if (activeDevices.length === 0) {
+        activeDevices = await loadCallerActiveSubscriptions(caller, {
+          deviceKeyHash,
+          allowDirectLookupOnEmptyQuery: true,
+        });
+      }
 
       if (activeDevices.length === 0) {
         res.json({
@@ -1945,11 +2556,11 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
           pushRemoved: 0,
           failureReason: 'Server Web Push VAPID keys are not configured.',
           deliveryNote: PUSH_DELIVERY_NOTE,
+          correlationId,
         });
         return;
       }
 
-      const expectedDocId = deviceKeyHash ? `${caller.uid}_${deviceKeyHash}` : '';
       const matchedCurrentDevice = expectedDocId
         ? activeDevices.filter((d) => d.subscriptionDocId === expectedDocId)
         : [];
@@ -1962,7 +2573,7 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
         title: 'AWKUM ClassHub — Push Test',
         body: 'Your phone is successfully receiving operating-system push notifications.',
         url: '/',
-        category: 'announcements',
+        category: 'scheduleReminders',
         eventType: 'push_self_test',
         eventId,
         icon: '/pwa-192x192.png',
@@ -2044,26 +2655,30 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
         deliveryNote: PUSH_DELIVERY_NOTE,
       });
     } catch (err: any) {
-      const errorTag = sanitizePushRouteErrorTag(err);
-      console.error(`[AWKUM Push] POST /test-self failed (reason=${errorTag}).`);
-      if (isFirestorePermissionDeniedError(err)) {
-        res.status(403).json({
-          success: false,
-          status: 'delivery_failed',
-          subscriptionExists: false,
-          vapidConfigured: getVapidConfigurationState().ok,
-          pushAttempted: false,
-          pushAcceptedByService: 0,
-          pushFailed: 0,
-          pushRemoved: 0,
-          code: 'FIRESTORE_RULES_PERMISSION_DENIED',
-          failureReason:
-            'Firestore security rules denied reading push subscription for this account. Deploy the updated firestore.rules to Firebase project awku-mardan.',
-          deliveryNote: PUSH_DELIVERY_NOTE,
-        });
-        return;
+      const durationMs = Math.max(0, Date.now() - startedMs);
+      const classified = classifyPushRouteHttpError(err, {
+        code: 'SELF_TEST_PUSH_ERROR',
+        message: 'Temporary server error while testing push delivery.',
+        rulesDeniedMessage:
+          'Firestore security rules denied reading push subscription for this account. Deploy the updated firestore.rules to Firebase project awku-mardan.',
+      });
+      const effectiveCorrelationId = cleanStr(err?.correlationId) || correlationId;
+      console.error(
+        JSON.stringify({
+          component: 'push_api',
+          severity: 'ERROR',
+          event: 'test_self_failed',
+          correlationId: effectiveCorrelationId,
+          durationMs,
+          httpStatus: classified.status,
+          code: classified.code,
+          reason: classified.reasonTag,
+        })
+      );
+      if (classified.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(classified.retryAfterSeconds));
       }
-      res.status(500).json({
+      res.status(classified.status).json({
         success: false,
         status: 'delivery_failed',
         subscriptionExists: false,
@@ -2072,8 +2687,11 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
         pushAcceptedByService: 0,
         pushFailed: 0,
         pushRemoved: 0,
-        failureReason: 'Temporary server error while testing push delivery.',
+        code: classified.code,
+        failureReason: classified.error,
         deliveryNote: PUSH_DELIVERY_NOTE,
+        correlationId: effectiveCorrelationId,
+        ...(classified.retryAfterSeconds ? { retryAfterSeconds: classified.retryAfterSeconds } : {}),
       });
     }
   });
@@ -2090,7 +2708,6 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
       const category = cleanStr(req.body?.category) as PwaNotificationCategory;
       if (
         ![
-          'announcements',
           'cancellations',
           'assignments',
           'marks',
@@ -2128,7 +2745,7 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
       }
 
       const rawTargetGender = cleanStr(req.body?.targetGender).toLowerCase();
-      const targetGender: AnnouncementGenderTarget =
+      const targetGender: BroadcastGenderTarget =
         rawTargetGender === 'male' || rawTargetGender === 'female' ? rawTargetGender : 'all';
 
       const userDoc = await loadCallerUserDoc(caller);
@@ -2136,64 +2753,8 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
       const rawRecipientUids = Array.isArray(req.body?.recipientUids) ? req.body.recipientUids : undefined;
 
       const eventId = cleanStr(req.body?.eventId) || `evt_${now()}`;
-      const announcementId =
-        cleanStr(req.body?.announcementId) || (category === 'announcements' ? eventId : null);
 
-      // Authoritative Phase 2 announcement resolution vs system-event resolution
-      if (category === 'announcements') {
-        const resolution = await authorizeAndResolveAnnouncementRecipients({
-          db,
-          caller,
-          userDoc,
-          requestedAudienceRoles: rawAudienceRoles,
-          requestedTeacherAudienceMode: req.body?.teacherAudienceMode || null,
-          requestedClassId: req.body?.classId || null,
-          requestedSectionId: req.body?.sectionId || null,
-          requestedTargetClass: req.body?.targetClass || null,
-          requestedSubjectId: req.body?.subjectId || null,
-          requestedRecipientUids: rawRecipientUids,
-          targetGender,
-          excludeAuthor: true,
-        });
-
-        if (!resolution.ok) {
-          res.status(resolution.statusCode).json({
-            error: resolution.error,
-            code: resolution.code,
-          });
-          return;
-        }
-
-        const result = await sendPushToMatchingSubscribers({
-          db,
-          idToken: caller.idToken,
-          category,
-          title,
-          body,
-          url: sanitizeNotificationTargetUrl(rawUrl || '/home'),
-          eventId,
-          eventType: 'announcement_published',
-          announcementId,
-          senderUid: caller.uid,
-          recipientUids: resolution.recipients.map((r) => r.uid),
-          classId: resolution.effectiveScope.classId,
-          sectionId: resolution.effectiveScope.sectionId,
-          targetClass: resolution.effectiveScope.targetClass,
-          excludeUid: caller.uid,
-          nowMs: now(),
-          sendNotificationFn,
-        });
-
-        res.json({
-          success: true,
-          senderRole: resolution.senderRole,
-          effectiveScope: resolution.effectiveScope,
-          ...result,
-        });
-        return;
-      }
-
-      // Non-announcement academic system events (assignments, cancellations, marks, attendance, scheduleReminders)
+      // Academic system events (assignments, cancellations, marks, attendance, scheduleReminders)
       const scopeVerdict = await validateStaffBroadcastScope({
         db,
         caller,
@@ -2238,7 +2799,6 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
         url: sanitizeNotificationTargetUrl(rawUrl || '/home'),
         eventId,
         eventType: cleanStr(req.body?.eventType) || category,
-        announcementId: null,
         senderUid: caller.uid,
         recipientUids: resolvedRecipients.map((r) => r.uid),
         classId: scopeVerdict.effectiveClassId,
@@ -2251,7 +2811,14 @@ export function createPushNotificationRouter(options: PushHandlerOptions): Route
 
       res.json({ success: true, ...result });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Push dispatch failed.' });
+      sendSanitizedApiError({
+        res,
+        err,
+        scope: 'push.dispatch',
+        fallbackStatus: 500,
+        fallbackCode: 'PUSH_DISPATCH_FAILED',
+        fallbackMessage: 'Push dispatch failed.',
+      });
     }
   });
 

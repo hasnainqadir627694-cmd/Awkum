@@ -6,11 +6,16 @@
 import {
   collection,
   doc,
+  getDocs,
   onSnapshot,
+  orderBy,
+  limit,
   query,
   updateDoc,
   where,
 } from 'firebase/firestore';
+import { createSharedSubscription, waitForFirebaseAuthReady } from './firestoreSharedCache';
+import { isSnapshotFromCache, recordListenerStart } from './clientFirestoreMetrics';
 import { auth, db } from './firebase';
 import type {
   ClassScheduleExceptionDoc,
@@ -90,7 +95,6 @@ export interface StudentFirestoreNotification {
   category:
     | 'assignment'
     | 'material'
-    | 'announcement'
     | 'schedule'
     | 'attendance'
     | 'marks'
@@ -162,10 +166,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export async function fetchTeacherTodaysClasses(params?: {
   date?: string;
   teacherUid?: string;
+  refresh?: boolean;
 }): Promise<TeacherTodaysClassesResponse> {
   const search = new URLSearchParams();
   if (params?.date) search.set('date', params.date);
   if (params?.teacherUid) search.set('teacherUid', params.teacherUid);
+  if (params?.refresh) search.set('refresh', '1');
   const qs = search.toString();
   return requestJson<TeacherTodaysClassesResponse>(
     `/api/class-cancellations/teacher/today${qs ? `?${qs}` : ''}`
@@ -247,29 +253,156 @@ export function subscribeToStudentInAppNotifications(
     onUpdate([]);
     return () => {};
   }
-  try {
-    const q = query(
-      collection(db, 'notifications'),
-      where('recipientUid', '==', recipientUid)
-    );
-    return onSnapshot(
-      q,
-      (snapshot) => {
+
+  return createSharedSubscription<StudentFirestoreNotification[]>(
+    `notifications:recipient:${recipientUid}`,
+    (emit) => {
+      let activeUnsub: (() => void) | null = null;
+      let stopped = false;
+
+      const attach = (useOrderedIndex: boolean) => {
+        if (stopped) return;
+        const tracker = recordListenerStart({
+          collection: 'notifications',
+          label: useOrderedIndex ? 'student_notifications_indexed_60' : 'student_notifications_fallback_60',
+          source: 'classCancellationService.subscribeToStudentInAppNotifications',
+        });
+        // Uses enabled composite index: notifications (recipientUid ASC, timestamp DESC)
+        const q = useOrderedIndex
+          ? query(
+              collection(db, 'notifications'),
+              where('recipientUid', '==', recipientUid),
+              orderBy('timestamp', 'desc'),
+              limit(60)
+            )
+          : query(
+              collection(db, 'notifications'),
+              where('recipientUid', '==', recipientUid),
+              limit(60)
+            );
+
+        const unsub = onSnapshot(
+          q,
+          (snapshot) => {
+            tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+            const items: StudentFirestoreNotification[] = [];
+            snapshot.forEach((docSnap) => {
+              const data = docSnap.data();
+              const rawCat = String(data.category || 'schedule').toLowerCase();
+              const category: StudentFirestoreNotification['category'] =
+                rawCat === 'assignment' ||
+                rawCat === 'material' ||
+                rawCat === 'schedule' ||
+                rawCat === 'attendance' ||
+                rawCat === 'marks' ||
+                rawCat === 'system'
+                  ? rawCat
+                  : 'schedule';
+
+              items.push({
+                id: docSnap.id,
+                recipientUid: String(data.recipientUid || recipientUid),
+                title: String(data.title || 'Class Update'),
+                message: String(data.message || ''),
+                category,
+                eventType: data.eventType || data.sourceType,
+                exceptionId: data.exceptionId || data.sourceId,
+                subjectName: data.subjectName,
+                subjectCode: data.subjectCode,
+                className: data.className,
+                sectionName: data.sectionName,
+                assignedClass: data.assignedClass,
+                occurrenceDate: data.occurrenceDate,
+                displayTime: data.displayTime,
+                room: data.room,
+                teacherName: data.teacherName,
+                senderRole: data.senderRole,
+                senderName: data.senderName,
+                senderUid: data.senderUid,
+                classCount: typeof data.classCount === 'number' ? data.classCount : undefined,
+                cancellationReason: data.cancellationReason ?? null,
+                cancellationNote: data.cancellationNote ?? null,
+                read: Boolean(data.read),
+                timestamp: String(data.timestamp || data.createdAt || new Date().toISOString()),
+                createdAt: String(data.createdAt || data.timestamp || new Date().toISOString()),
+                actionTarget: data.actionTarget || undefined,
+              });
+            });
+
+            items.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+            emit(items);
+          },
+          (error) => {
+            console.info('[ClassCancellationService] Notification listener notice:', error.message);
+            if (useOrderedIndex && !stopped) {
+              try {
+                unsub();
+              } catch {}
+              tracker.recordEnd();
+              attach(false);
+            }
+          }
+        );
+
+        activeUnsub = () => {
+          try {
+            unsub();
+          } catch {}
+          tracker.recordEnd();
+        };
+      };
+
+      try {
+        attach(true);
+      } catch {
+        attach(false);
+      }
+
+      return () => {
+        stopped = true;
+        if (activeUnsub) {
+          activeUnsub();
+          activeUnsub = null;
+        }
+      };
+    },
+    onUpdate,
+    {
+      userScoped: true,
+      fetchOnce: async () => {
+        await waitForFirebaseAuthReady(auth);
+        let snap;
+        try {
+          snap = await getDocs(
+            query(
+              collection(db, 'notifications'),
+              where('recipientUid', '==', recipientUid),
+              orderBy('timestamp', 'desc'),
+              limit(60)
+            )
+          );
+        } catch {
+          snap = await getDocs(
+            query(
+              collection(db, 'notifications'),
+              where('recipientUid', '==', recipientUid),
+              limit(60)
+            )
+          );
+        }
         const items: StudentFirestoreNotification[] = [];
-        snapshot.forEach((docSnap) => {
+        snap.forEach((docSnap) => {
           const data = docSnap.data();
           const rawCat = String(data.category || 'schedule').toLowerCase();
           const category: StudentFirestoreNotification['category'] =
             rawCat === 'assignment' ||
             rawCat === 'material' ||
-            rawCat === 'announcement' ||
             rawCat === 'schedule' ||
             rawCat === 'attendance' ||
             rawCat === 'marks' ||
             rawCat === 'system'
               ? rawCat
               : 'schedule';
-
           items.push({
             id: docSnap.id,
             recipientUid: String(data.recipientUid || recipientUid),
@@ -299,18 +432,16 @@ export function subscribeToStudentInAppNotifications(
             actionTarget: data.actionTarget || undefined,
           });
         });
-
         items.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-        onUpdate(items);
+        return items;
       },
-      (error) => {
-        console.info('[ClassCancellationService] Notification listener notice:', error.message);
-      }
-    );
-  } catch (err) {
-    console.info('[ClassCancellationService] Notification subscription init notice:', err);
-    return () => {};
-  }
+      metrics: {
+        collection: 'notifications',
+        label: 'student_notifications_indexed_60',
+        source: 'classCancellationService.subscribeToStudentInAppNotifications',
+      },
+    }
+  );
 }
 
 export async function markStudentFirestoreNotificationRead(notificationId: string): Promise<void> {
@@ -321,7 +452,7 @@ export async function markStudentFirestoreNotificationRead(notificationId: strin
       readAt: new Date().toISOString(),
     });
   } catch {
-    // Non-fatal if doc is an announcement-derived local notification
+    // Non-fatal if doc is local-only or already removed
   }
 }
 
@@ -343,25 +474,65 @@ export function subscribeToTeacherClassExceptions(
     onUpdate([]);
     return () => {};
   }
-  try {
-    const q = query(
-      collection(db, 'classScheduleExceptions'),
-      where('teacherUid', '==', teacherUid)
-    );
-    return onSnapshot(
-      q,
-      (snapshot) => {
+  return createSharedSubscription<ClassScheduleExceptionDoc[]>(
+    `classScheduleExceptions:teacher:${teacherUid}`,
+    (emit) => {
+      try {
+        const tracker = recordListenerStart({
+          collection: 'classScheduleExceptions',
+          label: 'teacher_class_exceptions_60',
+          source: 'classCancellationService.subscribeToTeacherClassExceptions',
+        });
+        const q = query(
+          collection(db, 'classScheduleExceptions'),
+          where('teacherUid', '==', teacherUid),
+          limit(60)
+        );
+        const unsub = onSnapshot(
+          q,
+          (snapshot) => {
+            tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+            const list: ClassScheduleExceptionDoc[] = [];
+            snapshot.forEach((docSnap) => {
+              list.push({ ...(docSnap.data() as ClassScheduleExceptionDoc), id: docSnap.id });
+            });
+            emit(list);
+          },
+          (error) => {
+            console.info('[ClassCancellationService] Teacher exceptions listener notice:', error.message);
+          }
+        );
+        return () => {
+          unsub();
+          tracker.recordEnd();
+        };
+      } catch {
+        return () => {};
+      }
+    },
+    onUpdate,
+    {
+      userScoped: true,
+      pauseOnHidden: true,
+      fetchOnce: async () => {
+        await waitForFirebaseAuthReady(auth);
+        const qEx = query(
+          collection(db, 'classScheduleExceptions'),
+          where('teacherUid', '==', teacherUid),
+          limit(60)
+        );
+        const snap = await getDocs(qEx);
         const list: ClassScheduleExceptionDoc[] = [];
-        snapshot.forEach((docSnap) => {
+        snap.forEach((docSnap) => {
           list.push({ ...(docSnap.data() as ClassScheduleExceptionDoc), id: docSnap.id });
         });
-        onUpdate(list);
+        return list;
       },
-      (error) => {
-        console.info('[ClassCancellationService] Teacher exceptions listener notice:', error.message);
-      }
-    );
-  } catch {
-    return () => {};
-  }
+      metrics: {
+        collection: 'classScheduleExceptions',
+        label: 'teacher_class_exceptions_60',
+        source: 'classCancellationService.subscribeToTeacherClassExceptions',
+      },
+    }
+  );
 }

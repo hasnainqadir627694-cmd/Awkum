@@ -13,6 +13,7 @@ import type {
   InvitationVerifiedCaller,
   TeacherInvitationDbAdapter,
 } from './teacherInvitationHandler';
+import { evaluateMasterAdminAuthorization, logSanitizedServerError } from './masterAdminAuth';
 import {
   AttendanceDependencyState,
   CLASS_CANCELLATION_INSTITUTION_ID,
@@ -144,6 +145,254 @@ async function queryDocsWithFallback(
   );
 }
 
+async function queryDocsByIds(
+  db: ClassCancellationDbAdapter,
+  collection: string,
+  ids: string[],
+  idToken: string
+): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return [];
+  const results = await Promise.all(
+    uniqueIds.map(async (id) => {
+      const data = await db.getDoc(collection, id, idToken).catch(() => null);
+      return data ? { id, data } : null;
+    })
+  );
+  return results.filter((item): item is { id: string; data: Record<string, any> } => Boolean(item));
+}
+
+async function queryDocsInChunks(
+  db: ClassCancellationDbAdapter,
+  collection: string,
+  field: string,
+  values: string[],
+  idToken: string,
+  maxPerBatch = 500
+): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  const uniqueValues = Array.from(
+    new Set(values.map((v) => String(v || '').trim()).filter(Boolean))
+  );
+  if (uniqueValues.length === 0) return [];
+  const chunks = chunkArray(uniqueValues, 10);
+  const batches = await Promise.all(
+    chunks.map((chunk) =>
+      queryDocsWithFallback(
+        db,
+        collection,
+        [{ field, op: 'IN', value: chunk }],
+        idToken,
+        maxPerBatch
+      )
+    )
+  );
+  const merged = new Map<string, { id: string; data: Record<string, any> }>();
+  for (const batch of batches) {
+    for (const item of batch) {
+      merged.set(item.id, item);
+    }
+  }
+  return Array.from(merged.values());
+}
+
+/**
+ * Resolves exact active students, CR, and GR for a single class/section using strictly
+ * section-scoped Firestore queries (never university-wide listDocs scans).
+ */
+async function resolveScopedSectionRecipients(params: {
+  db: ClassCancellationDbAdapter;
+  idToken: string;
+  sectionContext: {
+    sectionId: string;
+    className: string;
+    sectionName: string;
+    assignedClass: string;
+  };
+}): Promise<{
+  recipients: NotificationRecipientCandidate[];
+  crIncluded: boolean;
+}> {
+  const { db, idToken, sectionContext } = params;
+  const targetSectionId = String(sectionContext.sectionId || '').trim();
+  const targetAssignedClass = String(sectionContext.assignedClass || '').trim();
+
+  let enrollments: Array<{ id: string; data: Record<string, any> }> = [];
+  let crAssignments: Array<{ id: string; data: Record<string, any> }> = [];
+  let grAssignments: Array<{ id: string; data: Record<string, any> }> = [];
+  let sectionUsers: Array<{ id: string; data: Record<string, any> }> = [];
+
+  if (targetSectionId) {
+    [enrollments, crAssignments, grAssignments, sectionUsers] = await Promise.all([
+      queryDocsWithFallback(
+        db,
+        'studentEnrollments',
+        [{ field: 'sectionId', value: targetSectionId }],
+        idToken,
+        500
+      ),
+      queryDocsWithFallback(
+        db,
+        'crAssignments',
+        [{ field: 'sectionId', value: targetSectionId }],
+        idToken,
+        50
+      ),
+      queryDocsWithFallback(
+        db,
+        'grAssignments',
+        [{ field: 'sectionId', value: targetSectionId }],
+        idToken,
+        50
+      ),
+      queryDocsWithFallback(
+        db,
+        'users',
+        [{ field: 'sectionId', value: targetSectionId }],
+        idToken,
+        500
+      ),
+    ]);
+  }
+
+  // Fallback by assignedClass only when sectionId is unavailable or yielded empty legacy records
+  if (!targetSectionId && targetAssignedClass) {
+    [enrollments, crAssignments, grAssignments, sectionUsers] = await Promise.all([
+      queryDocsWithFallback(
+        db,
+        'studentEnrollments',
+        [{ field: 'assignedClass', value: targetAssignedClass }],
+        idToken,
+        500
+      ),
+      queryDocsWithFallback(
+        db,
+        'crAssignments',
+        [{ field: 'assignedClass', value: targetAssignedClass }],
+        idToken,
+        50
+      ),
+      queryDocsWithFallback(
+        db,
+        'grAssignments',
+        [{ field: 'assignedClass', value: targetAssignedClass }],
+        idToken,
+        50
+      ),
+      queryDocsWithFallback(
+        db,
+        'users',
+        [{ field: 'assignedClass', value: targetAssignedClass }],
+        idToken,
+        500
+      ),
+    ]);
+  } else if (targetSectionId && enrollments.length === 0 && sectionUsers.length === 0 && targetAssignedClass) {
+    const [fallbackEnrollments, fallbackUsers] = await Promise.all([
+      queryDocsWithFallback(
+        db,
+        'studentEnrollments',
+        [{ field: 'assignedClass', value: targetAssignedClass }],
+        idToken,
+        300
+      ),
+      queryDocsWithFallback(
+        db,
+        'users',
+        [{ field: 'assignedClass', value: targetAssignedClass }],
+        idToken,
+        300
+      ),
+    ]);
+    enrollments = fallbackEnrollments;
+    sectionUsers = fallbackUsers;
+  }
+
+  const usersByUid = new Map<string, Record<string, any>>();
+  for (const u of sectionUsers) {
+    const uid = String(u.data?.uid || u.id || '').trim();
+    if (uid) usersByUid.set(uid, u.data);
+  }
+
+  // Hydrate any enrolled/CR/GR UIDs missing from sectionUsers (e.g. users doc omits sectionId)
+  const missingUids = new Set<string>();
+  for (const e of enrollments) {
+    const uid = String(e.data?.studentUid || e.data?.uid || '').trim();
+    if (uid && !usersByUid.has(uid)) missingUids.add(uid);
+  }
+  for (const c of crAssignments) {
+    const uid = String(c.data?.userUid || c.data?.uid || c.data?.studentUid || '').trim();
+    if (uid && !usersByUid.has(uid)) missingUids.add(uid);
+  }
+  for (const g of grAssignments) {
+    const uid = String(g.data?.userUid || g.data?.uid || g.data?.studentUid || '').trim();
+    if (uid && !usersByUid.has(uid)) missingUids.add(uid);
+  }
+
+  if (missingUids.size > 0) {
+    const extraUsers = await queryDocsInChunks(
+      db,
+      'users',
+      'uid',
+      Array.from(missingUids),
+      idToken,
+      30
+    );
+    for (const u of extraUsers) {
+      const uid = String(u.data?.uid || u.id || '').trim();
+      if (uid) usersByUid.set(uid, u.data);
+    }
+    const stillMissing = Array.from(missingUids).filter((uid) => !usersByUid.has(uid));
+    if (stillMissing.length > 0) {
+      const byDocId = await queryDocsByIds(db, 'users', stillMissing, idToken);
+      for (const u of byDocId) {
+        const uid = String(u.data?.uid || u.id || '').trim();
+        if (uid) usersByUid.set(uid, u.data);
+      }
+    }
+  }
+
+  return resolveActiveSectionRecipients({
+    sectionContext,
+    enrollments,
+    usersByUid,
+    activeCrAssignments: crAssignments.filter(
+      (c) => String(c.data?.status || '').toLowerCase() === 'active'
+    ),
+    activeGrAssignments: grAssignments.filter(
+      (g) => String(g.data?.status || '').toLowerCase() === 'active'
+    ),
+  });
+}
+
+async function verifyTeacherHasActiveExceptionAssignment(
+  db: ClassCancellationDbAdapter,
+  teacherUid: string,
+  exceptionDoc: Pick<ClassScheduleExceptionDoc, 'subjectId' | 'sectionSubjectOfferingId' | 'teacherAssignmentId'>,
+  idToken: string
+): Promise<boolean> {
+  const assignments = await queryDocsWithFallback(
+    db,
+    'subjectTeacherAssignments',
+    [{ field: 'teacherUid', value: teacherUid }],
+    idToken,
+    200
+  );
+  const excAssignmentId = String(exceptionDoc.teacherAssignmentId || '').trim();
+  const excSubjectId = String(exceptionDoc.subjectId || '').trim();
+  const excOfferingId = String(exceptionDoc.sectionSubjectOfferingId || '').trim();
+
+  return assignments.some((a) => {
+    if (String(a.data?.status || '').toLowerCase() !== 'active') return false;
+    if (excAssignmentId && a.id === excAssignmentId) return true;
+    const assignSubjId = String(a.data?.subjectId || '').trim();
+    if (!assignSubjId) return false;
+    return (
+      (excSubjectId && assignSubjId === excSubjectId) ||
+      (excOfferingId && assignSubjId === excOfferingId)
+    );
+  });
+}
+
 interface ResolvedCallerActor {
   uid: string;
   email: string;
@@ -174,18 +423,11 @@ async function resolveCallerActor(
       ? [String(userDoc.role).toLowerCase()]
       : [];
 
-  let isAdmin =
-    isMasterAdminEmailPolicy(email) ||
-    roles.includes('admin') ||
-    roles.includes('master_admin');
-  if (!isAdmin) {
-    const adminDoc = await db
-      .getDoc('admins', caller.uid, caller.idToken)
-      .catch(() => null);
-    if (adminDoc && String(adminDoc.status || 'active').toLowerCase() === 'active') {
-      isAdmin = true;
-    }
-  }
+  const adminVerdict = await evaluateMasterAdminAuthorization({
+    caller,
+    getDoc: (collection, docId, token) => db.getDoc(collection, docId, token),
+  });
+  const isAdmin = adminVerdict.allowed;
 
   const teacherStatus = String(userDoc?.teacherStatus || '').trim().toLowerCase();
   const isTeacherRevokedOrPending =
@@ -230,24 +472,18 @@ async function loadTeacherWorkspaceContext(params: {
   teacherUid: string;
   occurrenceDate: string;
   idToken: string;
+  includeRecipients?: boolean;
 }): Promise<LoadedAcademicContext> {
-  const { db, teacherUid, occurrenceDate, idToken } = params;
+  const { db, teacherUid, occurrenceDate, idToken, includeRecipients = true } = params;
 
+  // Phase 1: Teacher assignments + date-scoped operational records + teacher profile
   const [
     teacherAssignmentsRaw,
-    allSchedules,
-    allSubjects,
-    allSections,
-    allClasses,
-    allEnrollments,
-    allUsers,
-    allCrAssignments,
-    allGrAssignments,
     dateExceptions,
     dateOverrides,
     dateAttendanceSessions,
     dateAssistantTasks,
-    dateOutbox,
+    teacherUserDoc,
   ] = await Promise.all([
     queryDocsWithFallback(
       db,
@@ -256,14 +492,6 @@ async function loadTeacherWorkspaceContext(params: {
       idToken,
       200
     ),
-    db.listDocs('schedules', idToken, 200).catch(() => []),
-    db.listDocs('subjects', idToken, 500).catch(() => []),
-    db.listDocs('sections', idToken, 300).catch(() => []),
-    db.listDocs('academicClasses', idToken, 200).catch(() => []),
-    db.listDocs('studentEnrollments', idToken, 1000).catch(() => []),
-    db.listDocs('users', idToken, 1000).catch(() => []),
-    db.listDocs('crAssignments', idToken, 300).catch(() => []),
-    db.listDocs('grAssignments', idToken, 300).catch(() => []),
     queryDocsWithFallback(
       db,
       'classScheduleExceptions',
@@ -292,47 +520,21 @@ async function loadTeacherWorkspaceContext(params: {
       idToken,
       200
     ),
-    queryDocsWithFallback(
-      db,
-      'notificationOutbox',
-      [{ field: 'occurrenceDate', value: occurrenceDate }],
-      idToken,
-      300
-    ),
+    db.getDoc('users', teacherUid, idToken).catch(() => null),
   ]);
 
   const activeAssignments = teacherAssignmentsRaw.filter(
     (a) => String(a.data?.status || '').toLowerCase() === 'active'
   );
-  const publishedSchedules = allSchedules.filter(
-    (s) => String(s.data?.status || '').toLowerCase() === 'published' && Array.isArray(s.data?.items)
-  );
-
-  const subjectsById = new Map<string, Record<string, any>>();
-  for (const s of allSubjects) subjectsById.set(s.id, s.data);
-
-  const sectionsById = new Map<string, Record<string, any>>();
-  for (const s of allSections) sectionsById.set(s.id, s.data);
-
-  const classesById = new Map<string, Record<string, any>>();
-  for (const c of allClasses) classesById.set(c.id, c.data);
-
-  const usersByUid = new Map<string, Record<string, any>>();
-  for (const u of allUsers) {
-    const uid = String(u.data?.uid || u.id || '').trim();
-    if (uid) usersByUid.set(uid, u.data);
-  }
-
-  const activeCrAssignments = allCrAssignments.filter(
-    (c) => String(c.data?.status || '').toLowerCase() === 'active'
-  );
-  const activeGrAssignments = allGrAssignments.filter(
-    (g) => String(g.data?.status || '').toLowerCase() === 'active'
-  );
 
   const exceptionsById = new Map<string, ClassScheduleExceptionDoc>();
+  const neededOutboxIds = new Set<string>();
   for (const exc of dateExceptions) {
-    exceptionsById.set(exc.id, { ...(exc.data as ClassScheduleExceptionDoc), id: exc.id });
+    const typed = { ...(exc.data as ClassScheduleExceptionDoc), id: exc.id };
+    exceptionsById.set(exc.id, typed);
+    if (typed.notificationOutboxId && (!typed.teacherUid || typed.teacherUid === teacherUid)) {
+      neededOutboxIds.add(String(typed.notificationOutboxId).trim());
+    }
   }
 
   const overridesById = new Map<string, ScheduleOverrideItem>();
@@ -345,9 +547,189 @@ async function loadTeacherWorkspaceContext(params: {
     attendanceSessionsById.set(att.id, { ...att.data, id: att.id });
   }
 
+  const usersByUid = new Map<string, Record<string, any>>();
+  if (teacherUserDoc) {
+    const uid = String(teacherUserDoc.uid || teacherUid).trim();
+    if (uid) usersByUid.set(uid, teacherUserDoc);
+  }
+
+  if (activeAssignments.length === 0) {
+    return {
+      activeAssignments: [],
+      publishedSchedules: [],
+      subjectsById: new Map(),
+      sectionsById: new Map(),
+      classesById: new Map(),
+      enrollments: [],
+      usersByUid,
+      activeCrAssignments: [],
+      activeGrAssignments: [],
+      exceptionsById,
+      overridesById,
+      attendanceSessionsById,
+      assistantTasks: dateAssistantTasks,
+      outboxById: new Map(),
+    };
+  }
+
+  // Phase 2A: Fetch ONLY the subjects & notification outbox documents referenced by active assignments / exceptions
+  const subjectIds = Array.from(
+    new Set(
+      activeAssignments
+        .map((a) => String(a.data?.subjectId || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  const [publicOfferings, scopedSubjects, neededOutboxDocs] = await Promise.all([
+    queryDocsByIds(db, 'publicSubjectOfferings', subjectIds, idToken),
+    queryDocsByIds(db, 'subjects', subjectIds, idToken),
+    queryDocsByIds(db, 'notificationOutbox', Array.from(neededOutboxIds), idToken),
+  ]);
+
+  const subjectsById = new Map<string, Record<string, any>>();
+  for (const s of publicOfferings) subjectsById.set(s.id, s.data);
+  for (const s of scopedSubjects) subjectsById.set(s.id, s.data);
+
   const outboxById = new Map<string, NotificationOutboxDoc>();
-  for (const ob of dateOutbox) {
+  for (const ob of neededOutboxDocs) {
     outboxById.set(ob.id, { ...(ob.data as NotificationOutboxDoc), id: ob.id });
+  }
+
+  // Collect exact sectionIds, classIds, and assignedClass labels for Phase 2B
+  const sectionIds = new Set<string>();
+  const academicClassIds = new Set<string>();
+  const assignedClassLabels = new Set<string>();
+
+  for (const a of activeAssignments) {
+    const data = a.data || {};
+    const subjDoc = subjectsById.get(String(data.subjectId || '').trim());
+    const secId = String(data.sectionId || subjDoc?.sectionId || '').trim();
+    const clsId = String(data.academicClassId || data.classId || subjDoc?.classId || '').trim();
+    const label = String(data.assignedClass || subjDoc?.assignedClass || '').trim();
+    if (secId) sectionIds.add(secId);
+    if (clsId) academicClassIds.add(clsId);
+    if (label) assignedClassLabels.add(label);
+  }
+
+  const sectionIdList = Array.from(sectionIds);
+  const classIdList = Array.from(academicClassIds);
+  const labelList = Array.from(assignedClassLabels);
+  const deterministicScheduleIds = labelList.map(
+    (label) => `schedule_${cleanScheduleClassKey(label)}`
+  );
+
+  // Phase 2B: Fetch ONLY referenced sections, classes, and published schedules
+  const [sectionDocs, classDocs, schedulesBySection, schedulesByDeterministicId] =
+    await Promise.all([
+      sectionIdList.length > 0
+        ? queryDocsByIds(db, 'publicSections', sectionIdList, idToken).then(async (pub) => {
+            const foundIds = new Set(pub.map((d) => d.id));
+            const missingIds = sectionIdList.filter((id) => !foundIds.has(id));
+            if (missingIds.length === 0) return pub;
+            const priv = await queryDocsByIds(db, 'sections', missingIds, idToken);
+            return [...pub, ...priv];
+          })
+        : db
+            .listDocs('publicSections', idToken, 200)
+            .catch(() => [])
+            .then((pub) =>
+              pub.length > 0 ? pub : db.listDocs('sections', idToken, 200).catch(() => [])
+            ),
+      classIdList.length > 0
+        ? queryDocsByIds(db, 'academicClasses', classIdList, idToken)
+        : db.listDocs('academicClasses', idToken, 100).catch(() => []),
+      sectionIdList.length > 0
+        ? queryDocsInChunks(db, 'schedules', 'sectionId', sectionIdList, idToken, 50)
+        : Promise.resolve([]),
+      deterministicScheduleIds.length > 0
+        ? queryDocsByIds(db, 'schedules', deterministicScheduleIds, idToken)
+        : Promise.resolve([]),
+    ]);
+
+  const scheduleMap = new Map<string, { id: string; data: Record<string, any> }>();
+  for (const s of schedulesBySection) scheduleMap.set(s.id, s);
+  for (const s of schedulesByDeterministicId) scheduleMap.set(s.id, s);
+
+  // For any assignment label that didn't match either sectionId or deterministic ID, query by classId
+  const matchedLabels = new Set<string>();
+  const matchedSections = new Set<string>();
+  for (const s of scheduleMap.values()) {
+    const sc = String(s.data?.classId || '').trim();
+    const ss = String(s.data?.sectionId || '').trim();
+    if (sc) matchedLabels.add(cleanScheduleClassKey(sc));
+    if (ss) matchedSections.add(ss);
+  }
+  const uncoveredLabels = labelList.filter((lbl) => !matchedLabels.has(cleanScheduleClassKey(lbl)));
+  if (uncoveredLabels.length > 0 && sectionIdList.some((id) => !matchedSections.has(id))) {
+    const byClassLabel = await queryDocsInChunks(db, 'schedules', 'classId', uncoveredLabels, idToken, 20);
+    for (const s of byClassLabel) scheduleMap.set(s.id, s);
+  } else if (sectionIdList.length === 0 && labelList.length === 0) {
+    const fallbackSchedules = await db.listDocs('schedules', idToken, 100).catch(() => []);
+    for (const s of fallbackSchedules) scheduleMap.set(s.id, s);
+  }
+
+  const publishedSchedules = Array.from(scheduleMap.values()).filter(
+    (s) => String(s.data?.status || '').toLowerCase() === 'published' && Array.isArray(s.data?.items)
+  );
+
+  const sectionsById = new Map<string, Record<string, any>>();
+  for (const s of sectionDocs) sectionsById.set(s.id, s.data);
+
+  const classesById = new Map<string, Record<string, any>>();
+  for (const c of classDocs) classesById.set(c.id, c.data);
+
+  let allEnrollments: Array<{ id: string; data: Record<string, any> }> = [];
+  let activeCrAssignments: Array<{ id: string; data: Record<string, any> }> = [];
+  let activeGrAssignments: Array<{ id: string; data: Record<string, any> }> = [];
+
+  if (includeRecipients && (sectionIdList.length > 0 || labelList.length > 0)) {
+    const resolvedBySection = await Promise.all([
+      sectionIdList.length > 0
+        ? queryDocsInChunks(db, 'studentEnrollments', 'sectionId', sectionIdList, idToken, 500)
+        : queryDocsInChunks(db, 'studentEnrollments', 'assignedClass', labelList, idToken, 500),
+      sectionIdList.length > 0
+        ? queryDocsInChunks(db, 'crAssignments', 'sectionId', sectionIdList, idToken, 50)
+        : queryDocsInChunks(db, 'crAssignments', 'assignedClass', labelList, idToken, 50),
+      sectionIdList.length > 0
+        ? queryDocsInChunks(db, 'grAssignments', 'sectionId', sectionIdList, idToken, 50)
+        : queryDocsInChunks(db, 'grAssignments', 'assignedClass', labelList, idToken, 50),
+      sectionIdList.length > 0
+        ? queryDocsInChunks(db, 'users', 'sectionId', sectionIdList, idToken, 500)
+        : queryDocsInChunks(db, 'users', 'assignedClass', labelList, idToken, 500),
+    ]);
+    allEnrollments = resolvedBySection[0];
+    activeCrAssignments = resolvedBySection[1].filter(
+      (c) => String(c.data?.status || '').toLowerCase() === 'active'
+    );
+    activeGrAssignments = resolvedBySection[2].filter(
+      (g) => String(g.data?.status || '').toLowerCase() === 'active'
+    );
+    for (const u of resolvedBySection[3]) {
+      const uid = String(u.data?.uid || u.id || '').trim();
+      if (uid) usersByUid.set(uid, u.data);
+    }
+    const missingUids = new Set<string>();
+    for (const e of allEnrollments) {
+      const uid = String(e.data?.studentUid || e.data?.uid || '').trim();
+      if (uid && !usersByUid.has(uid)) missingUids.add(uid);
+    }
+    for (const c of activeCrAssignments) {
+      const uid = String(c.data?.userUid || c.data?.uid || c.data?.studentUid || '').trim();
+      if (uid && !usersByUid.has(uid)) missingUids.add(uid);
+    }
+    for (const g of activeGrAssignments) {
+      const uid = String(g.data?.userUid || g.data?.uid || g.data?.studentUid || '').trim();
+      if (uid && !usersByUid.has(uid)) missingUids.add(uid);
+    }
+    if (missingUids.size > 0) {
+      const missingList = Array.from(missingUids);
+      const extraUsers = await queryDocsInChunks(db, 'users', 'uid', missingList, idToken, 30);
+      for (const u of extraUsers) {
+        const uid = String(u.data?.uid || u.id || '').trim();
+        if (uid) usersByUid.set(uid, u.data);
+      }
+    }
   }
 
   return {
@@ -522,9 +904,18 @@ function aggregateTeacherScheduledClassesForDate(params: {
   occurrenceDate: string;
   nowMs: number;
   callerIsAdmin: boolean;
+  skipRecipientCount?: boolean;
 }): TeacherScheduledClassItem[] {
-  const { ctx, teacherUid, teacherName, teacherEmail, occurrenceDate, nowMs, callerIsAdmin } =
-    params;
+  const {
+    ctx,
+    teacherUid,
+    teacherName,
+    teacherEmail,
+    occurrenceDate,
+    nowMs,
+    callerIsAdmin,
+    skipRecipientCount = false,
+  } = params;
   const targetWeekday = getWeekdayForDateString(occurrenceDate);
   const dayOfWeekName = getWeekdayDisplayName(targetWeekday);
 
@@ -541,6 +932,9 @@ function aggregateTeacherScheduledClassesForDate(params: {
     sectionName: string;
     assignedClass: string;
   }) => {
+    if (skipRecipientCount) {
+      return { recipients: [], crIncluded: false };
+    }
     const cacheKey =
       sectionContext.sectionId || cleanScheduleClassKey(sectionContext.assignedClass);
     const cached = recipientCache.get(cacheKey);
@@ -883,6 +1277,8 @@ async function processOutboxDelivery(params: {
             displayTime: outbox.displayTime,
             room: outbox.room,
             teacherUid: outbox.teacherUid,
+            senderUid: outbox.teacherUid,
+            senderRole: 'teacher',
             teacherName: outbox.teacherName,
             cancellationReason: outbox.reason,
             cancellationNote: outbox.note,
@@ -967,6 +1363,68 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
   const now = options.now || (() => Date.now());
   const chunkSize = Math.max(1, options.notificationChunkSize || DEFAULT_NOTIFICATION_CHUNK_SIZE);
 
+  // Bounded short-lived server caches (scoped strictly by section / teacher+date)
+  const SECTION_RECIPIENTS_CACHE_TTL_MS = 10 * 60 * 1000;
+  const TODAYS_RESPONSE_CACHE_TTL_MS = 20 * 1000;
+  const sectionRecipientsCache = new Map<
+    string,
+    { resolvedAtMs: number; count: number; crIncluded: boolean }
+  >();
+  const todaysResponseCache = new Map<string, { cachedAtMs: number; payload: Record<string, any> }>();
+
+  const getSectionRecipientsCountCached = async (params: {
+    idToken: string;
+    nowMs: number;
+    bypassCache?: boolean;
+    sectionContext: {
+      sectionId: string;
+      className: string;
+      sectionName: string;
+      assignedClass: string;
+    };
+  }): Promise<{ count: number; crIncluded: boolean }> => {
+    const cacheKey =
+      String(params.sectionContext.sectionId || '').trim() ||
+      `lbl:${cleanScheduleClassKey(params.sectionContext.assignedClass)}`;
+    const existing = sectionRecipientsCache.get(cacheKey);
+    if (
+      !params.bypassCache &&
+      existing &&
+      params.nowMs - existing.resolvedAtMs < SECTION_RECIPIENTS_CACHE_TTL_MS
+    ) {
+      return { count: existing.count, crIncluded: existing.crIncluded };
+    }
+    const resolved = await resolveScopedSectionRecipients({
+      db,
+      idToken: params.idToken,
+      sectionContext: params.sectionContext,
+    });
+    if (sectionRecipientsCache.size >= 500) {
+      const oldestKey = sectionRecipientsCache.keys().next().value;
+      if (oldestKey) sectionRecipientsCache.delete(oldestKey);
+    }
+    const entry = {
+      resolvedAtMs: params.nowMs,
+      count: resolved.recipients.length,
+      crIncluded: resolved.crIncluded,
+    };
+    sectionRecipientsCache.set(cacheKey, entry);
+    return { count: entry.count, crIncluded: entry.crIncluded };
+  };
+
+  const invalidateTeacherTodayCache = (teacherUid?: string | null) => {
+    if (!teacherUid) {
+      todaysResponseCache.clear();
+      return;
+    }
+    const prefix = `${teacherUid}:`;
+    for (const key of todaysResponseCache.keys()) {
+      if (key.startsWith(prefix)) {
+        todaysResponseCache.delete(key);
+      }
+    }
+  };
+
   const handleError = (res: Response, err: unknown) => {
     if (err instanceof ApiError) {
       res.status(err.status).json({
@@ -977,12 +1435,12 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
       });
       return;
     }
-    const message = err instanceof Error ? err.message : 'Unexpected server error.';
-    console.error('[ClassCancellationRouter Error]', message);
+    const correlationId = logSanitizedServerError('classCancellation', err);
     res.status(500).json({
       success: false,
       code: 'INTERNAL_ERROR',
       error: 'Unable to complete the class schedule action right now.',
+      correlationId,
     });
   };
 
@@ -1009,12 +1467,26 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         actor.isAdmin && typeof req.query.teacherUid === 'string' && req.query.teacherUid.trim()
           ? req.query.teacherUid.trim()
           : actor.uid;
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+
+      const todayCacheKey = `${targetTeacherUid}:${requestedDate}`;
+      if (!forceRefresh) {
+        const cached = todaysResponseCache.get(todayCacheKey);
+        if (cached && nowMs - cached.cachedAtMs < TODAYS_RESPONSE_CACHE_TTL_MS) {
+          res.json({
+            ...cached.payload,
+            serverTimeKarachi: karachi.time,
+          });
+          return;
+        }
+      }
 
       const ctx = await loadTeacherWorkspaceContext({
         db,
         teacherUid: targetTeacherUid,
         occurrenceDate: requestedDate,
         idToken: caller.idToken,
+        includeRecipients: false,
       });
 
       if (!actor.isAdmin && !actor.isActiveTeacher && ctx.activeAssignments.length === 0) {
@@ -1037,13 +1509,53 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         occurrenceDate: requestedDate,
         nowMs,
         callerIsAdmin: actor.isAdmin,
+        skipRecipientCount: true,
       });
+
+      // Resolve recipient counts strictly for the unique sections scheduled today
+      const uniqueSectionContexts = new Map<
+        string,
+        { sectionId: string; className: string; sectionName: string; assignedClass: string }
+      >();
+      for (const item of classes) {
+        const key = item.sectionId || `lbl:${cleanScheduleClassKey(item.assignedClass)}`;
+        if (!uniqueSectionContexts.has(key)) {
+          uniqueSectionContexts.set(key, {
+            sectionId: item.sectionId,
+            className: item.className,
+            sectionName: item.sectionName,
+            assignedClass: item.assignedClass,
+          });
+        }
+      }
+
+      const resolvedCountsByKey = new Map<string, { count: number; crIncluded: boolean }>();
+      await Promise.all(
+        Array.from(uniqueSectionContexts.entries()).map(async ([key, sectionContext]) => {
+          const info = await getSectionRecipientsCountCached({
+            idToken: caller.idToken,
+            nowMs,
+            bypassCache: forceRefresh,
+            sectionContext,
+          });
+          resolvedCountsByKey.set(key, info);
+        })
+      );
+
+      for (const item of classes) {
+        const key = item.sectionId || `lbl:${cleanScheduleClassKey(item.assignedClass)}`;
+        const countInfo = resolvedCountsByKey.get(key);
+        if (countInfo) {
+          item.enrolledStudentCount = countInfo.count;
+          item.crIncludedInCount = countInfo.crIncluded;
+        }
+      }
 
       const historyExceptions = Array.from(ctx.exceptionsById.values())
         .filter((e) => e.teacherUid === targetTeacherUid)
         .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
 
-      res.json({
+      const responsePayload = {
         success: true,
         serverDate: karachi.dateString,
         requestedDate,
@@ -1061,7 +1573,15 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
           restored: classes.filter((c) => c.lifecycleStatus === 'restored').length,
         },
         todayHistory: historyExceptions,
-      });
+      };
+
+      if (todaysResponseCache.size >= 250) {
+        const oldestKey = todaysResponseCache.keys().next().value;
+        if (oldestKey) todaysResponseCache.delete(oldestKey);
+      }
+      todaysResponseCache.set(todayCacheKey, { cachedAtMs: nowMs, payload: responsePayload });
+
+      res.json(responsePayload);
     } catch (err) {
       handleError(res, err);
     }
@@ -1096,6 +1616,7 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         teacherUid: actor.uid,
         occurrenceDate: requestedDate,
         idToken: caller.idToken,
+        includeRecipients: false,
       });
 
       const classes = aggregateTeacherScheduledClassesForDate({
@@ -1106,6 +1627,7 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         occurrenceDate: requestedDate,
         nowMs,
         callerIsAdmin: actor.isAdmin,
+        skipRecipientCount: true,
       });
 
       const found = classes.find((c) => c.exceptionId === exceptionId);
@@ -1116,6 +1638,21 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
           'Scheduled class occurrence not found or not assigned to your account.'
         );
       }
+
+      // Fresh live recipient count for ONLY this occurrence's section inside the modal
+      const freshCount = await getSectionRecipientsCountCached({
+        idToken: caller.idToken,
+        nowMs,
+        bypassCache: true,
+        sectionContext: {
+          sectionId: found.sectionId,
+          className: found.className,
+          sectionName: found.sectionName,
+          assignedClass: found.assignedClass,
+        },
+      });
+      found.enrolledStudentCount = freshCount.count;
+      found.crIncludedInCount = freshCount.crIncluded;
 
       res.json({
         success: true,
@@ -1173,12 +1710,13 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         note: body.note ?? body.cancellationNote,
       });
 
-      // Load teacher workspace & verify strict active assignment + published schedule entry
+      // Load teacher workspace & verify strict active assignment + published schedule entry (without scanning rosters)
       const ctx = await loadTeacherWorkspaceContext({
         db,
         teacherUid: actor.uid,
         occurrenceDate,
         idToken: caller.idToken,
+        includeRecipients: false,
       });
 
       if (!actor.isAdmin && ctx.activeAssignments.length === 0) {
@@ -1197,6 +1735,7 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         occurrenceDate,
         nowMs,
         callerIsAdmin: actor.isAdmin,
+        skipRecipientCount: true,
       });
 
       let targetItem = teacherClasses.find((item) => {
@@ -1359,18 +1898,16 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         );
       }
 
-      // Resolve exact section recipients (enrolled students + active section CR + GR)
-      const recipientResolution = resolveActiveSectionRecipients({
+      // Resolve exact section recipients strictly scoped to this cancelled occurrence's section
+      const recipientResolution = await resolveScopedSectionRecipients({
+        db,
+        idToken: caller.idToken,
         sectionContext: {
           sectionId: targetItem.sectionId,
           className: targetItem.className,
           sectionName: targetItem.sectionName,
           assignedClass: targetItem.assignedClass,
         },
-        enrollments: ctx.enrollments,
-        usersByUid: ctx.usersByUid,
-        activeCrAssignments: ctx.activeCrAssignments,
-        activeGrAssignments: ctx.activeGrAssignments,
       });
 
       const recipientsByUid = new Map<string, NotificationRecipientCandidate>();
@@ -1794,6 +2331,11 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         ).catch(() => {});
       }
 
+      invalidateTeacherTodayCache(actor.uid);
+      if (targetItem.teacherUid && targetItem.teacherUid !== actor.uid) {
+        invalidateTeacherTodayCache(targetItem.teacherUid);
+      }
+
       res.json({
         success: true,
         idempotent: false,
@@ -1856,18 +2398,11 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
           );
         }
         // Verify teacher's assignment is still active
-        const assignments = await queryDocsWithFallback(
+        const hasActive = await verifyTeacherHasActiveExceptionAssignment(
           db,
-          'subjectTeacherAssignments',
-          [
-            { field: 'teacherUid', value: actor.uid },
-            { field: 'subjectId', value: existingExc.subjectId },
-          ],
-          caller.idToken,
-          50
-        );
-        const hasActive = assignments.some(
-          (a) => String(a.data?.status || '').toLowerCase() === 'active'
+          actor.uid,
+          existingExc,
+          caller.idToken
         );
         if (!hasActive) {
           throw new ApiError(
@@ -1917,35 +2452,16 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         );
       }
 
-      // Resolve exact active section students + CR + GR for restoration notification
-      const [allEnrollments, allUsers, allCrAssignments, allGrAssignments] = await Promise.all([
-        db.listDocs('studentEnrollments', caller.idToken, 1000).catch(() => []),
-        db.listDocs('users', caller.idToken, 1000).catch(() => []),
-        db.listDocs('crAssignments', caller.idToken, 300).catch(() => []),
-        db.listDocs('grAssignments', caller.idToken, 300).catch(() => []),
-      ]);
-
-      const usersByUid = new Map<string, Record<string, any>>();
-      for (const u of allUsers) {
-        const uid = String(u.data?.uid || u.id || '').trim();
-        if (uid) usersByUid.set(uid, u.data);
-      }
-
-      const recipientResolution = resolveActiveSectionRecipients({
+      // Resolve exact active section students + CR + GR strictly scoped to this section
+      const recipientResolution = await resolveScopedSectionRecipients({
+        db,
+        idToken: caller.idToken,
         sectionContext: {
           sectionId: existingExc.sectionId,
           className: existingExc.className,
           sectionName: existingExc.sectionName,
           assignedClass: existingExc.assignedClass,
         },
-        enrollments: allEnrollments,
-        usersByUid,
-        activeCrAssignments: allCrAssignments.filter(
-          (c) => String(c.data?.status || '').toLowerCase() === 'active'
-        ),
-        activeGrAssignments: allGrAssignments.filter(
-          (g) => String(g.data?.status || '').toLowerCase() === 'active'
-        ),
       });
 
       const recipientsByUid = new Map<string, NotificationRecipientCandidate>();
@@ -2015,12 +2531,13 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
           updatedAt: nowIso,
         };
 
+        const currentOverride = await tx.getDoc('scheduleOverrides', exceptionId);
+
         await tx.setDoc('classScheduleExceptions', exceptionId, updatedException);
 
         // Update scheduleOverrides to 'restored' so scheduleEngine, Student Portal,
         // Weekly Timetable, and Smart Live Attendance immediately treat the slot as active again
         // without creating duplicate recurring timetable entries.
-        const currentOverride = await tx.getDoc('scheduleOverrides', exceptionId);
         await tx.setDoc('scheduleOverrides', exceptionId, {
           ...(currentOverride || {}),
           id: exceptionId,
@@ -2202,6 +2719,11 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         ).catch(() => {});
       }
 
+      invalidateTeacherTodayCache(actor.uid);
+      if (existingExc.teacherUid && existingExc.teacherUid !== actor.uid) {
+        invalidateTeacherTodayCache(existingExc.teacherUid);
+      }
+
       res.json({
         success: true,
         idempotent: false,
@@ -2270,18 +2792,11 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
             'Only the assigned teacher or Master Admin can push alerts for this cancelled class.'
           );
         }
-        const assignments = await queryDocsWithFallback(
+        const hasActive = await verifyTeacherHasActiveExceptionAssignment(
           db,
-          'subjectTeacherAssignments',
-          [
-            { field: 'teacherUid', value: actor.uid },
-            { field: 'subjectId', value: existingExc.subjectId },
-          ],
-          caller.idToken,
-          50
-        );
-        const hasActive = assignments.some(
-          (a) => String(a.data?.status || '').toLowerCase() === 'active'
+          actor.uid,
+          existingExc,
+          caller.idToken
         );
         if (!hasActive) {
           throw new ApiError(
@@ -2292,34 +2807,15 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         }
       }
 
-      const [allEnrollments, allUsers, allCrAssignments, allGrAssignments] = await Promise.all([
-        db.listDocs('studentEnrollments', caller.idToken, 1000).catch(() => []),
-        db.listDocs('users', caller.idToken, 1000).catch(() => []),
-        db.listDocs('crAssignments', caller.idToken, 300).catch(() => []),
-        db.listDocs('grAssignments', caller.idToken, 300).catch(() => []),
-      ]);
-
-      const usersByUid = new Map<string, Record<string, any>>();
-      for (const u of allUsers) {
-        const uid = String(u.data?.uid || u.id || '').trim();
-        if (uid) usersByUid.set(uid, u.data);
-      }
-
-      const recipientResolution = resolveActiveSectionRecipients({
+      const recipientResolution = await resolveScopedSectionRecipients({
+        db,
+        idToken: caller.idToken,
         sectionContext: {
           sectionId: existingExc.sectionId,
           className: existingExc.className,
           sectionName: existingExc.sectionName,
           assignedClass: existingExc.assignedClass,
         },
-        enrollments: allEnrollments,
-        usersByUid,
-        activeCrAssignments: allCrAssignments.filter(
-          (c) => String(c.data?.status || '').toLowerCase() === 'active'
-        ),
-        activeGrAssignments: allGrAssignments.filter(
-          (g) => String(g.data?.status || '').toLowerCase() === 'active'
-        ),
       });
 
       const nextManualCount = (Number(existingExc.manualAlertCount) || 0) + 1;
@@ -2459,6 +2955,11 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         canRetry: false,
       };
 
+      invalidateTeacherTodayCache(actor.uid);
+      if (existingExc.teacherUid && existingExc.teacherUid !== actor.uid) {
+        invalidateTeacherTodayCache(existingExc.teacherUid);
+      }
+
       res.json({
         success: true,
         exception: updatedException,
@@ -2520,6 +3021,11 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         chunkSize,
         onBeforeNotificationWrite: options.onBeforeNotificationWrite,
       });
+
+      invalidateTeacherTodayCache(actor.uid);
+      if (outboxDoc.teacherUid && outboxDoc.teacherUid !== actor.uid) {
+        invalidateTeacherTodayCache(outboxDoc.teacherUid);
+      }
 
       res.json({
         success: true,

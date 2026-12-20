@@ -18,12 +18,11 @@ import {
   CropParams,
   DecodedImageSource,
   PreparedAvatarResult,
-  ProfileImageOperationState,
   computeDraggedCropOffsets,
   computeSquareCropRect,
+  enqueueBackgroundProfileImageUpload,
   removeProfileImage,
   renderOptimizedAvatarBlob,
-  uploadProfileImage,
   validateAndDecodeProfileImage,
 } from '../../lib/profileImageService';
 import { UserAvatar } from '../common/UserAvatar';
@@ -43,16 +42,6 @@ interface ProfileImageModalProps {
 }
 
 const PREVIEW_CANVAS_SIZE = 240;
-
-const STAGE_LABEL_MAP: Record<ProfileImageOperationState, string> = {
-  idle: '',
-  validating: 'Validating image file and format...',
-  preparing: 'Preparing 512×512 optimized photo...',
-  uploading: 'Uploading securely to Cloudinary...',
-  savingMetadata: 'Saving profile record...',
-  success: 'Your profile photo has been updated successfully.',
-  error: 'Update could not be completed.',
-};
 
 export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
   isOpen,
@@ -74,9 +63,7 @@ export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
 
   // Strict concurrency & single-submission guards
   const operationLockRef = useRef<boolean>(false);
-  const activeOpIdRef = useRef<number>(0);
   const selectionSeqRef = useRef<number>(0);
-  const abortControllerRef = useRef<AbortController | null>(null);
   const preparedCacheRef = useRef<{
     key: string;
     result: PreparedAvatarResult;
@@ -87,8 +74,8 @@ export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
   const [crop, setCrop] = useState<CropParams>({ zoom: 1, offsetX: 0, offsetY: 0 });
   const [isDragging, setIsDragging] = useState(false);
 
-  const [operationState, setOperationState] = useState<ProfileImageOperationState>('idle');
-  const [uploadProgress, setUploadProgress] = useState(0);
+  const [isValidatingFile, setIsValidatingFile] = useState(false);
+  const [isPreparingSave, setIsPreparingSave] = useState(false);
   const [isRemoving, setIsRemoving] = useState(false);
   const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -103,13 +90,10 @@ export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
     };
   }, [decoded]);
 
-  // Reset modal transient state & abort any pending upload on close
+  // Reset modal transient state on close (never aborts background CDN upload once queued)
   useEffect(() => {
     if (!isOpen) {
-      abortControllerRef.current?.abort();
-      abortControllerRef.current = null;
       operationLockRef.current = false;
-      activeOpIdRef.current += 1;
       preparedCacheRef.current = null;
 
       dragStartRef.current = null;
@@ -120,10 +104,10 @@ export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
       setDecoded(null);
       setSelectedFileName('');
       setCrop({ zoom: 1, offsetX: 0, offsetY: 0 });
-      setOperationState('idle');
+      setIsValidatingFile(false);
+      setIsPreparingSave(false);
       setIsRemoving(false);
       setConfirmRemoveOpen(false);
-      setUploadProgress(0);
       setErrorMsg(null);
       setStatusAnnouncement('');
       if (fileInputRef.current) {
@@ -135,12 +119,7 @@ export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, initialConfirmRemove]);
 
-  const isSaving =
-    operationState === 'validating' ||
-    operationState === 'preparing' ||
-    operationState === 'uploading' ||
-    operationState === 'savingMetadata';
-  const isBusy = isSaving || isRemoving;
+  const isBusy = isValidatingFile || isPreparingSave || isRemoving;
 
   // Escape key dismissal when idle
   useEffect(() => {
@@ -187,9 +166,8 @@ export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
     if (!file || operationLockRef.current) return;
     setErrorMsg(null);
     setConfirmRemoveOpen(false);
-    setOperationState('validating');
-    setUploadProgress(0);
-    setStatusAnnouncement(STAGE_LABEL_MAP.validating);
+    setIsValidatingFile(true);
+    setStatusAnnouncement('Validating image file and format...');
 
     try {
       const nextDecoded = await validateAndDecodeProfileImage(file);
@@ -201,13 +179,12 @@ export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
       setDecoded(nextDecoded);
       setSelectedFileName(file.name);
       setCrop({ zoom: 1, offsetX: 0, offsetY: 0 });
-      setOperationState('idle');
       setStatusAnnouncement('Photo loaded. Drag to position and adjust zoom before saving.');
     } catch (err: any) {
-      setOperationState('error');
       setErrorMsg(err?.message || 'Image could not be prepared. Please select another image.');
       setStatusAnnouncement(err?.message || 'Image validation failed.');
     } finally {
+      setIsValidatingFile(false);
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
@@ -253,93 +230,42 @@ export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
     } catch {}
   };
 
-  const handleCancelUpload = () => {
-    abortControllerRef.current?.abort();
-  };
-
   const handleSave = async () => {
     if (!decoded || isBusy || operationLockRef.current) return;
 
     operationLockRef.current = true;
-    const opId = ++activeOpIdRef.current;
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    setOperationState('preparing');
-    setUploadProgress(5);
+    setIsPreparingSave(true);
     setErrorMsg(null);
-    setStatusAnnouncement(STAGE_LABEL_MAP.preparing);
 
     try {
-      // Compress once per selected image + crop configuration and reuse on retry
+      // Compress once in high-quality WebP (up to 1024x1024) and hand off to background CDN uploader
       const cropKey = `${selectionSeqRef.current}:${crop.zoom.toFixed(2)}:${crop.offsetX.toFixed(3)}:${crop.offsetY.toFixed(3)}`;
       let prepared: PreparedAvatarResult;
       if (preparedCacheRef.current && preparedCacheRef.current.key === cropKey) {
         prepared = preparedCacheRef.current.result;
       } else {
         prepared = await renderOptimizedAvatarBlob(decoded, crop);
-        if (activeOpIdRef.current !== opId) return;
         preparedCacheRef.current = { key: cropKey, result: prepared };
       }
 
-      setUploadProgress(15);
-
-      const res = await uploadProfileImage(prepared, viewer.uid || '', {
+      const { optimisticMetadata } = enqueueBackgroundProfileImageUpload({
+        prepared,
+        uid: viewer.uid || viewer.id || '',
         previousProfileImage: currentProfileImage,
         portalContext,
         displayName: effectiveName,
         department: department || viewer.department,
-        signal: controller.signal,
-        onStateChange: (nextState) => {
-          if (activeOpIdRef.current !== opId) return;
-          setOperationState(nextState);
-          if (STAGE_LABEL_MAP[nextState]) {
-            setStatusAnnouncement(STAGE_LABEL_MAP[nextState]);
-          }
-        },
-        onProgress: (pct) => {
-          if (activeOpIdRef.current !== opId) return;
-          setUploadProgress(Math.max(15, pct));
-        },
       });
 
-      if (activeOpIdRef.current !== opId) return;
-
-      if (!res.success || !res.metadata) {
-        if (res.aborted) {
-          setOperationState('idle');
-          setUploadProgress(0);
-          setStatusAnnouncement('Upload cancelled.');
-        } else {
-          setOperationState('error');
-          setErrorMsg(res.error || 'Failed to save profile photo.');
-          setStatusAnnouncement(res.error || 'Failed to save profile photo.');
-        }
-        return;
-      }
-
-      setOperationState('success');
-      setUploadProgress(100);
-      setStatusAnnouncement(STAGE_LABEL_MAP.success);
-      onSaved(res.metadata, res.cleanupWarning);
+      onSaved(optimisticMetadata);
       onClose();
     } catch (err: any) {
-      if (activeOpIdRef.current !== opId) return;
-      if (err?.name === 'AbortError') {
-        setOperationState('idle');
-        setUploadProgress(0);
-        setStatusAnnouncement('Upload cancelled.');
-      } else {
-        const msg = err?.message || 'Unexpected error while saving profile photo.';
-        setOperationState('error');
-        setErrorMsg(msg);
-        setStatusAnnouncement(msg);
-      }
+      const msg = err?.message || 'Image could not be prepared. Please select another image.';
+      setErrorMsg(msg);
+      setStatusAnnouncement(msg);
     } finally {
-      if (activeOpIdRef.current === opId) {
-        operationLockRef.current = false;
-        abortControllerRef.current = null;
-      }
+      operationLockRef.current = false;
+      setIsPreparingSave(false);
     }
   };
 
@@ -468,7 +394,7 @@ export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
                 </div>
                 <p className="mt-2 flex items-center gap-1.5 text-[11px] font-medium text-[#806A56]">
                   <Move className="w-3.5 h-3.5" />
-                  Drag photo to center · Normalized to 512×512 WebP
+                  Drag photo to center · Saved as crisp WebP (up to 1024×1024)
                 </p>
                 {selectedFileName && (
                   <p className="text-[10px] text-[#806A56]/80 truncate max-w-[260px]">
@@ -533,21 +459,7 @@ export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
                 </div>
               </div>
 
-              {/* Upload Progress */}
-              {isSaving && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-semibold text-[#493222]">
-                    <span>{STAGE_LABEL_MAP[operationState]}</span>
-                    <span>{uploadProgress}%</span>
-                  </div>
-                  <div className="w-full h-2 rounded-full bg-[#EFE3D3] overflow-hidden">
-                    <div
-                      className="h-full bg-[#668064] transition-all duration-200 rounded-full"
-                      style={{ width: `${uploadProgress}%` }}
-                    />
-                  </div>
-                </div>
-              )}
+              {/* Background upload runs silently after Save & modal closes immediately */}
             </div>
           ) : (
             <div className="space-y-4">
@@ -578,7 +490,7 @@ export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
                       : 'Using default AWKUM initials avatar'}
                   </p>
                   <p className="text-[11px] text-[#806A56]">
-                    JPEG, PNG, or WebP · Max 5 MB · Saved as 512×512 private asset
+                    JPEG, PNG, or WebP · Max 5 MB · High-quality WebP up to 1024×1024
                   </p>
                 </div>
               </div>
@@ -662,52 +574,27 @@ export const ProfileImageModal: React.FC<ProfileImageModalProps> = ({
                 Choose Other
               </button>
               <div className="flex items-center gap-2">
-                {operationState === 'uploading' ? (
-                  <button
-                    type="button"
-                    onClick={handleCancelUpload}
-                    className="px-3.5 py-2 rounded-xl bg-[#FFF9F1] border border-[#C84B31]/30 text-xs font-semibold text-[#C84B31] hover:bg-[#C84B31]/10 cursor-pointer"
-                  >
-                    Cancel Upload
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => {
-                      if (decoded) decoded.cleanup();
-                      preparedCacheRef.current = null;
-                      setDecoded(null);
-                      setErrorMsg(null);
-                      setOperationState('idle');
-                      setUploadProgress(0);
-                    }}
-                    className="px-3.5 py-2 rounded-xl bg-[#FFF9F1] border border-[#E6D8C7] text-xs font-semibold text-[#5C493A] cursor-pointer disabled:opacity-50"
-                  >
-                    Cancel
-                  </button>
-                )}
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    if (decoded) decoded.cleanup();
+                    preparedCacheRef.current = null;
+                    setDecoded(null);
+                    setErrorMsg(null);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-[#FFF9F1] border border-[#E6D8C7] text-xs font-semibold text-[#5C493A] cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
                 <button
                   type="button"
                   disabled={isBusy}
                   onClick={handleSave}
                   className="px-4 py-2 rounded-xl bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-sm"
                 >
-                  {isSaving ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      {operationState === 'preparing'
-                        ? 'Preparing...'
-                        : operationState === 'savingMetadata'
-                        ? 'Saving...'
-                        : 'Uploading...'}
-                    </>
-                  ) : (
-                    <>
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      {operationState === 'error' ? 'Retry Save' : 'Save Photo'}
-                    </>
-                  )}
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Save Photo
                 </button>
               </div>
             </>

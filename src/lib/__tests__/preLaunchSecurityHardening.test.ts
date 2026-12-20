@@ -378,7 +378,7 @@ test('Push subscribe ignores spoofed req.body roles/section; push dispatch & bro
         'x-test-email': 'cr.a@awkum.edu.pk',
       },
       body: JSON.stringify({
-        category: 'announcements',
+        category: 'cancellations',
         title: 'Cross Section Attempt',
         body: 'Should be blocked',
         sectionId: 'sec_b',
@@ -396,7 +396,7 @@ test('Push subscribe ignores spoofed req.body roles/section; push dispatch & bro
         'x-test-email': 'cr.a@awkum.edu.pk',
       },
       body: JSON.stringify({
-        category: 'announcements',
+        category: 'cancellations',
         title: 'Cross UID Attempt',
         body: 'Should be blocked',
         recipientUids: ['stu_b'],
@@ -413,7 +413,7 @@ test('Push subscribe ignores spoofed req.body roles/section; push dispatch & bro
         'x-test-email': 'teacher.a@awkum.edu.pk',
       },
       body: JSON.stringify({
-        category: 'announcements',
+        category: 'assignments',
         title: 'Wrong Section',
         body: 'Should be blocked',
         sectionId: 'sec_b',
@@ -429,7 +429,7 @@ test('Push subscribe ignores spoofed req.body roles/section; push dispatch & bro
         'x-test-email': 'teacher.a@awkum.edu.pk',
       },
       body: JSON.stringify({
-        category: 'announcements',
+        category: 'assignments',
         title: 'Global Blast',
         body: 'Should be blocked',
       }),
@@ -445,7 +445,7 @@ test('Push subscribe ignores spoofed req.body roles/section; push dispatch & bro
         'x-test-email': 'cr.a@awkum.edu.pk',
       },
       body: JSON.stringify({
-        category: 'announcements',
+        category: 'cancellations',
         title: 'External Link',
         body: 'Should be blocked',
         sectionId: 'sec_a',
@@ -465,7 +465,7 @@ test('Push subscribe ignores spoofed req.body roles/section; push dispatch & bro
         'x-test-email': 'revoked@awkum.edu.pk',
       },
       body: JSON.stringify({
-        category: 'announcements',
+        category: 'assignments',
         title: 'Revoked Teacher',
         body: 'Should be blocked',
         sectionId: 'sec_a',
