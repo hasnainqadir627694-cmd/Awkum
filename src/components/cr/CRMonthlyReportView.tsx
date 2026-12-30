@@ -95,7 +95,7 @@ export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
   };
 
   return (
-    <div className="space-y-4 pb-20 md:pb-4">
+    <div className="space-y-4 md:pb-4">
       {/* Top Header */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -152,7 +152,7 @@ export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
       </div>
 
       {/* Month Navigation Bar */}
-      <div className="p-3 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl flex items-center justify-between">
+      <div className="p-3 student-card bg-white border border-[#E9E2D9] rounded-2xl flex items-center justify-between">
         <button
           type="button"
           onClick={handlePrevMonth}

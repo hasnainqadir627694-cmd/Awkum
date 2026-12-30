@@ -1,3 +1,4 @@
+import { AdminTableScroll } from './AdminTableScroll';
 import React, { useState, useEffect } from 'react';
 import {
   Users,
@@ -8,7 +9,6 @@ import {
   BookOpen,
   Image as ImageIcon,
   Shield,
-  Database,
   CheckCircle2,
   AlertCircle,
   Layers,
@@ -358,25 +358,21 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* 1. Header Banner */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-1">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">
-              Welcome back, Master Admin
-            </h1>
-            <span className="text-amber-600 text-lg">👑</span>
-          </div>
-          <p className="text-xs text-[#806A56] mt-0.5">
-            Admin-controlled academic governance over AWKUM ClassHub (Garden Campus Mardan)
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#EAF2E9] text-[#668064] text-xs font-bold rounded-full">
-            <span className="w-2 h-2 rounded-full bg-[#668064] animate-pulse" />
-            <Database className="w-3.5 h-3.5" />
-            Live Firestore Connected ({totalUsers} {totalUsers === 1 ? 'Account' : 'Accounts'})
-          </span>
+      <div>
+        <p className="text-xs font-semibold text-[#806A56]">AWKUM ClassHub · {totalUsers} registered accounts</p>
+        <h1 className="text-2xl font-bold text-[#38271C] mt-1">Admin dashboard</h1>
+        <div className="grid grid-cols-2 xl:grid-cols-4 gap-2.5 mt-4">
+          {[
+            { id: 'users', label: 'Manage users', icon: Users },
+            { id: 'classes', label: 'Classes & sections', icon: Layers },
+            { id: 'teachers', label: 'Assign teachers', icon: Briefcase },
+            { id: 'crs', label: 'Manage CR & GR', icon: UserCheck },
+          ].map(({ id, label, icon: Icon }) => (
+            <button key={id} onClick={() => onNavigate(id)}
+              className="flex items-center gap-2.5 text-left text-[13px] font-bold rounded-2xl p-3 border border-[#E6D8C7] bg-[#FFF9F1] hover:bg-[#F3E9DD] cursor-pointer">
+              <span className="p-2 rounded-xl bg-[#493222] text-white"><Icon size={17}/></span>{label}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -389,10 +385,10 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-xs sm:text-sm font-bold text-[#38271C]">
-                Firebase Authentication & User Registry Integrity
+                Account verification
               </h2>
               <span className="px-2 py-0.5 bg-[#EAF2E9] text-[#668064] text-[10px] font-bold rounded-full">
-                Real-Time Aggregates
+                Overview
               </span>
             </div>
             <div className="flex items-center gap-3 text-xs text-[#806A56] mt-1 flex-wrap">
@@ -453,7 +449,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
             <p className="text-[11px] text-[#806A56]">Live account breakdown by role</p>
           </div>
           <span className="text-[10px] font-bold text-[#668064] bg-[#EAF2E9] px-2.5 py-1 rounded-full shrink-0">
-            Real Database
+            By role
           </span>
         </div>
 
@@ -603,7 +599,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
       </div>
 
       {/* 2. Top Metric Cards (Real Database Counts) */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
+      <div className="grid grid-cols-2 sm:grid-cols-3 2xl:grid-cols-6 gap-3.5">
         {/* Total Users */}
         <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4 shadow-2xs hover:shadow-xs transition-shadow">
           <div className="flex items-center justify-between">
@@ -718,7 +714,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-sm sm:text-base font-bold text-[#38271C] flex items-center gap-2">
                 <Activity className="w-4 h-4 text-[#668064]" />
-                <span>Live Registered Users & Login Activity</span>
+                <span>Users & login activity</span>
               </h2>
               <span className="px-2.5 py-0.5 bg-[#EAF2E9] text-[#668064] text-[10px] font-bold rounded-full">
                 {nonAdminUsers.length} Registered
@@ -798,7 +794,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
             No registered users match the active filter or search query.
           </div>
         ) : (
-          <div className="overflow-x-auto border border-[#E6D8C7] rounded-2xl bg-white">
+          <AdminTableScroll label="Login activity" className="border border-[#E6D8C7] rounded-2xl bg-white">
             <table className="w-full text-left text-xs">
               <thead className="bg-[#F8F0E5]/80 text-[#806A56] uppercase text-[10px] tracking-wider font-bold border-b border-[#E6D8C7]">
                 <tr>
@@ -968,7 +964,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
                 })}
               </tbody>
             </table>
-          </div>
+          </AdminTableScroll>
         )}
       </div>
 
@@ -979,7 +975,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
           <div>
             <div className="flex items-center justify-between mb-4">
               <div>
-                <h2 className="text-sm font-bold text-[#38271C]">Curriculum Subjects Overview</h2>
+                <h2 className="text-sm font-bold text-[#38271C]">Subjects by class</h2>
                 <p className="text-[10px] text-[#806A56]">Configured Academic Courses</p>
               </div>
               <button
@@ -1151,7 +1147,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-xs">
           <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 max-w-lg w-full shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-[#E6D8C7]">
-              <h3 className="text-sm font-bold text-[#38271C]">Registered User Profile & Login Telemetry</h3>
+              <h3 className="text-sm font-bold text-[#38271C]">Account & login history</h3>
               <button
                 type="button"
                 onClick={() => setInspectedUser(null)}

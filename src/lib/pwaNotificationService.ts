@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './apiFetch';
 /**
  * PWA Device Notification & Web Push Manager for AWKUM ClassHub
  *

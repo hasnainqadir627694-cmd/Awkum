@@ -208,7 +208,7 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({
       <div>
         <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Settings & System Security</h1>
         <p className="text-xs text-[#806A56] mt-0.5">
-          System health verification, encryption status, and role-based governance policies
+          Review service health, account security and access policies.
         </p>
       </div>
 

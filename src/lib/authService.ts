@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './apiFetch';
 import {
   AdminUser,
   UserRole,
@@ -3155,7 +3156,7 @@ export async function fetchAuditLogs(
 ): Promise<AuditLogItem[]> {
   if (!db) return [];
 
-  const boundedLimit = Math.max(10, Math.min(250, Math.floor(maxLogs || 100)));
+  const boundedLimit = Math.max(1, Math.min(250, Math.floor(maxLogs || 100)));
   const cacheKey = `admin:auditLogs:${boundedLimit}`;
   if (options?.forceRefresh) {
     invalidateSharedCache('admin:auditLogs');

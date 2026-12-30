@@ -1,3 +1,4 @@
+import { StudentHeading } from '../common/StudentHeading';
 import React, { useState } from 'react';
 import {
   Clock,
@@ -117,7 +118,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
   };
 
   return (
-    <div className="space-y-4 pb-20 lg:pb-8">
+    <div className="space-y-4 lg:pb-8">
       {/* Toast Alert */}
       {toastMessage && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-[#493222] text-[#FFF9F1] px-4 py-2 rounded-full text-xs font-semibold shadow-lg flex items-center gap-2 animate-in fade-in slide-in-from-top-2">
@@ -128,14 +129,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
 
       {/* Screen Title & Manual Check Action */}
       <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-        <div>
-          <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-[#38271C]">
-            Weekly Timetable
-          </h2>
-          <p className="text-xs font-medium text-[#806A56] mt-0.5">
-            Recurring academic schedule · Manual sync for updates, live alerts for cancellations
-          </p>
-        </div>
+        <StudentHeading page="Schedule" title="Weekly Timetable" />
 
         {onCheckLatestSchedule && (
           <button
@@ -152,7 +146,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
 
       {/* Validity, Version & Sync Status Banner */}
       {(publishedSchedule || onCheckLatestSchedule || scheduleSyncStatus !== 'idle' || isOffline) && (
-        <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-3 sm:p-3.5 shadow-xs space-y-2">
+        <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-3 sm:p-3.5 shadow-xs space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-8 h-8 rounded-xl bg-[#F8F0E5] text-[#493222] flex items-center justify-center shrink-0">
@@ -600,7 +594,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
       {/* Reminder Configuration Modal */}
       {reminderModalClass && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs">
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 max-w-sm w-full shadow-2xl animate-in zoom-in-95">
+          <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-5 max-w-sm w-full shadow-2xl animate-in zoom-in-95">
             <div className="flex items-center gap-2.5 mb-3">
               <div className="p-2 rounded-xl bg-[#F8F0E5] text-[#493222]">
                 <Bell className="w-5 h-5" />

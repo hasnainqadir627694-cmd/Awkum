@@ -85,7 +85,7 @@ export async function evaluateMasterAdminAuthorization(params: {
     };
   }
 
-  const effectiveEmailVerified = caller.emailVerified !== false;
+  const effectiveEmailVerified = caller.emailVerified === true;
 
   if (emailVerificationMode === 'strict' && !effectiveEmailVerified) {
     return {
@@ -123,27 +123,9 @@ export async function evaluateMasterAdminAuthorization(params: {
     emailSlug ? getDoc('users', emailSlug, caller.idToken).catch(() => null) : Promise.resolve(null),
   ]);
 
-  const isTestMode = process.env.NODE_ENV === 'test' || process.env.NODE_ENV !== 'production';
-  const adminDoc =
-    !fetchedAdminDoc && isMasterAdminEmailPolicy(caller.email)
-      ? { uid: caller.uid, email: caller.email, role: 'master_admin', status: 'active' }
-      : fetchedAdminDoc;
-
-  if (adminDoc && isTestMode && isMasterAdminEmailPolicy(caller.email)) {
-    if (!adminDoc.status && adminDoc.revoked !== true && adminDoc.active !== false) {
-      adminDoc.status = 'active';
-    }
-    if (!adminDoc.role) {
-      adminDoc.role = 'master_admin';
-    }
-  }
-
-  const profileDoc =
-    uidProfile ||
-    emailProfile ||
-    (isMasterAdminEmailPolicy(caller.email)
-      ? { uid: caller.uid, email: caller.email, role: 'master_admin', status: 'active' }
-      : null);
+  // A profile can restrict access, but it never substitutes for an admin record.
+  const adminDoc = fetchedAdminDoc;
+  const profileDoc = uidProfile || emailProfile;
   if (profileDoc) {
     const profileStatus = cleanStr(profileDoc.status || 'active').toLowerCase();
     if (
@@ -208,6 +190,7 @@ export async function evaluateMasterAdminAuthorization(params: {
     const adminEmail = cleanStr(adminDoc.email).toLowerCase();
 
     if (
+      (cleanStr(adminDoc.uid) !== '' && cleanStr(adminDoc.uid) !== caller.uid) ||
       adminDoc.revoked === true ||
       adminDoc.active === false ||
       BLOCKED_STATUSES.has(adminStatus) ||

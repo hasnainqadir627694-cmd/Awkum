@@ -135,7 +135,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
   );
 
   return (
-    <div className="space-y-4 pb-20 md:pb-8">
+    <div className="space-y-4 md:pb-8">
       {/* Top Bar with Back Button */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -151,13 +151,13 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
       </div>
 
       {/* Subject Header Card */}
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4 sm:p-5 shadow-xs">
-        <h2 className="text-xl font-bold tracking-tight text-[#38271C]">
+      <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-4 sm:p-5 shadow-xs">
+        <h2 className="text-2xl sm:text-3xl font-bold tracking-tight first-letter:uppercase [overflow-wrap:anywhere] text-[#38271C]">
           {subject.name}
         </h2>
-        <p className="text-xs text-[#806A56] mt-0.5">
-          {subject.fullName}
-        </p>
+        {subject.fullName && subject.fullName !== subject.name && (
+          <p className="text-sm text-[#806A56] mt-1">{subject.fullName}</p>
+        )}
 
         <div className="grid grid-cols-2 gap-2 mt-4 pt-3 border-t border-[#E6D8C7] text-xs text-[#806A56]">
           <div className="flex items-center gap-2 min-w-0">
@@ -261,7 +261,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
 
           {/* Documents List */}
           {filteredDocs.length === 0 ? (
-            <div className="p-8 text-center bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl">
+            <div className="p-8 text-center student-card bg-white border border-[#E9E2D9] rounded-2xl">
               <FileText className="w-8 h-8 text-[#806A56] mx-auto mb-2" />
               <h4 className="text-xs font-bold text-[#38271C]">No documents found</h4>
               <p className="text-[11px] text-[#806A56] mt-0.5">
@@ -427,7 +427,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
 
           <div className="space-y-2.5 md:space-y-0 md:grid md:grid-cols-2 md:gap-4">
           {subjectAsgs.length === 0 ? (
-            <div className="p-8 text-center bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl">
+            <div className="p-8 text-center student-card bg-white border border-[#E9E2D9] rounded-2xl">
               <CheckSquare className="w-8 h-8 text-[#806A56] mx-auto mb-2 opacity-50" />
               <h4 className="text-xs font-bold text-[#38271C]">No assignments for this subject</h4>
               <p className="text-[11px] text-[#806A56] mt-0.5">
@@ -442,7 +442,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
               <div
                 key={asg.id}
                 onClick={() => onOpenAssignment(asg)}
-                className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl hover:border-[#493222] transition-colors cursor-pointer group shadow-2xs space-y-2.5"
+                className="p-4 student-card bg-white border border-[#E9E2D9] rounded-2xl hover:border-[#493222] transition-colors cursor-pointer group shadow-2xs space-y-2.5"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">

@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './apiFetch';
 import { db, auth } from './firebase';
 import {
   collection,

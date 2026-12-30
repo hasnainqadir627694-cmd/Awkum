@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './apiFetch';
 /**
  * Client service for Teacher Class Cancellation, Controlled Restoration,
  * Outbox Notification Retry, and Real-Time Student In-App Notification Sync.

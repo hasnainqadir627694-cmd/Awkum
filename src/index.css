@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./theme.css";
 
 @layer base {
   :root {
@@ -77,3 +78,81 @@
   }
 }
 
+
+/* Shared academic workspaces */
+:is(.student-shell, .rep-shell) {
+  background: linear-gradient(160deg, #f6efe5, #faf9f6 38rem);
+  font-variant-numeric: tabular-nums;
+}
+:is(.student-shell, .rep-shell) :focus-visible {
+  outline: 3px solid #a46a2b;
+  outline-offset: 3px;
+}
+:is(.student-shell, .rep-shell) .student-card {
+  border-radius: 1.25rem;
+  box-shadow: 0 2px 4px #49322204, 0 8px 26px -16px #49322224;
+}
+:is(.student-shell, .rep-shell) .student-card.cursor-pointer:hover {
+  border-color: #b3977c;
+  box-shadow: 0 8px 25px -12px #49322238;
+}
+.student-welcome {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 1.5rem;
+  padding: clamp(1.25rem, 3vw, 2rem);
+  color: #fffdf7;
+  background: linear-gradient(112deg, #37261e 5%, #5a392a 60%, #835839);
+  box-shadow: 0 10px 24px -14px #38271c88;
+}
+.student-welcome::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 0 42%;
+  background: repeating-radial-gradient(ellipse at 100% 130%, transparent 0 12px, #ffd99845 13px, transparent 14px 20px);
+  mask-image: linear-gradient(90deg, transparent, black);
+}
+@media (max-width: 767px) {
+  :is(.student-shell, .rep-shell) main { padding-inline: clamp(.75rem, 4vw, 1.25rem); }
+  :is(.student-shell, .rep-shell) main :is(input, select, textarea) { font-size: 1rem; }
+  :is(.student-shell, .rep-shell) main button { touch-action: manipulation; }
+  :is(.student-shell, .rep-shell) main .student-card { overflow-wrap: anywhere; }
+  :is(.student-shell, .rep-shell) main .text-\[10px\] { font-size: .6875rem; }
+  :is(.student-shell, .rep-shell) header { padding-top: calc(.625rem + env(safe-area-inset-top)); }
+}
+
+.rep-shell main h1:not(.student-welcome h1) {
+  font-size: clamp(1.25rem, 2vw, 1.625rem);
+  line-height: 1.25;
+  text-wrap: balance;
+}
+.rep-shell .rep-actions button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-content: center;
+  align-items: center;
+  column-gap: .75rem;
+  min-height: 5rem;
+}
+.rep-actions button > div:first-child {
+  grid-row: span 2;
+  margin-bottom: 0;
+}
+.rep-actions button:nth-child(4n + 1) > div:first-child { background: #e4efe6; color: #39624b; }
+.rep-actions button:nth-child(4n + 2) > div:first-child { background: #e5ecf7; color: #385d86; }
+.rep-actions button:nth-child(4n + 3) > div:first-child { background: #f9e9cf; color: #90551d; }
+.rep-actions button > span { white-space: normal; line-height: 1.35; }
+.rep-actions button > span:last-child { font-size: .72rem; color: #705843; }
+.rep-shell main .overflow-x-auto { overscroll-behavior-inline: contain; }
+@media (max-width: 479px), (min-width: 640px) and (max-width: 767px) {
+  .rep-shell .rep-actions button { grid-template-columns: 1fr; padding: .85rem; }
+  .rep-actions button > div:first-child { margin-bottom: .5rem; }
+}
+@media (max-width: 767px) {
+  .rep-shell main button { min-height: 2.5rem; }
+  .rep-shell main h1 { overflow-wrap: anywhere; }
+  .rep-shell main .student-card { overflow-wrap: normal; }
+  .rep-shell main :is(input, select) { max-width: 100%; min-width: 0; }
+}

@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './apiFetch';
 import { auth } from './firebase';
 import {
   MAX_DOCUMENT_UPLOAD_BYTES,

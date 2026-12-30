@@ -705,11 +705,11 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
               </>
             ) : selectedClass ? (
               <>
-                Choose an available section in <span className="font-semibold text-[#38271C]">{selectedClass.name}</span> to create subjects and manage teacher invitation codes.
+                Choose a section in <span className="font-semibold text-[#38271C]">{selectedClass.name}</span> to create subjects and manage teacher invitation codes.
               </>
             ) : (
               <>
-                Select a class to navigate its sections and create section-scoped subjects
+                Choose a class and section to manage subjects
                 <span className="mx-1.5" aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums font-semibold text-[#38271C]">{classes.length}</span>{' '}
                 {classes.length === 1 ? 'Class' : 'Classes'}

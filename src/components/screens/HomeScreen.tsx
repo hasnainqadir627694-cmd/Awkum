@@ -37,7 +37,7 @@ import {
   LiveClassProgressBar,
 } from '../common/LiveClassCountdown';
 import { classifyDocumentFormat } from '../../lib/documentFiles';
-import { downloadDocumentFile } from '../../lib/documentParsers';
+import { downloadDocumentFile } from '../../lib/documentDownload';
 
 interface HomeScreenProps {
   student: StudentProfile;
@@ -102,6 +102,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const cleanFullName = student.name && !student.name.includes('@')
     ? student.name
     : (student.email ? student.email.split('@')[0].replace(/[._-]/g, ' ').replace(/\d+/g, '').trim() : 'Student');
+  const today = new Date();
+  const timeZone = 'Asia/Karachi';
+  const hour = Number(today.toLocaleString('en-GB', { timeZone, hour: '2-digit', hourCycle: 'h23' }));
+  const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
+  const dateLabel = today.toLocaleDateString('en-GB', { timeZone, weekday: 'long', day: 'numeric', month: 'long' });
   const firstName = (cleanFullName.split(' ')[0] || 'Student').replace(/\b\w/g, (c) => c.toUpperCase());
 
   const teacherIdentity = useOptionalTeacherIdentity();
@@ -348,7 +353,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         todayOccurrences.every((occ) => occ.isCancelled || occ.status === 'cancelled'));
 
     return (
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4 text-center">
+      <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-4 text-center">
         <Calendar className="w-6 h-6 text-[#806A56] mx-auto mb-1.5" />
         <h4 className="text-xs font-bold text-[#38271C]">
           {allCancelledToday
@@ -379,7 +384,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const renderAcademicIdentityCard = () => {
     const cleanSec = resolvedSectionName.replace(/^section\s+/i, '').trim();
     return (
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4 shadow-xs space-y-2.5">
+      <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-4 shadow-xs space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <div className="w-7 h-7 rounded-lg bg-[#EFE3D3] text-[#493222] flex items-center justify-center shrink-0">
@@ -483,62 +488,16 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const renderMetricsGrid = (gridColsClass: string) => {
     return (
       <div className={`grid ${gridColsClass}`}>
-        {/* Card 1: Attendance */}
-        <div
-          onClick={() => onChangeTab('progress')}
-          className="bg-[#FFF9F1] hover:bg-[#FFFDF9] border border-[#E6D8C7] rounded-2xl p-3.5 transition-all shadow-xs cursor-pointer group active:scale-[0.99]"
-        >
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-semibold text-[#806A56]">
-              Attendance
-            </span>
-            <div className="w-6 h-6 rounded-lg bg-[#EAF2E9] text-[#668064] flex items-center justify-center">
-              <TrendingUp className="w-3.5 h-3.5" />
-            </div>
-          </div>
-          <div className="flex items-baseline gap-1.5">
-            <span className="text-2xl font-extrabold text-[#38271C] tracking-tight">
-              {totalDaysCount > 0 ? `${overallAttendancePercentage}%` : '0%'}
-            </span>
-          </div>
-          <p className="text-[11px] font-medium text-[#806A56] mt-1">
-            {totalDaysCount > 0 ? `${presentDaysCount} of ${totalDaysCount} classes` : '0 sessions logged'}
-          </p>
-        </div>
-
-        {/* Card 2: New Uploads */}
-        <div
-          onClick={() => onChangeTab('classes')}
-          className="bg-[#FFF9F1] hover:bg-[#FFFDF9] border border-[#E6D8C7] rounded-2xl p-3.5 transition-all shadow-xs cursor-pointer group active:scale-[0.99]"
-        >
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-semibold text-[#806A56]">
-              Study Materials
-            </span>
-            <div className="w-6 h-6 rounded-lg bg-[#F8F0E5] text-[#493222] flex items-center justify-center">
-              <FileText className="w-3.5 h-3.5" />
-            </div>
-          </div>
-          <div className="flex items-baseline gap-1.5">
-            <span className="text-2xl font-extrabold text-[#38271C] tracking-tight">
-              {recentDocuments.length}
-            </span>
-          </div>
-          <p className="text-[11px] font-medium text-[#806A56] mt-1">
-            {recentDocuments.length === 1 ? '1 file available' : `${recentDocuments.length} files available`}
-          </p>
-        </div>
-
         {/* Card 3: Pending Assignments */}
-        <div
+        <button type="button"
           onClick={() => onChangeTab('assignments')}
-          className="bg-[#FFF9F1] hover:bg-[#FFFDF9] border border-[#E6D8C7] rounded-2xl p-3.5 transition-all shadow-xs cursor-pointer group active:scale-[0.99]"
+          className="student-card text-left min-w-0 bg-white hover:bg-[#FFFDF9] border border-[#E9E2D9] rounded-2xl p-3.5 transition-all shadow-xs cursor-pointer group active:scale-[0.99]"
         >
           <div className="flex items-center justify-between mb-2">
             <span className="text-xs font-semibold text-[#806A56]">
               Pending Assignments
             </span>
-            <div className="w-6 h-6 rounded-lg bg-[#FDE8E4] text-[#C84B31] flex items-center justify-center">
+            <div className="w-7 h-7 shrink-0 rounded-lg bg-[#FDE8E4] text-[#C84B31] flex items-center justify-center">
               <CheckSquare className="w-3.5 h-3.5" />
             </div>
           </div>
@@ -550,18 +509,64 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           <p className="text-[11px] font-medium text-[#806A56] mt-1">
             {dueSoonAssignments.length === 0 ? 'All caught up' : 'Due this week'}
           </p>
-        </div>
+        </button>
+
+        {/* Card 1: Attendance */}
+        <button type="button"
+          onClick={() => onChangeTab('progress')}
+          className="student-card text-left min-w-0 bg-white hover:bg-[#FFFDF9] border border-[#E9E2D9] rounded-2xl p-3.5 transition-all shadow-xs cursor-pointer group active:scale-[0.99]"
+        >
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-semibold text-[#806A56]">
+              Attendance
+            </span>
+            <div className="w-7 h-7 shrink-0 rounded-lg bg-[#EAF2E9] text-[#668064] flex items-center justify-center">
+              <TrendingUp className="w-3.5 h-3.5" />
+            </div>
+          </div>
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-2xl font-extrabold text-[#38271C] tracking-tight">
+              {totalDaysCount > 0 ? `${overallAttendancePercentage}%` : '0%'}
+            </span>
+          </div>
+          <p className="text-[11px] font-medium text-[#806A56] mt-1">
+            {totalDaysCount > 0 ? `${presentDaysCount} of ${totalDaysCount} classes` : '0 sessions logged'}
+          </p>
+        </button>
+
+        {/* Card 2: New Uploads */}
+        <button type="button"
+          onClick={() => onChangeTab('classes')}
+          className="student-card text-left min-w-0 bg-white hover:bg-[#FFFDF9] border border-[#E9E2D9] rounded-2xl p-3.5 transition-all shadow-xs cursor-pointer group active:scale-[0.99]"
+        >
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-semibold text-[#806A56]">
+              Study Materials
+            </span>
+            <div className="w-7 h-7 shrink-0 rounded-lg bg-[#F8F0E5] text-[#493222] flex items-center justify-center">
+              <FileText className="w-3.5 h-3.5" />
+            </div>
+          </div>
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-2xl font-extrabold text-[#38271C] tracking-tight">
+              {recentDocuments.length}
+            </span>
+          </div>
+          <p className="text-[11px] font-medium text-[#806A56] mt-1">
+            {recentDocuments.length === 1 ? '1 file available' : `${recentDocuments.length} files available`}
+          </p>
+        </button>
 
         {/* Card 4: Total Classes / Configured Subjects */}
-        <div
+        <button type="button"
           onClick={() => onChangeTab('classes')}
-          className="bg-[#FFF9F1] hover:bg-[#FFFDF9] border border-[#E6D8C7] rounded-2xl p-3.5 transition-all shadow-xs cursor-pointer group active:scale-[0.99]"
+          className="student-card text-left min-w-0 bg-white hover:bg-[#FFFDF9] border border-[#E9E2D9] rounded-2xl p-3.5 transition-all shadow-xs cursor-pointer group active:scale-[0.99]"
         >
           <div className="flex items-center justify-between mb-2">
             <span className="text-xs font-semibold text-[#806A56]">
               Curriculum Courses
             </span>
-            <div className="w-6 h-6 rounded-lg bg-[#F8F0E5] text-[#493222] flex items-center justify-center">
+            <div className="w-7 h-7 shrink-0 rounded-lg bg-[#F8F0E5] text-[#493222] flex items-center justify-center">
               <BookOpen className="w-3.5 h-3.5" />
             </div>
           </div>
@@ -573,14 +578,14 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           <p className="text-[11px] font-medium text-[#806A56] mt-1">
             {totalSubjectsCount === 1 ? '1 Subject Configured' : `${totalSubjectsCount} Subjects Configured`}
           </p>
-        </div>
+        </button>
       </div>
     );
   };
 
   const renderTodaysSchedule = () => {
     return (
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4 shadow-xs">
+      <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-4 shadow-xs">
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-1.5">
             <Calendar className="w-4 h-4 text-[#493222]" />
@@ -761,7 +766,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const renderDueSoonAssignments = () => {
     if (dueSoonAssignments.length === 0) return null;
     return (
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4 shadow-xs">
+      <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-4 shadow-xs">
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-1.5">
             <CheckSquare className="w-4 h-4 text-[#C84B31]" />
@@ -810,7 +815,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
   const renderRecentMaterials = () => {
     return (
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4 shadow-xs">
+      <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-4 shadow-xs">
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-1.5">
             <FileText className="w-4 h-4 text-[#493222]" />
@@ -895,33 +900,25 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     );
   };
 
+  const welcome = (
+    <section className="student-welcome">
+      <p className="text-xs font-semibold text-[#F3D4AA]">{dateLabel}</p>
+      <h1 className="my-2 text-2xl sm:text-3xl font-bold tracking-tight break-words">{greeting}, {firstName}</h1>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-[#FFF1DF]">
+        {resolvedAssignedLabel && <span>{resolvedAssignedLabel}</span>}
+        {resolvedSession && <span className="rounded-full border border-white/25 bg-white/10 px-2.5 py-1">{resolvedSession}</span>}
+      </div>
+    </section>
+  );
+
   return (
     <>
       {/* =========================================================================
           VIEW A: MOBILE VIEW (Screens < 768px)
-          Strictly preserves the exact existing mobile layout, order, spacing & padding
+          Compact student overview
          ========================================================================= */}
-      <div className="space-y-4 pb-20 md:hidden">
-        {/* Friendly Greeting Header */}
-        <div className="flex items-center justify-between gap-2 pt-1">
-          <div className="min-w-0">
-            <h2 className="text-xl font-bold tracking-tight text-[#38271C] truncate">
-              Good Morning, {firstName}
-            </h2>
-            <p className="text-xs font-medium text-[#806A56] mt-0.5 truncate">
-              {resolvedAssignedLabel || 'Department of Computer Science & Software Engineering'}
-            </p>
-          </div>
-          {resolvedSession && (
-            <div className="flex items-center gap-1.5 px-2.5 py-1 bg-[#FFF9F1] border border-[#E6D8C7] rounded-full text-[11px] font-semibold text-[#668064] shrink-0">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#668064]" />
-              <span>{resolvedSession}</span>
-            </div>
-          )}
-        </div>
-
-        {/* Authoritative Class & Section Identity Card */}
-        {renderAcademicIdentityCard()}
+      <div className="space-y-4 md:hidden">
+        {welcome}
 
         {/* 1. Hero Class Card */}
         {renderHeroClass()}
@@ -940,6 +937,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
         {/* 6. Recent Class Materials */}
         {renderRecentMaterials()}
+
+        {/* Authoritative Class & Section Identity Card */}
+        {renderAcademicIdentityCard()}
+
       </div>
 
       {/* =========================================================================
@@ -947,32 +948,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           Balanced 2-column university management dashboard with 4-column metric cards
          ========================================================================= */}
       <div className="hidden md:block space-y-5 pb-8">
-        {/* Desktop Greeting Header */}
-        <div className="flex items-center justify-between pb-1">
-          <div>
-            <h2 className="text-2xl font-bold tracking-tight text-[#38271C]">
-              Good Morning, {firstName}
-            </h2>
-            <p className="text-xs font-medium text-[#806A56] mt-0.5">
-              Department of Computer Science &amp; Software Engineering
-              {resolvedAssignedLabel ? ` · ${resolvedAssignedLabel}` : ''}
-            </p>
-          </div>
-          {resolvedSession && (
-            <div className="flex items-center gap-2">
-              <div className="flex items-center gap-2 px-3 py-1.5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-full text-xs font-semibold text-[#668064] shadow-2xs">
-                <span className="w-2 h-2 rounded-full bg-[#668064] animate-ping" />
-                <span>{resolvedSession}</span>
-              </div>
-            </div>
-          )}
-        </div>
+        {welcome}
 
         {/* Hero Class in Progress / Next Class banner */}
         {renderHeroClass()}
 
         {/* Metrics Grid: 2 cols on compact desktop (md), 4 cols on standard/wide desktop (lg+) */}
-        {renderMetricsGrid('grid-cols-2 lg:grid-cols-4 gap-4')}
+        {renderMetricsGrid('grid-cols-2 xl:grid-cols-4 gap-4')}
 
         {/* 2-Column Responsive Dashboard Split */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -984,9 +966,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
           {/* Right / Secondary Column (5 cols): Academic Identity + CR Panel Tile + Due Soon Assignments */}
           <div className="lg:col-span-5 space-y-5">
-            {renderAcademicIdentityCard()}
             {renderCRCard()}
             {renderDueSoonAssignments()}
+            {renderAcademicIdentityCard()}
           </div>
         </div>
       </div>

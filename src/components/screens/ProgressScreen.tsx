@@ -1,3 +1,4 @@
+import { StudentHeading } from '../common/StudentHeading';
 import React, { useState } from 'react';
 import {
   TrendingUp,
@@ -78,7 +79,7 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
 
   // Helper renderers
   const renderOverallAttendance = () => (
-    <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col justify-between">
+    <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col justify-between">
       <h3 className="text-xs font-bold text-[#806A56] uppercase tracking-wider mb-3">
         Overall Daily Attendance
       </h3>
@@ -247,7 +248,7 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
   };
 
   const renderTrendChart = () => (
-    <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col justify-between">
+    <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col justify-between">
       <div className="flex items-center justify-between mb-4">
         <div>
           <h3 className="text-xs font-bold text-[#38271C] uppercase tracking-wider">
@@ -329,7 +330,7 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
   );
 
   const renderHistoryRecords = () => (
-    <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4 sm:p-5 shadow-xs">
+    <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-4 sm:p-5 shadow-xs">
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 mb-3">
         <div>
           <h3 className="text-xs font-bold text-[#38271C] uppercase tracking-wider">
@@ -387,8 +388,8 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
               className="flex items-center justify-between p-3 bg-white border border-[#E6D8C7] rounded-xl text-xs hover:border-[#493222] transition-colors shadow-2xs"
             >
               <div className="flex items-center gap-3">
-                <span className="w-10 text-center font-bold text-[11px] text-[#806A56] bg-[#F8F0E5] py-1 rounded-md">
-                  {record.dayOfWeek}
+                <span title={record.dayOfWeek} className="w-10 shrink-0 text-center font-bold text-[11px] text-[#806A56] bg-[#F8F0E5] py-1 rounded-md">
+                  {record.dayOfWeek.slice(0, 3)}
                 </span>
                 <div>
                   <h4 className="font-bold text-[#38271C]">
@@ -434,18 +435,14 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
           VIEW A: MOBILE VIEW (Screens < 768px)
           Strictly preserves the exact existing mobile layout & vertical flow
          ========================================================================= */}
-      <div className="space-y-4 pb-20 md:hidden">
+      <div className="space-y-4 md:hidden">
         {/* Screen Title */}
-        <div className="flex items-center justify-between pt-1">
-          <div>
-            <h2 className="text-xl font-bold tracking-tight text-[#38271C]">
-              My Progress &amp; Attendance
-            </h2>
-            <p className="text-xs font-medium text-[#806A56] mt-0.5">
-              Daily whole-class attendance records &amp; semester tracking
-            </p>
-          </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <StudentHeading page="Progress" title="My Progress &amp; Attendance" />
         </div>
+
+        {/* Overall Attendance Card */}
+        {renderOverallAttendance()}
 
         {/* Official Notice */}
         <div className="p-3 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl flex items-center gap-2 text-xs text-[#806A56]">
@@ -454,9 +451,6 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
             AWKUM Semester Regulation: <strong>75% minimum attendance</strong> required to sit for final semester examinations.
           </span>
         </div>
-
-        {/* Overall Attendance Card */}
-        {renderOverallAttendance()}
 
         {/* Subject-Wise Attendance Breakdown Cards */}
         {renderSubjectWiseBreakdown('grid-cols-1 sm:grid-cols-2 gap-2.5')}
@@ -475,14 +469,7 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
       <div className="hidden md:block space-y-6 pb-8">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
-          <div>
-            <h2 className="text-2xl font-bold tracking-tight text-[#38271C]">
-              My Progress &amp; Attendance
-            </h2>
-            <p className="text-xs font-medium text-[#806A56] mt-0.5">
-              Verified daily whole-class attendance records &amp; institutional semester compliance
-            </p>
-          </div>
+          <StudentHeading page="Progress" title="My Progress &amp; Attendance" />
           <div className="p-2.5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl flex items-center gap-2 text-xs text-[#806A56] shadow-2xs">
             <Info className="w-4 h-4 text-[#668064] shrink-0" />
             <span className="leading-snug">

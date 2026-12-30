@@ -1,3 +1,4 @@
+import { AdminTableScroll } from './AdminTableScroll';
 import React, { useState, useEffect } from 'react';
 import {
   Plus,
@@ -404,7 +405,7 @@ export const ClassesSectionsView: React.FC<ClassesSectionsViewProps> = ({
         </div>
       ) : (
         <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl overflow-hidden shadow-2xs">
-          <div className="overflow-x-auto">
+          <AdminTableScroll label="Classes and sections">
             <table className="w-full text-left text-xs">
               <thead className="bg-[#F8F0E5]/80 text-[#806A56] uppercase text-[10px] tracking-wider font-bold border-b border-[#E6D8C7]">
                 <tr>
@@ -506,7 +507,7 @@ export const ClassesSectionsView: React.FC<ClassesSectionsViewProps> = ({
                 ))}
               </tbody>
             </table>
-          </div>
+          </AdminTableScroll>
         </div>
       )}
 

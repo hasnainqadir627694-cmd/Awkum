@@ -96,6 +96,7 @@ export interface SharedSubscriptionOptions<T = any> {
 }
 
 interface SharedChannel<T> {
+  refreshVersion: number;
   logicalKey: string;
   listeners: Set<(value: T) => void>;
   hasValue: boolean;
@@ -427,6 +428,7 @@ export function createSharedSubscription<T>(
 
   if (!channel) {
     channel = {
+      refreshVersion: 0,
       logicalKey: key,
       listeners: new Set(),
       hasValue: false,
@@ -472,13 +474,12 @@ export function createSharedSubscription<T>(
 
   const runCachedFetch = (activeChannel: SharedChannel<T>, emitFn: (v: T) => void, cacheKeyPrefix: string) => {
     if (typeof activeChannel.fetchOnce !== 'function') return;
+    const version = activeChannel.refreshVersion;
     const ttlFetchKey = `${cacheKeyPrefix}:${key}`;
     void getCachedOrFetch<T>(ttlFetchKey, activeChannel.fetchOnce, activeChannel.fetchOnceTtlMs)
       .then((freshValue) => {
         if (activeUserScopeUid !== scopeUidAtSubscribe) return;
-        if (activeChannel.persistSnapshot) {
-          writePersistedChannelSnapshot(key, activeChannel.ownerScopeUid, freshValue);
-        }
+        if (activeChannel.refreshVersion !== version) return;
         if (sharedChannels.get(namespacedKey) === activeChannel) {
           emitFn(freshValue);
         }
@@ -645,19 +646,17 @@ export async function getCachedOrFetch<T>(
   const promise = Promise.resolve()
     .then(() => fetcher())
     .then((value) => {
-      if (activeUserScopeUid === scopeAtStart) {
+      if (activeUserScopeUid === scopeAtStart && inflightFetches.get(scopedKey) === promise) {
         ttlCache.set(scopedKey, {
           value,
           expiresAtMs: Date.now() + Math.max(1000, ttlMs),
           ownerScopeUid: scopeAtStart,
         });
       }
-      inflightFetches.delete(scopedKey);
       return value;
     })
-    .catch((err) => {
-      inflightFetches.delete(scopedKey);
-      throw err;
+    .finally(() => {
+      if (inflightFetches.get(scopedKey) === promise) inflightFetches.delete(scopedKey);
     });
 
   inflightFetches.set(scopedKey, promise);
@@ -670,12 +669,14 @@ export async function getCachedOrFetch<T>(
 export function invalidateSharedCache(prefix?: string): void {
   if (!prefix) {
     ttlCache.clear();
+    inflightFetches.clear();
     return;
   }
   const scopedPrefix = activeUserScopeUid ? `u:${activeUserScopeUid}:${prefix}` : prefix;
-  for (const key of Array.from(ttlCache.keys())) {
+  for (const key of new Set([...ttlCache.keys(), ...inflightFetches.keys()])) {
     if (key.startsWith(prefix) || key.startsWith(scopedPrefix)) {
       ttlCache.delete(key);
+      inflightFetches.delete(key);
     }
   }
 }
@@ -698,9 +699,10 @@ export function invalidateSharedChannels(
     `${scopePrefix}cached_fetch:${cleanPrefix}`,
     `${scopePrefix}offhours_fetch:${cleanPrefix}`,
   ];
-  for (const key of Array.from(ttlCache.keys())) {
+  for (const key of new Set([...ttlCache.keys(), ...inflightFetches.keys()])) {
     if (ttlPrefixes.some((p) => key.startsWith(p))) {
       ttlCache.delete(key);
+      inflightFetches.delete(key);
     }
   }
 
@@ -708,15 +710,7 @@ export function invalidateSharedChannels(
     if (!channel.logicalKey.startsWith(cleanPrefix)) continue;
 
     const rawCachedKey = `cached_fetch:${channel.logicalKey}`;
-    const rawOffhoursKey = `offhours_fetch:${channel.logicalKey}`;
-    const scopePrefix = activeUserScopeUid ? `u:${activeUserScopeUid}:` : '';
-    ttlCache.delete(`${scopePrefix}${rawCachedKey}`);
-    ttlCache.delete(`${scopePrefix}${rawOffhoursKey}`);
-    ttlCache.delete(rawCachedKey);
-    ttlCache.delete(rawOffhoursKey);
-    ttlCache.delete(`cached_fetch:${namespacedKey}`);
-    ttlCache.delete(`offhours_fetch:${namespacedKey}`);
-
+    const version = ++channel.refreshVersion;
     const fetchFn = channel.fetchOnce;
     if (
       options?.refetchActive !== false &&
@@ -726,7 +720,7 @@ export function invalidateSharedChannels(
     ) {
       const targetChannel = channel;
       const emitFn = channel.emit;
-      const scopeAtCall = targetChannel.ownerScopeUid;
+      const scopeAtCall = activeUserScopeUid;
       void getCachedOrFetch(
         rawCachedKey,
         fetchFn,
@@ -734,9 +728,7 @@ export function invalidateSharedChannels(
       )
         .then((freshValue) => {
           if (sharedChannels.get(namespacedKey) !== targetChannel) return;
-          if (targetChannel.persistSnapshot) {
-            writePersistedChannelSnapshot(targetChannel.logicalKey, scopeAtCall, freshValue);
-          }
+          if (targetChannel.refreshVersion !== version || activeUserScopeUid !== scopeAtCall) return;
           emitFn(freshValue);
         })
         .catch(() => {

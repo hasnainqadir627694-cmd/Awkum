@@ -3,12 +3,25 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AWKUM ClassHub — Student Portal</title>
-    <meta name="description" content="Production-quality mobile-first Student Portal for Abdul Wali Khan University Mardan (AWKUM). Manage schedules, documents, assignments, attendance, and campus updates." />
-    <meta property="og:title" content="AWKUM ClassHub — Student Portal" />
-    <meta property="og:description" content="Production-quality mobile-first Student Portal for Abdul Wali Khan University Mardan (AWKUM). Manage schedules, documents, assignments, attendance, and campus updates." />
+    <title>AWKUM ClassHub | Student &amp; Faculty Portal</title>
+    <meta name="description" content="Sign in to AWKUM ClassHub to check class schedules, attendance, assignments, course materials and announcements at Abdul Wali Khan University Mardan." />
+    <meta name="robots" content="index,follow,max-image-preview:large" />
+    <link rel="canonical" href="__SITE_ORIGIN__/" />
+    <meta property="og:site_name" content="AWKUM ClassHub" />
+    <meta property="og:title" content="AWKUM ClassHub | Student &amp; Faculty Portal" />
+    <meta property="og:description" content="Access your class schedule, attendance, assignments and announcements at Abdul Wali Khan University Mardan." />
     <meta property="og:type" content="website" />
+    <meta property="og:url" content="__SITE_ORIGIN__/" />
+    <meta property="og:image" content="__SITE_ORIGIN__/og-image.jpg" />
+    <meta property="og:image:alt" content="AWKUM ClassHub" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="AWKUM ClassHub | Student &amp; Faculty Portal" />
+    <meta name="twitter:description" content="Access your class schedule, attendance, assignments and announcements at Abdul Wali Khan University Mardan." />
+    <meta name="twitter:image" content="__SITE_ORIGIN__/og-image.jpg" />
+    <meta name="twitter:image:alt" content="AWKUM ClassHub" />
+    <script type="application/ld+json">
+      {"@context":"https://schema.org","@type":"WebSite","name":"AWKUM ClassHub","url":"__SITE_ORIGIN__/","inLanguage":"en"}
+    </script>
 
     <!-- PWA Theme & Mobile Capable Meta Tags -->
     <meta name="theme-color" content="#493222" />
@@ -27,6 +40,14 @@
 
     <!-- Immediate Early Capture of PWA Install Prompt -->
     <script>
+      if (location.pathname !== '/' || location.search) {
+        document.querySelector('meta[name="robots"]').content = 'noindex,follow';
+      }
+      // Apply the device preference before the first paint, including offline launches.
+      let theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      try { theme = localStorage.getItem('awkum:theme') || theme; } catch {}
+      document.documentElement.dataset.theme = theme;
+      if (theme === 'dark') document.querySelector('meta[name="theme-color"]').content = '#141517';
       window.__deferredPWAInstallPrompt = null;
       window.addEventListener('beforeinstallprompt', function(e) {
         e.preventDefault();
@@ -36,7 +57,12 @@
     </script>
   </head>
   <body class="bg-[#F8F0E5] text-[#38271C] antialiased selection:bg-[#493222] selection:text-[#FFF9F1]">
-    <div id="root"></div>
+    <div id="root">
+      <noscript>
+        <h1>AWKUM ClassHub</h1>
+        <p>Enable JavaScript to sign in and view schedules, attendance, assignments and announcements at Abdul Wali Khan University Mardan.</p>
+      </noscript>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

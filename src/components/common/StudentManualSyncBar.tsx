@@ -15,6 +15,7 @@ interface StudentManualSyncBarProps {
   lastRefreshedAt?: number | null;
   fallbackLabel?: string;
   compact?: boolean;
+  minimal?: boolean;
 }
 
 export const StudentManualSyncBar: React.FC<StudentManualSyncBarProps> = ({
@@ -28,13 +29,14 @@ export const StudentManualSyncBar: React.FC<StudentManualSyncBarProps> = ({
   lastRefreshedAt = null,
   fallbackLabel = 'Cached on device · Tap refresh to sync',
   compact = false,
+  minimal = false,
 }) => {
   const formattedTime = formatCachedTimestamp(lastRefreshedAt);
   const effectiveOffline = isOffline || syncStatus === 'offline';
 
   return (
     <div
-      className={`bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs ${
+      className={minimal ? "space-y-2" : `bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs ${
         compact ? 'p-2.5 sm:p-3' : 'p-3 sm:p-3.5'
       } space-y-2`}
     >
@@ -42,7 +44,7 @@ export const StudentManualSyncBar: React.FC<StudentManualSyncBarProps> = ({
         <div className="min-w-0 flex-1 space-y-0.5">
           <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#806A56]">
             <Clock className="w-3.5 h-3.5 text-[#493222] shrink-0" />
-            <span className="truncate">
+            <span className={minimal ? "leading-snug" : "truncate"}>
               {formattedTime ? `Last refreshed: ${formattedTime}` : fallbackLabel}
             </span>
           </div>
@@ -73,11 +75,12 @@ export const StudentManualSyncBar: React.FC<StudentManualSyncBarProps> = ({
           <button
             type="button"
             onClick={onRefresh}
+            aria-label={minimal ? buttonLabel : undefined}
             disabled={isRefreshing}
-            className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#493222] hover:bg-[#38271C] disabled:opacity-60 text-[#FFF9F1] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors shadow-2xs cursor-pointer touch-manipulation shrink-0"
+            className={minimal ? "min-h-11 inline-flex items-center gap-2 text-xs font-semibold text-[#493222] cursor-pointer disabled:opacity-60" : "min-h-[44px] px-3.5 py-2 rounded-xl bg-[#493222] hover:bg-[#38271C] disabled:opacity-60 text-[#FFF9F1] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors shadow-2xs cursor-pointer touch-manipulation shrink-0"}
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-            <span>{isRefreshing ? 'Refreshing...' : buttonLabel}</span>
+            <span>{isRefreshing ? 'Refreshing...' : minimal ? 'Refresh' : buttonLabel}</span>
           </button>
         )}
       </div>

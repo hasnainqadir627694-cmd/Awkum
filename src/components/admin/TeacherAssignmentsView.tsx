@@ -862,8 +862,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
               </>
             ) : (
               <>
-                Select a class, choose a section, then pick an available subject to create teacher
-                invitation credentials
+                Choose a class, section and subject to invite a teacher
                 <span className="mx-1.5" aria-hidden="true">
                   ·
                 </span>

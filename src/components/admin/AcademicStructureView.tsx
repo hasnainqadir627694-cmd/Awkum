@@ -711,7 +711,7 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
           <p className="text-xs text-[#806A56]">
             {selectedClass ? (
               <>
-                Create and manage sections inside <span className="font-semibold text-[#38271C]">{selectedClass.name}</span>.
+                Manage sections for <span className="font-semibold text-[#38271C]">{selectedClass.name}</span>.
                 {selectedClass.academicSession ? ` · ${selectedClass.academicSession}` : ''}
                 {selectedClass.classCode ? ` · ${selectedClass.classCode}` : ''}
               </>

@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './apiFetch';
 import { auth } from './firebase';
 import {
   getAdminReauthCapabilities,

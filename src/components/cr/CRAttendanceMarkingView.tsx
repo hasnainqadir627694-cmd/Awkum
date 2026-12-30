@@ -331,7 +331,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
   };
 
   return (
-    <div className="space-y-4 pb-20 md:pb-4">
+    <div className="space-y-4 md:pb-4">
       {/* 1. Header with back navigation */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -367,7 +367,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
 
       {/* 1.5 Today's Scheduled Subject Sessions Selector */}
       {todaySubjectSessions.length > 0 && (
-        <div className="p-3 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl space-y-2">
+        <div className="p-3 student-card bg-white border border-[#E9E2D9] rounded-3xl space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-[#806A56] uppercase tracking-wider">
               Today's Scheduled Classes ({assignedClass})
@@ -447,7 +447,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
       )}
 
       {/* 2. Date Selection & Status Banner */}
-      <div className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl shadow-2xs space-y-3">
+      <div className="p-4 student-card bg-white border border-[#E9E2D9] rounded-3xl shadow-2xs space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Calendar className="w-4 h-4 text-[#493222]" />
@@ -509,7 +509,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
 
       {/* 3. Live Metrics Row */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-        <div className="p-3 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl text-center">
+        <div className="p-3 student-card bg-white border border-[#E9E2D9] rounded-2xl text-center">
           <span className="text-[10px] font-bold text-[#806A56] uppercase block">Total</span>
           <span className="text-lg font-bold text-[#38271C]">{totalEnrolled}</span>
         </div>
@@ -532,7 +532,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
       </div>
 
       {/* 4. Search, Filter & Fast Actions Bar */}
-      <div className="flex flex-col gap-3 bg-[#FFF9F1] p-3 rounded-2xl border border-[#E6D8C7]">
+      <div className="flex flex-col gap-3 student-card bg-white p-3 rounded-2xl border border-[#E9E2D9]">
         <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
           <div className="relative w-full sm:w-72">
             <Search className="w-4 h-4 text-[#806A56] absolute left-3 top-1/2 -translate-y-1/2" />
@@ -706,7 +706,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
 
       {/* 6. Bottom Sticky Finalize Bar */}
       {!currentTrackFinalized && roster.length > 0 && (
-        <div className="sticky bottom-4 z-20 p-4 bg-[#FFF9F1]/95 backdrop-blur-md border border-[#E6D8C7] rounded-2xl shadow-xl flex items-center justify-between gap-3">
+        <div className="sticky bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-4 z-20 p-3 sm:p-4 bg-[#FFF9F1]/95 backdrop-blur-md border border-[#E6D8C7] rounded-2xl shadow-xl flex items-center justify-between gap-3">
           <div>
             <span className="text-xs font-bold text-[#38271C] block">
               {presentCount} Present · {absentCount} Absent{unmarkedCount > 0 ? ` · ${unmarkedCount} Unmarked` : ''} ({groupLabel})
@@ -735,7 +735,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
       {/* REVIEW & CONFIRMATION MODAL */}
       {showReviewModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 max-w-sm w-full shadow-2xl text-[#38271C] space-y-4">
+          <div className="student-card bg-white border border-[#E9E2D9] rounded-3xl p-6 max-w-sm w-full shadow-2xl text-[#38271C] space-y-4">
             <h3 className="font-serif text-lg font-bold text-[#38271C]">
               Review {activeSession?.subjectName ? `${activeSession.subjectName} Attendance` : 'Class Attendance'}
             </h3>
@@ -826,7 +826,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
       {/* SUCCESS & PDF REPORT DIALOG (Matching Reference Screen 09) */}
       {showSuccessModal && savedSession && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 sm:p-7 max-w-sm w-full shadow-2xl text-center text-[#38271C] space-y-4 animate-in fade-in zoom-in-95">
+          <div className="student-card bg-white border border-[#E9E2D9] rounded-3xl p-6 sm:p-7 max-w-sm w-full shadow-2xl text-center text-[#38271C] space-y-4 animate-in fade-in zoom-in-95">
             <div className="w-16 h-16 rounded-2xl bg-[#EAF2E9] text-[#668064] flex items-center justify-center mx-auto shadow-xs border-2 border-[#C5DEC3]">
               <CheckCircle2 className="w-9 h-9" />
             </div>

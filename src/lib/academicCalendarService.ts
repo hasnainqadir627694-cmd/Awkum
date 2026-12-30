@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './apiFetch';
 /**
  * Client-side Institutional Academic Calendar Service (Phase 3)
  *

@@ -188,7 +188,7 @@ export const CRNotifyTeacherView: React.FC<CRNotifyTeacherViewProps> = ({
           <ArrowLeft className="w-4 h-4" />
         </button>
         <div className="min-w-0">
-          <h1 className="font-serif font-bold text-lg text-[#38271C] leading-tight">
+          <h1 className="font-bold tracking-tight text-xl text-[#38271C] leading-tight">
             Notify Teacher
           </h1>
           <p className="text-xs text-[#806A56] truncate">
@@ -221,7 +221,7 @@ export const CRNotifyTeacherView: React.FC<CRNotifyTeacherViewProps> = ({
       {/* Today's Classes + Dispatched Reminder History (2-column split on desktop) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
       {/* Today's Classes — One-Click Instant Send */}
-      <div className="lg:col-span-7 p-4 sm:p-5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl space-y-3 shadow-2xs">
+      <div className="lg:col-span-7 p-4 sm:p-5 student-card bg-white border border-[#E9E2D9] rounded-3xl space-y-3 shadow-2xs">
         <div className="flex items-center justify-between gap-2">
           <div>
             <h2 className="text-xs font-bold text-[#38271C] flex items-center gap-1.5">

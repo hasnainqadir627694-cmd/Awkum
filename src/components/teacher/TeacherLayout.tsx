@@ -1,3 +1,4 @@
+import { ThemeToggle } from '../common/ThemeToggle';
 import React, { lazy, startTransition, Suspense, useState, useEffect, useRef } from 'react';
 import {
   LayoutDashboard,
@@ -55,6 +56,7 @@ import {
   AttendanceSession,
   refreshTeacherClassRosterCache,
   subscribeToClassAttendance,
+  getRollingAttendanceCutoffDateStr,
   subscribeToRealClassStudents,
 } from '../../lib/attendanceService';
 import { formatSectionDisplayLabel } from '../../lib/academicStructurePolicy';
@@ -213,6 +215,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
   const [roster, setRoster] = useState<ClassStudentItem[]>(
     () => initialTeacherCache?.roster ?? []
   );
+  const [historyRequested, setHistoryRequested] = useState(false);
   const [sectionAttendanceSessions, setSectionAttendanceSessions] = useState<AttendanceSession[]>(
     () => initialTeacherCache?.sectionAttendanceSessions ?? []
   );
@@ -450,6 +453,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
           {
             sectionId: targetSectionId || undefined,
             liveWindowDays: 2,
+            recentOnly: !historyRequested,
             pauseOnHidden: true,
             gracePeriodMs: 90_000,
           }
@@ -462,6 +466,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
       unsubAttendance();
     };
   }, [
+    historyRequested,
     selectedAssignment?.id,
     selectedAssignment?.sectionId,
     selectedAssignment?.classId,
@@ -654,6 +659,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
+                <ThemeToggle />
                 {activeTab === 'profile' || activeTab === 'about-developer' ? (
                   <button
                     type="button"
@@ -1121,6 +1127,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
 
             {/* Right: Teacher Profile Avatar & Sign Out */}
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+<ThemeToggle />
 
               <button
                 type="button"
@@ -1235,6 +1242,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
             </div>
 
             <div className="flex items-center gap-2.5 shrink-0">
+              <span className="hidden md:block"><ThemeToggle /></span>
               {activeAssignments.length > 1 && (
                 <>
                   <button
@@ -1370,6 +1378,9 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
           <div className="w-full max-w-7xl mx-auto">
           {activeTab === 'dashboard' && (
             <TeacherDashboardView
+              onAttendanceDateChange={(date) => {
+                if (date && date < getRollingAttendanceCutoffDateStr(2)) setHistoryRequested(true);
+              }}
               teacher={currentUser}
               assignedSubjectsList={activeSubjects}
               activeAssignments={activeAssignments}

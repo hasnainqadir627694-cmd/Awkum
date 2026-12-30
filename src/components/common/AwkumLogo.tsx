@@ -1,44 +1,22 @@
 import React, { useState } from 'react';
 import { GraduationCap } from 'lucide-react';
-import { useBranding } from '../../context/BrandingContext';
-import { getCachedBranding } from '../../lib/brandingService';
-
 interface AwkumLogoProps {
   size?: 'sm' | 'md' | 'lg' | 'xl';
   variant?: 'light' | 'dark' | 'brand';
   showText?: boolean;
   subtitle?: string;
-  customLogoUrl?: string;
 }
 
-/**
- * Universal Portal Emblem:
- * - Dynamically consumes multi-tier branding: when a custom logo is published or uploaded, renders it everywhere.
- * - Single source of truth across Login, Headers, Sidebars, Modals, and Portals.
- * - If no logo is configured, renders a clean neutral academic placeholder (NO hardcoded minaret silhouette).
- */
 export const AwkumEmblem: React.FC<{
   className?: string;
   size?: number;
-  overrideLogoUrl?: string;
-}> = ({ className = '', size = 44, overrideLogoUrl }) => {
+}> = ({ className = '', size = 44 }) => {
   const [imageFailed, setImageFailed] = useState(false);
 
-  let brandingLogoUrl = '';
-  try {
-    const branding = useBranding();
-    brandingLogoUrl = branding.logoUrl;
-  } catch {
-    // Graceful fallback if rendered outside BrandingProvider
-  }
-
-  const cached = getCachedBranding();
-  const activeLogo = (overrideLogoUrl || brandingLogoUrl || cached.logoUrl || '/favicon.png').trim();
-
-  if (activeLogo && !imageFailed) {
+  if (!imageFailed) {
     return (
       <img
-        src={activeLogo}
+        src="/favicon.png"
         alt="University Logo"
         style={{ width: size, height: size }}
         onError={() => setImageFailed(true)}
@@ -47,7 +25,6 @@ export const AwkumEmblem: React.FC<{
     );
   }
 
-  // Clean, neutral academic placeholder when no logo is uploaded — NO hardcoded emblem!
   return (
     <div
       style={{ width: size, height: size }}
@@ -73,7 +50,6 @@ export const AwkumLogo: React.FC<AwkumLogoProps> = ({
   variant = 'brand',
   showText = true,
   subtitle = 'Abdul Wali Khan University Mardan',
-  customLogoUrl,
 }) => {
   const pixelSizes = {
     sm: 36,
@@ -93,7 +69,7 @@ export const AwkumLogo: React.FC<AwkumLogoProps> = ({
 
   return (
     <div className="flex items-center gap-3 select-none">
-      <AwkumEmblem size={pixelSizes[size]} overrideLogoUrl={customLogoUrl} />
+      <AwkumEmblem size={pixelSizes[size]} />
       {showText && (
         <div className="flex flex-col">
           <div className="flex items-baseline gap-1.5 leading-none">

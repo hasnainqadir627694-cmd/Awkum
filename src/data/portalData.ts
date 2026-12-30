@@ -174,19 +174,19 @@ export interface NotificationItem {
 
 // Clean initial student baseline for new enrollments
 export const INITIAL_STUDENT: StudentProfile = {
-  id: '26SE1001',
+  id: '',
   name: 'Registered Student',
-  email: 'student@awkum.edu.pk',
-  department: 'Software Engineering',
-  program: 'BS Software Engineering',
+  email: '',
+  department: '',
+  program: '',
   university: 'Abdul Wali Khan University Mardan',
-  session: '2026 – 2030',
-  semester: '1st Semester',
-  section: '1A',
+  session: '',
+  semester: '',
+  section: '',
   cgpa: 0.0,
   phone: '',
   emergencyContact: '',
-  address: 'Garden Campus, Mardan, Khyber Pakhtunkhwa',
+  address: '',
   avatarUrl: '',
   profileImage: null,
 };

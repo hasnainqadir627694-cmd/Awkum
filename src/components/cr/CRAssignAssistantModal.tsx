@@ -114,6 +114,7 @@ export const CRAssignAssistantModal: React.FC<CRAssignAssistantModalProps> = ({
           sectionId,
         }),
         fetchCRAttendanceReview({
+          projection: 'tasks',
           date: attendanceDate,
           classId: assignedClass,
         }),

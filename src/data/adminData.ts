@@ -433,60 +433,6 @@ export interface PwaNotificationPreferences {
   attendance?: boolean;
 }
 
-export interface BrandingConfig {
-  logoUrl: string;
-  pwaIconUrl?: string;
-  pwaIcon192Url?: string;
-  pwaIcon512Url?: string;
-  pwaIconMaskable512Url?: string;
-  pwaAppleTouchIconUrl?: string;
-  pwaIconBackground?: string;
-  pwaIconSafeScale?: number;
-  bottomImageUrl: string;
-  bottomImageEnabled?: boolean;
-  bottomImageScale?: number;
-  bgImageUrl?: string;
-  bgImageEnabled?: boolean;
-  bgImageScale?: number;
-  lastUpdated: string;
-  updatedBy: string;
-  version: number;
-  previousLogoUrl?: string;
-  previousPwaIconUrl?: string;
-  previousPwaIcon192Url?: string;
-  previousPwaIcon512Url?: string;
-  previousPwaIconMaskable512Url?: string;
-  previousPwaAppleTouchIconUrl?: string;
-  previousPwaIconBackground?: string;
-  previousPwaIconSafeScale?: number;
-  previousBottomImageUrl?: string;
-  previousBottomImageEnabled?: boolean;
-  previousBottomImageScale?: number;
-  previousBgImageUrl?: string;
-  previousBgImageEnabled?: boolean;
-  previousBgImageScale?: number;
-}
-
-export const DEFAULT_BRANDING: BrandingConfig = {
-  logoUrl: '/favicon.png',
-  pwaIconUrl: '/pwa-512x512.png',
-  pwaIcon192Url: '',
-  pwaIcon512Url: '',
-  pwaIconMaskable512Url: '',
-  pwaAppleTouchIconUrl: '',
-  pwaIconBackground: 'auto',
-  pwaIconSafeScale: 62,
-  bottomImageUrl: '/images/awkum-campus-building.jpg',
-  bottomImageEnabled: true,
-  bottomImageScale: 100,
-  bgImageUrl: '',
-  bgImageEnabled: false,
-  bgImageScale: 100,
-  lastUpdated: 'Oct 24, 2026',
-  updatedBy: 'System',
-  version: 1,
-};
-
 // Official Subjects Catalog (Purely empty baseline - Master Admin dynamically configures subjects)
 export const OFFICIAL_SUBJECTS: readonly string[] = [];
 

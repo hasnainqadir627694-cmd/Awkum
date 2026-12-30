@@ -120,7 +120,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
 
   if (!summary.hasAnyEntries) {
     return (
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-8 text-center">
+      <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-8 text-center">
         <Calendar className="w-8 h-8 text-[#806A56] mx-auto mb-2.5" />
         <h4 className="text-sm font-bold text-[#38271C]">No Weekly Timetable Published Yet</h4>
         <p className="text-xs text-[#806A56] mt-1 max-w-sm mx-auto leading-relaxed">
@@ -133,7 +133,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
   return (
     <div className="space-y-4">
       {/* Week-at-a-Glance Summary Strip (Hairline-divided, zero nested cards) */}
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl overflow-hidden shadow-xs">
+      <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl overflow-hidden shadow-xs">
         <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#E6D8C7]">
           <div className="px-3.5 py-3 border-r sm:border-r-0 border-[#E6D8C7]">
             <p className="text-[11px] font-medium text-[#806A56]">Weekly Classes</p>
