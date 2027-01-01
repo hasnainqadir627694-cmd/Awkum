@@ -851,7 +851,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     if (deletingOverrideId) return;
     setDeletingOverrideId(overrideId);
     try {
-      const res = await deleteScheduleOverride(overrideId, crUser.email, assignedClass);
+      const res = await deleteScheduleOverride(overrideId, crUser.email, assignedClass, exceptionDate);
       if (res.success) {
         showToast('Exception removed. Recurring schedule restored for that date.');
       } else {

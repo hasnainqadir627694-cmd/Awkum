@@ -817,6 +817,8 @@ export async function sendPushToMatchingSubscribers(params: {
   usersByUid?: Map<string, Record<string, any>>;
   excludeUid?: string;
   nowMs?: number;
+  pushExpiresAtMs?: number;
+  onSubscriptionRemoved?: (uid: string) => void;
   maxDevices?: number;
   deadlineMs?: number;
   concurrency?: number;
@@ -995,7 +997,10 @@ export async function sendPushToMatchingSubscribers(params: {
 
           try {
             const sendRes = await sendFn(device.subscription, payloadStr, {
-              TTL: 60 * 60 * 12,
+              // Bound offline retention so phones do not receive stale class reminders.
+              TTL: params.pushExpiresAtMs == null
+                ? 60 * 60 * 12
+                : Math.max(0, Math.min(43200, Math.floor((params.pushExpiresAtMs - nowMs) / 1000))),
             });
             const statusCode = Number((sendRes as any)?.statusCode || 201);
             sent += 1;
@@ -1027,6 +1032,7 @@ export async function sendPushToMatchingSubscribers(params: {
             const statusCode = Number(err?.statusCode || 0);
             if (statusCode === 404 || statusCode === 410) {
               removed += 1;
+              params.onSubscriptionRemoved?.(device.uid);
               if (params.db.deleteDoc) {
                 await params.db
                   .deleteDoc('pushSubscriptions', device.subscriptionDocId, params.idToken)
@@ -1179,6 +1185,8 @@ export async function fanOutNotificationsAndPush(params: {
   eventId?: string;
   senderUid?: string | null;
   nowMs?: number;
+  pushExpiresAtMs?: number;
+  onSubscriptionRemoved?: (uid: string) => void;
   actionTab?: string;
   classId?: string | null;
   sectionId?: string | null;
@@ -1337,6 +1345,8 @@ export async function fanOutNotificationsAndPush(params: {
           targetClass: params.assignedClass || null,
           excludeUid: params.excludeUid,
           nowMs,
+          pushExpiresAtMs: params.pushExpiresAtMs,
+          onSubscriptionRemoved: params.onSubscriptionRemoved,
           maxDevices: params.maxDevices,
           deadlineMs: params.deadlineMs,
           concurrency: params.concurrency,

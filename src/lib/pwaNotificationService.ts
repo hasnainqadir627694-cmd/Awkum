@@ -2774,7 +2774,7 @@ export async function triggerUnifiedNotificationBroadcast(payload: {
 
 /**
  * Mirrors a published section schedule onto the server notification config store
- * so the 7:30 AM PKT morning summary and 30m first-class reminder run automatically.
+ * so the 7:00 AM PKT morning summary and 30m first-class reminder run automatically.
  */
 export async function triggerSectionScheduleSync(schedule: {
   id?: string;
@@ -2784,7 +2784,7 @@ export async function triggerSectionScheduleSync(schedule: {
   endDate?: string;
   items: any[];
   status?: string;
-}): Promise<void> {
+} | { classId: string; exceptionDate: string }): Promise<void> {
   try {
     const token = await getCallerIdToken();
     if (!token || !schedule?.classId) return;
@@ -2794,7 +2794,7 @@ export async function triggerSectionScheduleSync(schedule: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ schedule }),
+      body: JSON.stringify('exceptionDate' in schedule ? { schedule: { classId: schedule.classId }, exceptionDate: schedule.exceptionDate } : { schedule }),
     });
   } catch {
     // Non-blocking best-effort sync

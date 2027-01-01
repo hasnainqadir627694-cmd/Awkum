@@ -25,8 +25,8 @@ import {
   evaluateAcademicCalendarDate,
 } from './academicCalendarPolicy';
 
-export const SCHEDULE_MORNING_SUMMARY_MINUTES_PKT = 7 * 60 + 30; // 07:30 AM PKT (450 mins)
-export const TEACHER_MORNING_SUMMARY_MINUTES_PKT = 7 * 60 + 30; // 07:30 AM PKT (450 mins — unified with students)
+export const SCHEDULE_MORNING_SUMMARY_MINUTES_PKT = 7 * 60; // 07:00 PKT
+export const TEACHER_MORNING_SUMMARY_MINUTES_PKT = 7 * 60 + 30; // 07:30 PKT
 export const PRE_CLASS_REMINDER_LEAD_MINUTES = 30;
 export const SCHEDULE_MORNING_CUTOFF_MINUTES_PKT = 21 * 60; // 09:00 PM PKT (do not fire morning summary late at night)
 export const CR_GR_NOTIFY_TEACHER_COOLDOWN_SECONDS = 5 * 60; // 5-minute server & UI cooldown per class/section/date
@@ -243,10 +243,10 @@ function isValidScheduledOccurrenceForAlerts(occ: ScheduledClassOccurrence): boo
 
 /**
  * Deterministically evaluates today's Asia/Karachi schedule reminders for a single section:
- * 1) 7:30 AM PKT Morning Summary (ONLY if >=1 valid non-cancelled class exists today)
+ * 1) 7:00 AM PKT Morning Summary (ONLY if >=1 valid non-cancelled class exists today)
  * 2) 30-Minute First-Class Reminder (ONLY for the section's first valid non-cancelled class today)
- * 3) Combined alert when both windows coincide (e.g., <= 08:00 AM first class at 07:30 AM PKT,
- *    or catch-up tick when the 07:30 AM morning alert was missed and both windows are active)
+ * 3) Combined alert when both windows coincide (e.g., 07:30 AM first class at 07:00 AM PKT,
+ *    or catch-up tick when the 07:00 AM morning alert was missed and both windows are active)
  *
  * Combines SOURCE A (CR-published schedule + date overrides) with SOURCE B (Admin Academic Calendar).
  */

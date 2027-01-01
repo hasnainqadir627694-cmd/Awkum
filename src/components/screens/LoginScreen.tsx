@@ -1,4 +1,3 @@
-import './login.css';
 import { ThemeToggle } from '../common/ThemeToggle';
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence, useReducedMotion } from 'motion/react';
@@ -946,31 +945,61 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   }
 
   return (
-    <div className="entry-page">
-      <main className="entry-panel">
-        <aside className="entry-campus">
-          <img className="entry-photo" alt="AWKUM Campus Building"
-            src="/images/awkum-campus-building.jpg"
-            onError={event => { event.currentTarget.hidden = true; }} />
-          <div className="entry-university">
-            <AwkumEmblem size={58} />
-            <div><strong>AWKUM</strong><p>Abdul Wali Khan University Mardan</p></div>
+    <div
+      className="min-h-screen bg-[#FBF6EE] text-[#332014] flex flex-col justify-between selection:bg-[#462D1D] selection:text-[#FFF9F2] relative overflow-x-hidden"
+    >
+      <div className="absolute right-4 top-4 z-30"><ThemeToggle /></div>
+
+      {/* UPPER CONTENT: BRANDING HEADER + FORM */}
+      <div className="w-full max-w-[430px] mx-auto px-4 pt-10 sm:pt-12 pb-4 flex-1 flex flex-col items-center z-20">
+        
+        {/* BRANDING HEADER (Exact match to reference mockup) */}
+        <div className="flex flex-col items-center text-center">
+          {/* AWKUM Official Crest */}
+          <div className="mb-2.5 flex items-center justify-center">
+            <AwkumEmblem size={86} className="drop-shadow-xs" />
           </div>
-          <div className="entry-caption">
-            <div className="entry-ornament"><GraduationCap size={25} strokeWidth={1.6} /></div>
-            <div className="entry-name">Class<span>Hub</span></div>
-            <p>Your schedule, attendance and assignments in one place.</p>
+
+          {/* "AWKUM" Serif Heading */}
+          <h1
+            className="text-[32px] sm:text-[36px] font-extrabold tracking-[0.16em] text-[#332014] uppercase leading-none"
+            style={{ fontFamily: "var(--font-serif, 'Cinzel', serif)" }}
+          >
+            AWKUM
+          </h1>
+
+          {/* "Abdul Wali Khan University Mardan" Subtitle */}
+          <p
+            className="text-[13px] sm:text-[14px] font-medium text-[#58412F] tracking-wide mt-1 leading-tight"
+            style={{ fontFamily: "var(--font-serif, 'Cinzel', serif)" }}
+          >
+            Abdul Wali Khan University Mardan
+          </p>
+
+          {/* Graduation Cap Center Glyph with Dual Flanking Hairlines */}
+          <div className="flex items-center justify-center gap-3 my-2 w-full max-w-[210px]">
+            <div className="flex-1 h-[1px] bg-[#D4C0AD]" />
+            <GraduationCap className="w-4 h-4 text-[#614532]" strokeWidth={2.2} />
+            <div className="flex-1 h-[1px] bg-[#D4C0AD]" />
           </div>
-        </aside>
-        <div className="entry-theme"><ThemeToggle /></div>
-        <div className="entry-content">
-          <div className="entry-inner">
-            {teacherClaimStep === 'verify' && (
-              <header className="entry-heading">
-                <h1>{authMode === 'login' ? 'Welcome back' : 'Create your account'}</h1>
-                {authMode === 'login' && <p>Sign in to your ClassHub account.</p>}
-              </header>
-            )}
+
+          {/* "ClassHub" Bold Title */}
+          <h2 className="text-[36px] sm:text-[40px] font-bold text-[#24150E] tracking-tight leading-none">
+            ClassHub
+          </h2>
+
+          {/* "UNIVERSAL PORTAL" Tag Badge */}
+          <div className="mt-2.5">
+            <span className="inline-flex items-center justify-center px-4 py-1 rounded-full bg-[#E3D1BE] text-[#4A301D] text-[10px] sm:text-[11px] font-bold tracking-[0.24em] uppercase shadow-2xs">
+              UNIVERSAL PORTAL
+            </span>
+          </div>
+
+          {/* Tagline */}
+          <p className="text-[13px] sm:text-[14px] font-medium text-[#6B5544] mt-2">
+            One Platform for a Better Academic Experience
+          </p>
+        </div>
 
         {/* Error and Success Alerts */}
         {errorMessage && (
@@ -1028,28 +1057,38 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     ease: [0.16, 1, 0.3, 1],
                   }}
                   onSubmit={handleLoginSubmit}
-                  className="entry-login"
+                  className="w-full space-y-3.5 mt-5 will-change-transform"
                 >
-              <div className="entry-field">
-                <label htmlFor="login-email">University Email</label>
-                <div className="entry-control">
-                  <Mail size={19} strokeWidth={1.7} />
+              {/* Field 1: University Email */}
+              <div className="w-full rounded-2xl bg-white border border-[#E7D9CB] p-2.5 flex items-center gap-3.5 shadow-2xs focus-within:border-[#462D1D] focus-within:ring-2 focus-within:ring-[#462D1D]/15 transition-all">
+                <div className="w-12 h-12 rounded-xl bg-[#F6EDE4] flex items-center justify-center shrink-0 text-[#543925]">
+                  <Mail className="w-5 h-5 stroke-[1.8]" />
+                </div>
+                <div className="flex-1 flex flex-col justify-center min-w-0 pr-2">
+                  <label htmlFor="login-email" className="block text-[12px] sm:text-[13px] font-semibold text-[#3D291D] leading-none mb-1 cursor-pointer">
+                    University Email
+                  </label>
                   <input
                     id="login-email"
                     type="text"
                     value={studentId}
                     onChange={(e) => setStudentId(e.target.value)}
-                    placeholder="you@example.com" inputMode="email" autoCapitalize="none"
+                    placeholder="student@gmail.com"
                     className="w-full text-[13px] text-[#24150E] placeholder-[#9E8B7B] bg-transparent outline-none font-normal leading-normal"
                     autoComplete="email"
                   />
                 </div>
               </div>
 
-              <div className="entry-field">
-                <label htmlFor="login-password">Password</label>
-                <div className="entry-control">
-                  <Lock size={19} strokeWidth={1.7} />
+              {/* Field 2: Password */}
+              <div className="w-full rounded-2xl bg-white border border-[#E7D9CB] p-2.5 flex items-center gap-3.5 shadow-2xs focus-within:border-[#462D1D] focus-within:ring-2 focus-within:ring-[#462D1D]/15 transition-all">
+                <div className="w-12 h-12 rounded-xl bg-[#F6EDE4] flex items-center justify-center shrink-0 text-[#543925]">
+                  <Lock className="w-5 h-5 stroke-[1.8]" />
+                </div>
+                <div className="flex-1 flex flex-col justify-center min-w-0">
+                  <label htmlFor="login-password" className="block text-[12px] sm:text-[13px] font-semibold text-[#3D291D] leading-none mb-1 cursor-pointer">
+                    Password
+                  </label>
                   <input
                     id="login-password"
                     type={showPassword ? 'text' : 'password'}
@@ -1059,19 +1098,31 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     className="w-full text-[13px] text-[#24150E] placeholder-[#9E8B7B] bg-transparent outline-none font-normal leading-normal"
                     autoComplete="current-password"
                   />
-                <button type="button" onClick={() => setShowPassword(!showPassword)}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPassword(!showPassword)}
+                  className="p-2 text-[#8C7665] hover:text-[#3D291D] transition-colors cursor-pointer shrink-0"
                   aria-label={showPassword ? 'Hide password' : 'Show password'}
                 >
                   {showPassword ? <EyeOff className="w-5 h-5 stroke-[1.8]" /> : <Eye className="w-5 h-5 stroke-[1.8]" />}
                 </button>
               </div>
 
-                </div>
-              <div className="entry-options">
-                <label>
-                  <input type="checkbox" checked={rememberMe} onChange={e => setRememberMe(e.target.checked)} />
-                  Remember me
+              {/* Row: Remember Me & Forgot Password */}
+              <div className="flex items-center justify-between pt-1 px-1">
+                <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                  <div
+                    onClick={() => setRememberMe(!rememberMe)}
+                    className={`w-5 h-5 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
+                      rememberMe ? 'bg-[#462D1D] text-white' : 'bg-white border border-[#D5C2AF]'
+                    }`}
+                  >
+                    {rememberMe && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                  </div>
+                  <span className="text-[13px] font-medium text-[#2E1D13]">Remember me</span>
                 </label>
+
                 <button
                   type="button"
                   onClick={() => setShowForgotModal(true)}
@@ -1085,7 +1136,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               <button
                 type="submit"
                 disabled={isLoading}
-                className="entry-submit"
+                className="w-full py-3.5 sm:py-4 mt-2 rounded-full bg-[#462D1D] hover:bg-[#341F12] active:bg-[#28160B] text-white font-bold text-[16px] shadow-[0_8px_22px_rgba(70,45,29,0.32)] hover:shadow-[0_10px_26px_rgba(70,45,29,0.4)] flex items-center justify-center gap-2.5 transition-all cursor-pointer disabled:opacity-60"
               >
                 {isLoading ? (
                   <span className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
@@ -1097,8 +1148,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 )}
               </button>
 
-              <div className="entry-register">
-                New to ClassHub? <button type="button" onClick={() => switchAuthMode('register')}>Register here</button>
+              {/* Bottom Register Prompt */}
+              <div className="pt-3 text-center">
+                <p className="text-[13px] text-[#695444]">
+                  New student and don&apos;t have an account?
+                </p>
+                <button
+                  type="button"
+                  onClick={() => switchAuthMode('register')}
+                  className="mt-1 font-bold text-[14px] text-[#2E1D13] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <span>Register here</span>
+                  <ArrowRight className="w-4 h-4 inline stroke-[2.2]" />
+                </button>
               </div>
             </motion.form>
           ) : (
@@ -1222,7 +1284,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     required
                     value={regEmail}
                     onChange={(e) => setRegEmail(e.target.value)}
-                    placeholder="you@example.com" inputMode="email" autoCapitalize="none"
+                    placeholder="student@gmail.com"
                     autoComplete="off"
                     className="w-full text-[13px] text-[#24150E] placeholder-[#9E8B7B] bg-transparent outline-none font-normal"
                   />
@@ -1730,8 +1792,24 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
       </div>
 
+      {/* 6. BOTTOM CAMPUS BUILDING & FLUID OVERLAPPING WAVES (Exact match to reference mockup) */}
+        <div className="w-full relative mt-auto overflow-hidden pointer-events-none select-none z-10 flex flex-col justify-end">
+          
+          {/* Building image container without waves */}
+          <div className="relative w-full">
+            {/* Soft top-edge feather blend into canvas */}
+            <div className="absolute inset-x-0 top-0 h-10 sm:h-14 bg-linear-to-b from-[#FBF6EE] to-transparent z-10 pointer-events-none" />
+
+            <img
+              src="/images/awkum-campus-building.jpg"
+              alt="AWKUM Campus Building"
+              className="w-full h-auto min-h-[260px] sm:min-h-[340px] md:min-h-[420px] max-h-[64vh] object-cover object-bottom block"
+              onError={(e) => {
+                (e.currentTarget as HTMLElement).style.display = 'none';
+              }}
+            />
+          </div>
         </div>
-      </main>
 
       {/* Forgot Password Modal */}
       {showForgotModal && (
@@ -1797,7 +1875,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     required
                     value={forgotEmail}
                     onChange={(e) => setForgotEmail(e.target.value)}
-                    placeholder="you@example.com" inputMode="email" autoCapitalize="none"
+                    placeholder="student@gmail.com"
                     className="w-full px-3.5 py-2.5 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#462D1D]"
                   />
                 </div>

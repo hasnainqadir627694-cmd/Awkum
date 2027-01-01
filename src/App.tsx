@@ -2235,7 +2235,7 @@ function AppContent() {
     };
   }, [currentUser?.uid]);
 
-  // 2h. Scheduled PKT daily summaries (7:30 AM PKT) & first-class T-30m reminders are dispatched
+  // 2h. Scheduled PKT daily summaries (7:00 AM PKT) & first-class T-30m reminders are dispatched
   // exclusively by the server-side external cron-job.org scheduler (`POST /api/notifications/scheduler/tick`).
   // Browser-side polling is intentionally disabled so closed-tab delivery is authoritative and zero-duplicate.
 

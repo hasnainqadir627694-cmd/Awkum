@@ -4,7 +4,7 @@
  * Mounted at `/api/notifications` in `server.ts`.
  * Provides:
  * - POST /api/notifications/sync-schedule    (mirrors published timetable metadata for background alerts)
- * - POST /api/notifications/student-sync     (evaluates 7:30 AM PKT summary & T-30m first-class alert for caller)
+ * - POST /api/notifications/student-sync     (evaluates 7:00 AM PKT summary & T-30m first-class alert for caller)
  * - POST /api/notifications/teacher-sync     (evaluates 7:00 AM PKT summary & T-30m every-class alerts for teacher)
  * - POST /api/notifications/notify-teacher   (RBAC-checked CR/GR instant class reminder with 5-minute cooldown)
  * - POST /api/notifications/broadcast-event  (RBAC-checked unified in-app + Web Push fan-out)
@@ -39,6 +39,7 @@ import {
   CR_GR_NOTIFY_TEACHER_COOLDOWN_SECONDS,
   PRE_CLASS_REMINDER_LEAD_MINUTES,
   SCHEDULE_MORNING_CUTOFF_MINUTES_PKT,
+  SCHEDULE_MORNING_SUMMARY_MINUTES_PKT,
   TEACHER_MORNING_SUMMARY_MINUTES_PKT,
   TeacherAssignmentMatchCandidate,
   evaluateSectionScheduleAlertWindows,
@@ -1203,6 +1204,9 @@ export function createScheduleNotificationController(options: ScheduleNotificati
     return (
       prev.status !== next.status ||
       prev.nextActionAtMs !== next.nextActionAtMs ||
+      prev.morningDueAtMs !== next.morningDueAtMs ||
+      prev.academicClassId !== next.academicClassId ||
+      prev.sectionId !== next.sectionId ||
       prev.hasClasses !== next.hasClasses ||
       prev.activeCount !== next.activeCount ||
       prev.morningStatus !== next.morningStatus ||
@@ -1271,6 +1275,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
           opts?.skipIfAlreadyBuiltToday &&
           typedMeta &&
           cleanStr(typedMeta.builtForDate) === karachi.dateString &&
+          typedMeta.studentMorningMinutes === SCHEDULE_MORNING_SUMMARY_MINUTES_PKT &&
           typedMeta.complete !== false
         ) {
           return { status: 'already_built' as const, meta: typedMeta };
@@ -1721,6 +1726,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
 
       const complete = !stoppedEarly && writesExecuted >= pendingWrites.length;
       const planMeta: NotificationPlanMetaDoc = {
+        studentMorningMinutes: SCHEDULE_MORNING_SUMMARY_MINUTES_PKT,
         id: 'planMeta',
         builtForDate: karachi.dateString,
         complete,
@@ -3037,6 +3043,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
           if (
             rawMeta &&
             cleanStr(rawMeta.builtForDate) === karachi.dateString &&
+            rawMeta.studentMorningMinutes === SCHEDULE_MORNING_SUMMARY_MINUTES_PKT &&
             rawMeta.complete !== false
           ) {
             activePlanMeta = rawMeta as NotificationPlanMetaDoc;
@@ -3372,6 +3379,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
           currentStage = 'push_subscription_load';
           let recipients: Array<{ uid: string; email?: string; role?: string }> = [];
           let pushRecipientUids: string[] | undefined = undefined;
+          const removedSubscriptionUids = new Set<string>();
           const liveUsersByUid = new Map<string, Record<string, any>>();
 
           if (isTeacherPlan && plan.teacherUid) {
@@ -3443,7 +3451,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
                   const fetched = await Promise.all(
                     batch.map(async (uid) => ({
                       uid,
-                      uDoc: await tickDb.getDoc('users', uid, idToken).catch(() => null),
+                      uDoc: await tickDb.getDoc('users', uid, idToken),
                     }))
                   );
                   for (const item of fetched) {
@@ -3457,25 +3465,22 @@ export function createScheduleNotificationController(options: ScheduleNotificati
             const driftedExcludedUids = new Set<string>();
             for (const member of sectionIndex.members) {
               const uDoc = liveUsersByUid.get(member.uid);
-              if (uDoc) {
-                if (!isAccountEligible(uDoc)) {
-                  driftedExcludedUids.add(member.uid);
-                  continue;
-                }
-                const curSecId = cleanStr(uDoc.sectionId);
-                if (plan.sectionId && curSecId && curSecId.toLowerCase() !== plan.sectionId.toLowerCase()) {
-                  driftedExcludedUids.add(member.uid);
-                  continue;
-                }
-                const curAssigned = cleanStr(uDoc.assignedClass);
-                if (
-                  plan.classId &&
-                  curAssigned &&
-                  !doClassSectionLabelsMatch(plan.classId, { assignedClass: curAssigned })
-                ) {
-                  driftedExcludedUids.add(member.uid);
-                  continue;
-                }
+              if (!uDoc) {
+                driftedExcludedUids.add(member.uid);
+                continue;
+              }
+              const academicClass = cleanStr(uDoc.classId);
+              const section = cleanStr(uDoc.sectionId);
+              const assignedClass = cleanStr(uDoc.assignedClass);
+              if (
+                !isAccountEligible(uDoc) ||
+                (plan.academicClassId && academicClass &&
+                  academicClass !== plan.academicClassId && academicClass !== plan.classId) ||
+                (plan.sectionId && section && section.toLowerCase() !== plan.sectionId.toLowerCase()) ||
+                (assignedClass && !doClassSectionLabelsMatch(plan.classId, { assignedClass }))
+              ) {
+                driftedExcludedUids.add(member.uid);
+                continue;
               }
               recipients.push({ uid: member.uid, role: member.role });
               if (indexedSubscribedSet.has(member.uid)) {
@@ -3525,6 +3530,8 @@ export function createScheduleNotificationController(options: ScheduleNotificati
                   docIdPrefix,
                   recipients,
                   pushRecipientUids,
+                  onSubscriptionRemoved: uid => removedSubscriptionUids.add(uid),
+                  pushExpiresAtMs: (action.kind === 'morning' ? plan.morningCutoffAtMs : plan.pre30ClassStartAtMs) ?? undefined,
                   category: 'scheduleReminders',
                   eventType,
                   title: payload.title,
@@ -3575,8 +3582,8 @@ export function createScheduleNotificationController(options: ScheduleNotificati
           pushSkippedDuplicate += delivery.pushSkippedDuplicate;
 
           // Self-heal section index when 404/410 push removal happened during dispatch
-          if (!isTeacherPlan && delivery.pushRemoved > 0 && Array.isArray(pushRecipientUids)) {
-            for (const pUid of pushRecipientUids) {
+          if (!isTeacherPlan && removedSubscriptionUids.size > 0) {
+            for (const pUid of removedSubscriptionUids) {
               await syncUserPushSubscriptionInSectionIndex({
                 db: tickDb,
                 uid: pUid,
@@ -3986,7 +3993,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
         return false;
       };
 
-      // If morning or pre30 already succeeded independently (e.g. same-day timetable edit after 7:30 AM),
+      // If morning or pre30 already succeeded independently (e.g. same-day timetable edit after 7:00 AM),
       // do not suppress the remaining standalone alert behind a combined job.
       const isSeparateCompanionAlreadySent = (
         companionKey: string | null | undefined,
@@ -5190,9 +5197,10 @@ export function createScheduleNotificationController(options: ScheduleNotificati
         return;
       }
 
+      const exceptionDate = cleanStr(req.body?.exceptionDate);
       const rawSchedule = req.body?.schedule;
       const classId = cleanStr(rawSchedule?.classId);
-      if (!classId || !Array.isArray(rawSchedule?.items)) {
+      if (!classId || (!exceptionDate && !Array.isArray(rawSchedule?.items))) {
         res.status(400).json({ error: 'Valid schedule with classId and items is required.' });
         return;
       }
@@ -5266,6 +5274,19 @@ export function createScheduleNotificationController(options: ScheduleNotificati
       }
 
       const classKey = cleanScheduleClassKey(classId);
+      // CR overrides are already persisted. Re-read the authoritative occurrence;
+      // never replace a published timetable with the partial override payload.
+      if (exceptionDate) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(exceptionDate)) {
+          res.status(400).json({ error: 'Invalid exception date.' });
+          return;
+        }
+        const result = enablePlanQueue || cachedPlanMeta?.meta
+          ? await regeneratePlansForScheduleException({ classId, occurrenceDate: exceptionDate, idToken: caller.idToken })
+          : { plansUpdated: 0 };
+        res.json({ success: true, ...result });
+        return;
+      }
       const scheduleRecord: RecurringSchedule = {
         id: cleanStr(rawSchedule.id) || `schedule_${classKey}`,
         classId,
@@ -7255,12 +7276,12 @@ export function createScheduleNotificationController(options: ScheduleNotificati
         (isTerminalSuccessStatus(cleanStr(morningRec.status)) ||
           cleanStr(morningRec.status).toLowerCase() === 'expired');
 
-      if (!morningDone && karachiMinutes <= 11 * 60) {
+      if (!morningDone && karachiMinutes <= (evalRes.morningEndCutoffMinutes ?? SCHEDULE_MORNING_CUTOFF_MINUTES_PKT)) {
         upcomingReminders.push({
           classId: sched.classId,
           reminderType: 'morning_summary',
-          triggerTime12h: '7:30 AM',
-          triggerMinutes: 7 * 60 + 30,
+          triggerTime12h: '7:00 AM',
+          triggerMinutes: SCHEDULE_MORNING_SUMMARY_MINUTES_PKT,
           status: evalRes.morningWindowActive ? 'due_now' : 'upcoming',
           subjectName: firstClass.subjectName,
           subjectCode: firstClass.subjectCode || firstClass.code || '',

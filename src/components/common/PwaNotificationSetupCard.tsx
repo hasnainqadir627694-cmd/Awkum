@@ -75,7 +75,7 @@ const CATEGORY_OPTIONS: Array<{
   {
     key: 'scheduleReminders',
     label: 'Daily Schedule & 30m Reminders',
-    description: '7:30 AM PKT class-day summary & 30m first-class alert',
+    description: '7:00 AM PKT class-day summary & 30m first-class alert',
     icon: Clock,
   },
   {
@@ -778,7 +778,9 @@ export const PwaNotificationSetupCard: React.FC<PwaNotificationSetupCardProps> =
                       {item.label}
                     </span>
                     <span className="block text-[11px] text-[#7A6452] leading-snug mt-0.5">
-                      {item.description}
+                      {item.key === 'scheduleReminders' && role === 'teacher'
+                        ? '7:30 AM PKT teaching-day summary & 30m first-class alert'
+                        : item.description}
                     </span>
                   </div>
                 </div>

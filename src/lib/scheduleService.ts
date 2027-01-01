@@ -1261,7 +1261,7 @@ export async function publishSchedule(
       status: 'success',
     });
 
-    // 6. Sync server schedule config for 7:30 AM PKT & T-30m reminders + notify section
+    // 6. Sync server schedule config for 7:00 AM PKT & T-30m reminders + notify section
     triggerSectionScheduleSync(publishedPayload).catch(() => {});
     const ttNotif = formatTimetableMinimalPayload({
       assignedClass: schedule.classId,
@@ -1560,6 +1560,7 @@ export async function saveScheduleOverride(
     });
 
     await setDoc(doc(db, 'scheduleOverrides', docId), payload);
+    void triggerSectionScheduleSync({ classId: override.classId, exceptionDate: override.date });
 
     await recordAuditLog({
       action: override.type === 'cancelled' ? 'Schedule Exception: Class Cancelled' : 'Schedule Exception: Class Rescheduled',
@@ -1597,10 +1598,12 @@ export async function saveScheduleOverride(
 export async function deleteScheduleOverride(
   overrideId: string,
   userEmail: string,
-  classId?: string
+  classId?: string,
+  exceptionDate?: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
     await deleteDoc(doc(db, 'scheduleOverrides', overrideId));
+    if (classId && exceptionDate) void triggerSectionScheduleSync({ classId, exceptionDate });
 
     await recordAuditLog({
       action: 'Schedule Exception Removed',

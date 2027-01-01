@@ -80,7 +80,7 @@ function formatSkipReasonLabel(reason: string | null): string {
     case 'already_sent':
       return 'Skipped · Already delivered today (idempotent)';
     case 'covered_by_combined':
-      return 'Skipped · Covered by 7:30 AM combined alert';
+      return 'Skipped · Covered by 7:00 AM combined alert';
     case 'already_processing':
       return 'Skipped · Active lease in progress';
     case 'retry_backoff':
@@ -88,7 +88,7 @@ function formatSkipReasonLabel(reason: string | null): string {
     case 'expired':
       return 'Skipped · Job expired';
     case 'outside_time_window':
-      return 'Skipped · Outside 7:30 AM / T-30m alert window';
+      return 'Skipped · Outside 7:00 AM / T-30m alert window';
     default:
       return reason ? `Skipped · ${reason}` : 'Skipped';
   }
@@ -605,7 +605,7 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({
               Scheduler Dry-Run Simulator (PKT Preview)
             </h2>
             <p className="text-xs text-[#806A56] mt-0.5">
-              Simulates which sections would trigger 7:30 AM or T-30m alerts at a chosen Asia/Karachi date &amp; time. Sends 0 pushes and writes 0 database records.
+              Simulates which sections would trigger 7:00 AM or T-30m alerts at a chosen Asia/Karachi date &amp; time. Sends 0 pushes and writes 0 database records.
             </p>
           </div>
           <span className="px-2.5 py-1 bg-[#EAF2E9] text-[#668064] text-[10px] font-bold rounded-full">
