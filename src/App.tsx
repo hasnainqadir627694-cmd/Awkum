@@ -158,6 +158,7 @@ const ProgressScreen = lazy(loadProgressScreen);
 const ProfileScreen = lazy(loadProfileScreen);
 import {
   resetPushClientSessionState,
+  disconnectPushOnLogout,
   syncExistingPushSubscription,
 } from './lib/pwaNotificationService';
 import {
@@ -3094,7 +3095,11 @@ function AppContent() {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await Promise.race([
+      disconnectPushOnLogout().catch(() => {}),
+      new Promise(resolve => setTimeout(resolve, 2000)),
+    ]);
     lastExplicitLoginRef.current = null;
     studentSessionTokenRef.current += 1;
     invalidateStudentContentSessionScope();

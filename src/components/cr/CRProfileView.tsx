@@ -44,7 +44,7 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
   const repShort = isGR ? 'GR' : 'CR';
   const repFull = isGR ? 'Girl Representative' : 'Class Representative';
   const resolvedGender = normalizeStudentGender(currentUser.gender, isGR ? 'female' : 'male');
-  const assignedClass = currentUser.assignedClass || 'BSCS 3A';
+  const assignedClass = currentUser.assignedClass || '';
   const studentId = currentUser.studentId || currentUser.id;
   const department = currentUser.department || 'Computer Science & Software Engineering';
 
@@ -89,7 +89,7 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
         </button>
 
         <span className="px-2.5 py-0.5 bg-[#493222] text-[#FFF9F1] text-[10px] font-bold rounded-md">
-          {assignedClass}
+          {assignedClass || 'Unassigned'}
         </span>
       </div>
 
@@ -151,7 +151,7 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
                 ID: {studentId}
               </span>
               <span className="text-[11px] text-[#806A56]">
-                Section {assignedClass}
+                Section {assignedClass || 'Unassigned'}
               </span>
             </div>
           </div>
@@ -213,7 +213,7 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
                 {repFull} Authorization
               </span>
               <span className="text-[10px] text-[#806A56]">
-                Assigned Section: <strong>{assignedClass}</strong> · Scope: <strong>{isGR ? 'Girls Track' : 'Boys Track'}</strong>
+                Assigned Section: <strong>{assignedClass || 'Unassigned'}</strong> · Scope: <strong>{isGR ? 'Girls Track' : 'Boys Track'}</strong>
               </span>
             </div>
           </div>
@@ -263,7 +263,7 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
         isGR={isUserGR(currentUser)}
         classId={currentUser.classId || null}
         sectionId={currentUser.sectionId || null}
-        assignedClass={assignedClass}
+        assignedClass={assignedClass || null}
         compact
       />
       </div>

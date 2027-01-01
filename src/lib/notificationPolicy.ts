@@ -391,7 +391,7 @@ export function evaluateSectionScheduleAlertWindows(params: {
   const firstStartMin = timeStringToMinutes(firstActiveClass.startTime);
   const triggerAtMin = Math.max(0, firstStartMin - PRE_CLASS_REMINDER_LEAD_MINUTES);
   const pre30WindowActive = karachiMinutes >= triggerAtMin && karachiMinutes < firstStartMin;
-  const pre30JobKey = `pre30_${classKey}_${dateString}_${firstActiveClass.entryId}`;
+  const pre30JobKey = `pre30_${classKey}_${dateString}_${firstActiveClass.entryId}_${timeStringToMinutes(firstActiveClass.startTime)}`;
   const pre30Payload = formatPreClass30MinNotification({
     subjectName: firstActiveClass.subjectName,
     subjectCode: firstActiveClass.subjectCode || firstActiveClass.code,
@@ -401,7 +401,7 @@ export function evaluateSectionScheduleAlertWindows(params: {
   });
 
   const combinedWindowActive = morningWindowActive && pre30WindowActive;
-  const combinedJobKey = `combined_${classKey}_${dateString}_${safePolicyIdSegment(firstActiveClass.entryId)}`;
+  const combinedJobKey = `combined_${classKey}_${dateString}_${safePolicyIdSegment(firstActiveClass.entryId)}_${timeStringToMinutes(firstActiveClass.startTime)}`;
   const combinedPayload = formatScheduleMorningAndPre30CombinedNotification({
     sectionLabel,
     activeCount: activeClasses.length,
@@ -758,7 +758,7 @@ export function evaluateTeacherScheduleAlertWindows(params: {
       const isFirstValidClass = idx === 0;
       const pre30WindowActive =
         isFirstValidClass && karachiMinutes >= pre30TriggerMinutes && karachiMinutes < startMinutes;
-      const pre30JobKey = `teacher_pre30_${safeUid}_${classKey}_${dateString}_${safePolicyIdSegment(occ.entryId)}`;
+      const pre30JobKey = `teacher_pre30_${safeUid}_${classKey}_${dateString}_${safePolicyIdSegment(occ.entryId)}_${timeStringToMinutes(occ.startTime)}`;
       const pre30Payload = formatTeacherPreClass30MinNotification({
         subjectName: occ.subjectName,
         subjectCode: occ.subjectCode || occ.code,
@@ -802,7 +802,7 @@ export function evaluateTeacherScheduleAlertWindows(params: {
   const pre30WindowActive = firstActiveClass.pre30WindowActive;
   const duePre30Classes = pre30WindowActive ? [firstActiveClass] : [];
   const combinedWindowActive = morningWindowActive && pre30WindowActive;
-  const combinedJobKey = `teacher_combined_${safeUid}_${dateString}_${safePolicyIdSegment(firstActiveClass.occurrence.entryId)}`;
+  const combinedJobKey = `teacher_combined_${safeUid}_${dateString}_${safePolicyIdSegment(firstActiveClass.occurrence.entryId)}_${timeStringToMinutes(firstActiveClass.occurrence.startTime)}`;
   const combinedPayload = formatTeacherMorningAndPre30CombinedNotification({
     activeCount: classes.length,
     firstSubjectName: firstActiveClass.occurrence.subjectName,

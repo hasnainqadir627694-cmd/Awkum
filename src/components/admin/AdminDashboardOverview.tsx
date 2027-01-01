@@ -294,7 +294,8 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
     try {
       const res = await executeUserMigration(dryRun);
       if (!dryRun) {
-        await reconcileAllAccountsWithAuth(MASTER_ADMIN_EMAIL);
+        const sync = await reconcileAllAccountsWithAuth(MASTER_ADMIN_EMAIL);
+        if (!sync.success) throw new Error(sync.message);
       }
       setAuditResult(res);
       setShowAuditModal(true);
@@ -302,7 +303,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
         setReconcileSuccess(`Successfully reconciled user registry! Safely archived ${res.backedUpCount} orphaned documents into users_backup_archive and synchronized active assignments.`);
       }
     } catch (err: any) {
-      console.error('[Admin Dashboard] Audit notice:', err);
+      setReconcileSuccess(err?.message || 'Registry audit failed. Please retry.');
     } finally {
       setIsAuditing(false);
     }

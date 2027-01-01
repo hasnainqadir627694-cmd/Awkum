@@ -214,6 +214,16 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     setTimeout(() => setToastMessage(null), 4500);
   };
 
+  useEffect(() => {
+    const warn = (event: Event) => {
+      if ((event as CustomEvent).detail === assignedClass) {
+        setToastMessage({ type: 'error', text: 'Timetable saved. Reminder sync failed. Check your connection and publish again.' });
+      }
+    };
+    window.addEventListener('awkum:schedule-sync-failed', warn);
+    return () => window.removeEventListener('awkum:schedule-sync-failed', warn);
+  }, [assignedClass]);
+
   // 1. Initial Load and Real-time Listeners
   useEffect(() => {
     let cancelled = false;

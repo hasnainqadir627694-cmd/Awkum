@@ -1362,16 +1362,23 @@ export function createScheduleNotificationController(options: ScheduleNotificati
         listAllDocsPaginated(activeDb, 'scheduleNotificationConfigs', idToken),
         listAllDocsPaginated(activeDb, 'sections', idToken),
         loadAcademicCalendarBundle(activeDb, idToken),
-        listAllDocsPaginated(activeDb, 'scheduleOverrides', idToken),
+        activeDb.queryDocs
+          ? activeDb.queryDocs('scheduleOverrides', [
+              { field: 'date', op: 'GREATER_THAN_OR_EQUAL', value: karachi.dateString },
+              { field: 'date', op: 'LESS_THAN_OR_EQUAL', value: horizonEndDate },
+            ], idToken, Number.MAX_SAFE_INTEGER)
+          : listAllDocsPaginated(activeDb, 'scheduleOverrides', idToken),
         typeof activeDb.queryDocs === 'function'
           ? activeDb
               .queryDocs(
                 'classScheduleExceptions',
-                [{ field: 'occurrenceDate', op: 'GREATER_THAN_OR_EQUAL', value: karachi.dateString }],
+                [
+                  { field: 'occurrenceDate', op: 'GREATER_THAN_OR_EQUAL', value: karachi.dateString },
+                  { field: 'occurrenceDate', op: 'LESS_THAN_OR_EQUAL', value: horizonEndDate },
+                ],
                 idToken,
-                1000
+                Number.MAX_SAFE_INTEGER
               )
-              .catch(() => [])
           : listAllDocsPaginated(activeDb, 'classScheduleExceptions', idToken),
         listAllDocsPaginated(activeDb, 'subjectTeacherAssignments', idToken),
         listAllDocsPaginated(activeDb, 'teacherAssignments', idToken),
@@ -1393,11 +1400,13 @@ export function createScheduleNotificationController(options: ScheduleNotificati
           ? activeDb
               .queryDocs(
                 'notificationDailyPlans',
-                [{ field: 'dateString', op: 'GREATER_THAN_OR_EQUAL', value: karachi.dateString }],
+                [
+                  { field: 'dateString', op: 'GREATER_THAN_OR_EQUAL', value: karachi.dateString },
+                  { field: 'dateString', op: 'LESS_THAN_OR_EQUAL', value: horizonEndDate },
+                ],
                 idToken,
-                5000
+                Number.MAX_SAFE_INTEGER
               )
-              .catch(() => [])
           : listAllDocsPaginated(activeDb, 'notificationDailyPlans', idToken),
         listAllDocsPaginated(activeDb, 'sectionNotificationIndexes', idToken).catch(() => []),
       ]);
@@ -3166,7 +3175,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
             payload = plan.combinedPayload;
             if (isTeacherPlan) {
               eventType = 'teacher_schedule_morning_and_pre30_combined';
-              docIdPrefix = `teacher_sched_combined_${safeTeacherUid}_${plan.dateString}_${safeIdSegment(firstClass?.entryId || 'first')}`;
+              docIdPrefix = `teacher_sched_combined_${safeTeacherUid}_${plan.dateString}_${safeIdSegment(firstClass?.entryId || 'first')}_${timeStringToMinutes(firstClass?.startTime || '')}`;
               claimDocs = [
                 {
                   key: plan.combinedJobKey,
@@ -3205,7 +3214,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
               ];
             } else {
               eventType = 'schedule_morning_and_pre30_combined';
-              docIdPrefix = `sched_combined_${plan.classKey}_${plan.dateString}_${safeIdSegment(firstClass?.entryId || 'first')}`;
+              docIdPrefix = `sched_combined_${plan.classKey}_${plan.dateString}_${safeIdSegment(firstClass?.entryId || 'first')}_${timeStringToMinutes(firstClass?.startTime || '')}`;
               claimDocs = [
                 {
                   key: plan.combinedJobKey,
@@ -3277,7 +3286,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
             payload = plan.pre30Payload;
             if (isTeacherPlan) {
               eventType = 'teacher_class_reminder_30m';
-              docIdPrefix = `teacher_sched_pre30_${safeTeacherUid}_${plan.classKey}_${plan.dateString}_${safeIdSegment(firstClass?.entryId || 'first')}`;
+              docIdPrefix = `teacher_sched_pre30_${safeTeacherUid}_${plan.classKey}_${plan.dateString}_${safeIdSegment(firstClass?.entryId || 'first')}_${timeStringToMinutes(firstClass?.startTime || '')}`;
               claimDocs = [
                 {
                   key: plan.pre30JobKey,
@@ -3293,7 +3302,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
               ];
             } else {
               eventType = 'class_reminder_30m';
-              docIdPrefix = `sched_pre30_${plan.classKey}_${plan.dateString}_${firstClass?.entryId || 'first'}`;
+              docIdPrefix = `sched_pre30_${plan.classKey}_${plan.dateString}_${firstClass?.entryId || 'first'}_${timeStringToMinutes(firstClass?.startTime || '')}`;
               claimDocs = [
                 {
                   key: plan.pre30JobKey,
@@ -3384,12 +3393,12 @@ export function createScheduleNotificationController(options: ScheduleNotificati
 
           if (isTeacherPlan && plan.teacherUid) {
             const teacherUser = await metricsHandle.withCategory('recipient_index', () =>
-              tickDb.getDoc('users', plan.teacherUid!, idToken).catch(() => null)
+              tickDb.getDoc('users', plan.teacherUid!, idToken)
             );
             const teacherEligible = teacherUser
               ? isAccountEligible(teacherUser) &&
                 cleanStr(teacherUser.teacherStatus).toLowerCase() !== 'revoked'
-              : true;
+              : false;
             if (teacherUser) {
               liveUsersByUid.set(plan.teacherUid, { ...teacherUser, uid: plan.teacherUid });
             }
@@ -3618,7 +3627,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
             continue;
           }
 
-          if (delivery.pushFailed > 0) {
+          if (delivery.pushFailed > 0 || delivery.inAppFailed > 0) {
             const nextRetryCount = claimRes.prevRetryCount + 1;
             if (nextRetryCount >= maxRetryAttempts) {
               jobsExpired += 1;
@@ -3633,6 +3642,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
                   retryCount: nextRetryCount,
                   pushAcceptedByService: delivery.pushAcceptedByService,
                   pushFailed: delivery.pushFailed,
+                  inAppFailed: delivery.inAppFailed,
                   pushRemoved: delivery.pushRemoved,
                   expiredReason: 'MAX_RETRIES_EXCEEDED',
                 },
@@ -3672,6 +3682,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
                   nextRetryAtMs,
                   pushAcceptedByService: delivery.pushAcceptedByService,
                   pushFailed: delivery.pushFailed,
+                  inAppFailed: delivery.inAppFailed,
                   pushRemoved: delivery.pushRemoved,
                   pendingDeviceCount: delivery.pushFailed,
                 },
@@ -4218,7 +4229,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
               classKey: evalRes.classKey,
               classId: sectionScope?.classId || null,
               sectionId: sectionScope?.sectionId || null,
-              docIdPrefix: `sched_combined_${evalRes.classKey}_${evalRes.dateString}_${safeIdSegment(firstClass.entryId)}`,
+              docIdPrefix: `sched_combined_${evalRes.classKey}_${evalRes.dateString}_${safeIdSegment(firstClass.entryId)}_${timeStringToMinutes(firstClass.startTime)}`,
               eventType: 'schedule_morning_and_pre30_combined',
               title: evalRes.combinedPayload!.title,
               body: evalRes.combinedPayload!.body,
@@ -4324,7 +4335,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
                 classKey: evalRes.classKey,
                 classId: sectionScope?.classId || null,
                 sectionId: sectionScope?.sectionId || null,
-                docIdPrefix: `sched_pre30_${evalRes.classKey}_${evalRes.dateString}_${firstClass.entryId}`,
+                docIdPrefix: `sched_pre30_${evalRes.classKey}_${evalRes.dateString}_${firstClass.entryId}_${timeStringToMinutes(firstClass.startTime)}`,
                 eventType: 'class_reminder_30m',
                 title: evalRes.pre30Payload.title,
                 body: evalRes.pre30Payload.body,
@@ -4575,7 +4586,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
                 sectionLabel: firstClass.sectionLabel,
                 classKey: firstClass.classKey,
                 teacherUid: teacher.uid,
-                docIdPrefix: `teacher_sched_combined_${safeTeacherUid}_${teacherEval.dateString}_${safeIdSegment(firstClass.occurrence.entryId)}`,
+                docIdPrefix: `teacher_sched_combined_${safeTeacherUid}_${teacherEval.dateString}_${safeIdSegment(firstClass.occurrence.entryId)}_${timeStringToMinutes(firstClass.occurrence.startTime)}`,
                 eventType: 'teacher_schedule_morning_and_pre30_combined',
                 title: teacherEval.combinedPayload!.title,
                 body: teacherEval.combinedPayload!.body,
@@ -4693,7 +4704,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
                   sectionLabel: dueClass.sectionLabel,
                   classKey: dueClass.classKey,
                   teacherUid: teacher.uid,
-                  docIdPrefix: `teacher_sched_pre30_${safeTeacherUid}_${dueClass.classKey}_${teacherEval.dateString}_${safeIdSegment(dueClass.occurrence.entryId)}`,
+                  docIdPrefix: `teacher_sched_pre30_${safeTeacherUid}_${dueClass.classKey}_${teacherEval.dateString}_${safeIdSegment(dueClass.occurrence.entryId)}_${timeStringToMinutes(dueClass.occurrence.startTime)}`,
                   eventType: 'teacher_class_reminder_30m',
                   title: dueClass.pre30Payload.title,
                   body: dueClass.pre30Payload.body,
@@ -5321,15 +5332,14 @@ export function createScheduleNotificationController(options: ScheduleNotificati
             updatedAt: new Date(getNow()).toISOString(),
           },
           caller.idToken
-        )
-        .catch(() => {});
+        );
 
       let plansUpdated = 0;
       if (enablePlanQueue || cachedPlanMeta?.meta) {
         const regen = await regeneratePlansForSection({
           schedule: scheduleRecord,
           idToken: caller.idToken,
-        }).catch(() => ({ plansUpdated: 0 }));
+        });
         plansUpdated = regen.plansUpdated;
       }
 
@@ -5554,9 +5564,9 @@ export function createScheduleNotificationController(options: ScheduleNotificati
       }
 
       const safeUid = safeIdSegment(caller.uid);
-      const combinedDocId = `sched_combined_${evalRes.classKey}_${evalRes.dateString}_${safeIdSegment(evalRes.firstActiveClass.entryId)}_${safeUid}`;
+      const combinedDocId = `sched_combined_${evalRes.classKey}_${evalRes.dateString}_${safeIdSegment(evalRes.firstActiveClass.entryId)}_${timeStringToMinutes(evalRes.firstActiveClass.startTime)}_${safeUid}`;
       const morningDocId = `sched_morning_${evalRes.classKey}_${evalRes.dateString}_${safeUid}`;
-      const pre30DocId = `sched_pre30_${evalRes.classKey}_${evalRes.dateString}_${safeIdSegment(evalRes.firstActiveClass.entryId)}_${safeUid}`;
+      const pre30DocId = `sched_pre30_${evalRes.classKey}_${evalRes.dateString}_${safeIdSegment(evalRes.firstActiveClass.entryId)}_${timeStringToMinutes(evalRes.firstActiveClass.startTime)}_${safeUid}`;
 
       const [existingCombined, existingMorning, existingPre30] = await Promise.all([
         db.getDoc('notifications', combinedDocId, caller.idToken).catch(() => null),
@@ -5722,7 +5732,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
       const safeUid = safeIdSegment(caller.uid);
       const firstClass = evalRes.firstActiveClass;
       const combinedDocId = firstClass
-        ? `teacher_sched_combined_${safeUid}_${evalRes.dateString}_${safeIdSegment(firstClass.occurrence.entryId)}_${safeUid}`
+        ? `teacher_sched_combined_${safeUid}_${evalRes.dateString}_${safeIdSegment(firstClass.occurrence.entryId)}_${timeStringToMinutes(firstClass.occurrence.startTime)}_${safeUid}`
         : null;
       const morningDocId = `teacher_sched_morning_${safeUid}_${evalRes.dateString}_${safeUid}`;
 
@@ -5744,7 +5754,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
       } else if (evalRes.duePre30Classes.length > 0) {
         const pre30Docs = await Promise.all(
           evalRes.duePre30Classes.map((dueClass) => {
-            const pre30DocId = `teacher_sched_pre30_${safeUid}_${dueClass.classKey}_${evalRes.dateString}_${safeIdSegment(dueClass.occurrence.entryId)}_${safeUid}`;
+            const pre30DocId = `teacher_sched_pre30_${safeUid}_${dueClass.classKey}_${evalRes.dateString}_${safeIdSegment(dueClass.occurrence.entryId)}_${timeStringToMinutes(dueClass.occurrence.startTime)}_${safeUid}`;
             return db.getDoc('notifications', pre30DocId, caller.idToken).catch(() => null);
           })
         );

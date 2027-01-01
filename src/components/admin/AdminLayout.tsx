@@ -446,6 +446,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
 
   const handleDeleteUserCompletely = async (targetUser: AdminUser) => {
     const res = await deleteUserAccountCompletely(currentUser.email, targetUser);
+    if (!res.success) throw new Error(res.error || 'Account deletion failed');
     if (res.success) {
       setUsers((prev) =>
         prev.filter((u) => u.email.toLowerCase() !== targetUser.email.toLowerCase() && u.id !== targetUser.id)
@@ -551,8 +552,9 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
   };
 
   const handleReconcileAll = async () => {
-    await reconcileAllAccountsWithAuth(currentUser.email);
-    await handleRefreshFirebaseUsers();
+    const result = await reconcileAllAccountsWithAuth(currentUser.email);
+    if (!result.success) throw new Error(result.message);
+    setUsers(getRegisteredUsers());
   };
 
   // Save Role Assignment
@@ -566,7 +568,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
     if (!targetUser) return;
 
     if (newRole === 'cr') {
-      grantCRAccess(currentUser.email, targetUser.email, assignedClass || 'BSCS 3A', targetUser.uid).then((res) => {
+      grantCRAccess(currentUser.email, targetUser.email, assignedClass || '', targetUser.uid).then((res) => {
         if (res.success && res.user) {
           setUsers((prev) =>
             prev

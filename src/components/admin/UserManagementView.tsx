@@ -378,9 +378,9 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                 setReconcileFeedback(null);
                 try {
                   await onReconcileAll();
-                  setReconcileFeedback('Successfully synchronized Firebase Auth, vacated orphaned subjects, and updated aggregates.');
+                  setReconcileFeedback('Checked the account directory and updated registry totals.');
                 } catch (e: any) {
-                  setReconcileFeedback(e?.message || 'Reconciliation completed.');
+                  setReconcileFeedback(e?.message || 'Reconciliation failed.');
                 } finally {
                   setIsReconciling(false);
                   setTimeout(() => setReconcileFeedback(null), 5000);
@@ -1242,6 +1242,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                     try {
                       await onDeleteUserCompletely(deleteConfirmUser);
                       setDeleteConfirmUser(null);
+                    } catch (error: any) {
+                      window.alert(error.message || 'Account deletion failed.');
                     } finally {
                       setIsDeleting(false);
                     }

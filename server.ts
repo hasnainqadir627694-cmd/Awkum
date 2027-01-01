@@ -1,3 +1,4 @@
+import { accountDirectoryRouter } from './src/server/accountDirectory';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -3056,6 +3057,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     };
   };
 
+  app.use('/api/admin', accountDirectoryRouter(adminAuth, authenticate, getMasterAdminAuthDoc));
   app.get('/api/admin/developer-profile/status', async (req: Request, res: Response) => {
     const caller = await authenticate(req);
     if (!caller) {
