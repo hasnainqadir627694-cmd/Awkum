@@ -5,7 +5,7 @@
  * 1. `notificationDailyPlans` — bounded future horizon (default 10 days) of precomputed
  *    section & teacher daily plans with an indexed `nextActionAt` Firestore Timestamp.
  *    Idle 1-minute cron ticks execute ONE indexed query:
- *      WHERE status == 'pending' AND nextActionAt <= now ORDER BY nextActionAt ASC LIMIT batchSize
+ *      WHERE dateString == todayPKT AND status == 'pending' AND nextActionAt <= now ORDER BY nextActionAt ASC LIMIT batchSize
  * 2. `sectionNotificationIndexes` — server-authoritative denormalized recipient index per
  *    section storing ONLY non-sensitive Firebase UIDs, role tags, and push subscription flags.
  *    NEVER stores push endpoints, `p256dh`, `auth` secrets, or raw credentials.
@@ -939,7 +939,7 @@ export function computeTeacherDailyPlan(params: {
 
 /**
  * Executes the SINGLE indexed due-work query on `notificationDailyPlans`:
- *   WHERE status == 'pending' AND nextActionAt <= now ORDER BY nextActionAt ASC LIMIT batchSize
+ *   WHERE dateString == todayPKT AND status == 'pending' AND nextActionAt <= now ORDER BY nextActionAt ASC LIMIT batchSize
  */
 export async function queryDueDailyPlans(params: {
   db: PushDbAdapter;
@@ -951,33 +951,20 @@ export async function queryDueDailyPlans(params: {
   const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
   const nowDate = new Date(nowMs);
 
-  let rawDocs: Array<{ id: string; data: Record<string, any> }> = [];
-  if (typeof db.queryDocs === 'function') {
-    rawDocs = await db.queryDocs(
-      'notificationDailyPlans',
-      [
-        { field: 'status', op: 'EQUAL', value: 'pending' },
-        { field: 'nextActionAt', op: 'LESS_THAN_OR_EQUAL', value: nowDate },
-      ],
-      idToken,
-      safeLimit,
-      { orderBy: { field: 'nextActionAt', direction: 'asc' } }
-    );
-  } else {
-    const all = await listAllDocsPaginated(db, 'notificationDailyPlans', idToken);
-    rawDocs = all
-      .filter((d) => {
-        if (cleanStr(d.data?.status) !== 'pending') return false;
-        const tsMs = normalizeTimestampToMs(d.data?.nextActionAt ?? d.data?.nextActionAtMs);
-        return tsMs !== null && tsMs <= nowMs;
-      })
-      .sort((a, b) => {
-        const ta = normalizeTimestampToMs(a.data?.nextActionAt ?? a.data?.nextActionAtMs) ?? 0;
-        const tb = normalizeTimestampToMs(b.data?.nextActionAt ?? b.data?.nextActionAtMs) ?? 0;
-        return ta - tb;
-      })
-      .slice(0, safeLimit);
+  if (!db.queryDocs) {
+    throw new Error('The notification queue requires indexed Firestore queries.');
   }
+  const rawDocs = await db.queryDocs(
+    'notificationDailyPlans',
+    [
+      { field: 'dateString', op: 'EQUAL', value: getKarachiTodayDateString(nowMs) },
+      { field: 'status', op: 'EQUAL', value: 'pending' },
+      { field: 'nextActionAt', op: 'LESS_THAN_OR_EQUAL', value: nowDate },
+    ],
+    idToken,
+    safeLimit,
+    { orderBy: { field: 'nextActionAt', direction: 'asc' } }
+  );
 
   return rawDocs
     .map((d) => normalizePlanFromFirestore(d.id, d.data))

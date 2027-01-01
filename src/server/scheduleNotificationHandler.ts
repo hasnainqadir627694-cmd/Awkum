@@ -3070,7 +3070,7 @@ export function createScheduleNotificationController(options: ScheduleNotificati
         }
 
         // 2. Execute ONE indexed due-work query:
-        //    WHERE status == 'pending' AND nextActionAt <= now ORDER BY nextActionAt ASC LIMIT maxJobsPerTick
+        //    WHERE dateString == todayPKT AND status == 'pending' AND nextActionAt <= now ORDER BY nextActionAt ASC LIMIT maxJobsPerTick
         currentCollection = 'notificationDailyPlans';
         currentOperation = 'queryDocs';
         const duePlans = await metricsHandle.withCategory('due_plan_query', () =>
