@@ -589,22 +589,27 @@ test('Scenario 2: One due section plan does NOT trigger global timetable or enro
   );
 });
 
-test('Scenario 3 & 4: Two sections (09:00 & 10:00) have exact Asia/Karachi Morning (07:30) and independent T-30 (08:30 / 09:30) timings', async () => {
+test('Scenario 3 & 4: Two sections (09:00 & 10:00) have exact Asia/Karachi Morning (07:00) and independent T-30 (08:30 / 09:30) timings', async () => {
   const h = createTestHarness({ nowMs: karachiDateTimeToEpochMs(MONDAY_DATE, '06:00') });
   await h.controller.rebuildAllDailyPlans('');
 
-  // 07:29 AM -> nothing due yet
-  h.setNow(MONDAY_DATE, '07:29');
+  // Both summaries start at 07:00 PKT.
+  h.setNow(MONDAY_DATE, '06:59');
   let res = await h.controller.runSchedulerTick('');
   assert.equal(res.jobsCompleted, 0);
   assert.equal(h.pushCalls.length, 0);
 
-  // 07:30 AM -> BOTH Section A & Section B (plus teacher_1 & teacher_2) receive Morning alert
-  h.setNow(MONDAY_DATE, '07:30');
+  h.setNow(MONDAY_DATE, '07:00');
   res = await h.controller.runSchedulerTick('');
   assert.equal(res.jobsCompleted, 4);
   assert.equal(res.morningAlertsTriggered, 2);
   assert.equal(res.teacherMorningAlertsTriggered, 2);
+
+  h.setNow(MONDAY_DATE, '07:30');
+  res = await h.controller.runSchedulerTick('');
+  assert.equal(res.jobsCompleted, 0);
+  assert.equal(res.morningAlertsTriggered, 0);
+  assert.equal(res.teacherMorningAlertsTriggered, 0);
   assert.deepEqual(
     h.pushCalls.map((c) => c.endpoint).sort(),
     [
@@ -1055,6 +1060,7 @@ test('Scenario 15: Empty due-work query returns clean idle response + DailyReadB
     sectionPlanCount: 0,
     teacherPlanCount: 0,
     sectionIndexCount: 0,
+    studentMorningMinutes: 420,
     calendarVersion: 'empty',
     updatedAt: new Date().toISOString(),
   });
@@ -1102,9 +1108,11 @@ test('Scenario 15: Empty due-work query returns clean idle response + DailyReadB
   const received3: string[] = [];
 
   const u1 = createSharedSubscription('test:cal', factory, (v) => received1.push(v), {
+    exemptFromAcademicHours: true,
     gracePeriodMs: 0,
   });
   const u2 = createSharedSubscription('test:cal', factory, (v) => received2.push(v), {
+    exemptFromAcademicHours: true,
     gracePeriodMs: 0,
   });
   assert.equal(underlyingListenerCount, 1);
@@ -1115,6 +1123,7 @@ test('Scenario 15: Empty due-work query returns clean idle response + DailyReadB
   assert.deepEqual(received2, ['snapshot_v1']);
 
   const u3 = createSharedSubscription('test:cal', factory, (v) => received3.push(v), {
+    exemptFromAcademicHours: true,
     gracePeriodMs: 0,
   });
   assert.equal(underlyingListenerCount, 1);
@@ -1256,4 +1265,17 @@ test('Scenario 16: 10-section scale benchmark captures idle vs due-section read 
   assert.equal(memDb.getReadOps('studentEnrollments').length, 0);
   const idx2 = memDb.readRaw(SECTION_NOTIFICATION_INDEXES_COLLECTION, cleanScheduleClassKey('BSCS 3S2'));
   assert.ok(!idx2?.subscribedUids.includes('stu_s2'));
+});
+
+test('Teacher queue advances across sections without repeating student alerts', async () => {
+  const h = createTestHarness({ nowMs: karachiDateTimeToEpochMs(MONDAY_DATE, '07:00') });
+  await h.controller.rebuildAllDailyPlans('');
+  await h.controller.runSchedulerTick('');
+  for (const time of ['09:30', '10:30']) {
+    h.setNow(MONDAY_DATE, time);
+    const result = await h.controller.runSchedulerTick('');
+    assert.equal(result.teacherPre30AlertsTriggered, 1);
+    assert.equal(result.pre30AlertsTriggered, time === '09:30' ? 1 : 0);
+    assert.equal((await h.controller.runSchedulerTick('')).teacherPre30AlertsTriggered, 0);
+  }
 });

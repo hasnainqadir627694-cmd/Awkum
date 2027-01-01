@@ -5,12 +5,12 @@
  * 1. `notificationDailyPlans` — bounded future horizon (default 10 days) of precomputed
  *    section & teacher daily plans with an indexed `nextActionAt` Firestore Timestamp.
  *    Idle 1-minute cron ticks execute ONE indexed query:
- *      WHERE status == 'pending' AND nextActionAt <= now ORDER BY nextActionAt ASC LIMIT batchSize
+ *      WHERE dateString == todayPKT AND status == 'pending' AND nextActionAt <= now ORDER BY nextActionAt ASC LIMIT batchSize
  * 2. `sectionNotificationIndexes` — server-authoritative denormalized recipient index per
  *    section storing ONLY non-sensitive Firebase UIDs, role tags, and push subscription flags.
  *    NEVER stores push endpoints, `p256dh`, `auth` secrets, or raw credentials.
  *
- * Preserves exact Asia/Karachi morning (07:30 AM), T-30 first-valid-class, combined missed-window
+ * Preserves exact Asia/Karachi morning (07:00 AM), T-30 first-valid-class, combined missed-window
  * catch-up, same-day CR timetable edits, Admin calendar holiday suppression, and idempotency.
  */
 
@@ -108,6 +108,7 @@ export interface NotificationDailyPlan {
   combinedPayload: NotificationPlanPayload | null;
   combinedStatus: 'pending' | 'accepted_by_push_service' | 'not_applicable';
   firstClass: NotificationPlanFirstClass | null;
+  laterClasses?: Array<Pick<NotificationDailyPlan, 'firstClass' | 'classKey' | 'classId' | 'pre30JobKey' | 'pre30Payload' | 'pre30DueAtMs' | 'pre30ClassStartAtMs'>>;
   timetableVersion: string;
   calendarVersion: string;
   retryCount: number;
@@ -146,6 +147,7 @@ export interface SectionNotificationIndexDoc {
 
 export interface NotificationPlanMetaDoc {
   id: 'planMeta';
+  studentMorningMinutes?: number;
   builtForDate: string;
   complete?: boolean;
   horizonDays: number;
@@ -327,6 +329,7 @@ export function normalizePlanFromFirestore(
     combinedJobKey: cleanStr(raw.combinedJobKey) || null,
     combinedPayload: raw.combinedPayload || null,
     combinedStatus: (cleanStr(raw.combinedStatus) as any) || 'not_applicable',
+    laterClasses: Array.isArray(raw.laterClasses) ? raw.laterClasses : [],
     firstClass: raw.firstClass || null,
     timetableVersion: cleanStr(raw.timetableVersion),
     calendarVersion: cleanStr(raw.calendarVersion),
@@ -359,24 +362,34 @@ export function computePlanNextActionState(
   const hasRetryScheduled =
     plan.retryCount > 0 && typeof plan.nextRetryAtMs === 'number' && plan.nextRetryAtMs > 0;
 
-  // Expire morning window if cutoff has passed and no active retry is pending
+  // A delayed student retry must never announce a class that has already started.
+  const allowLateRetry = plan.planType === 'teacher' && hasRetryScheduled;
   if (
     morningStatus === 'pending' &&
     plan.morningCutoffAtMs !== null &&
     nowMs > plan.morningCutoffAtMs &&
-    !hasRetryScheduled
+    !allowLateRetry
   ) {
     morningStatus = 'expired';
   }
 
-  // Expire pre30 window if class already started and no active retry is pending
+  // Preserve the separate teacher retry policy.
   if (
     pre30Status === 'pending' &&
     plan.pre30ClassStartAtMs !== null &&
     nowMs >= plan.pre30ClassStartAtMs &&
-    !hasRetryScheduled
+    !allowLateRetry
   ) {
     pre30Status = 'expired';
+  }
+
+  if (plan.planType === 'teacher' && pre30Status !== 'pending' && plan.laterClasses?.length) {
+    const [next, ...laterClasses] = plan.laterClasses;
+    return computePlanNextActionState({
+      ...plan, ...next, laterClasses, morningStatus, pre30Status: 'pending',
+      combinedStatus: 'not_applicable', combinedJobKey: null, combinedPayload: null,
+      retryCount: 0, nextRetryAtMs: null,
+    }, nowMs);
   }
 
   const candidateInstants: number[] = [];
@@ -440,7 +453,7 @@ export function evaluateDuePlanAction(
     return { kind: 'not_due', nextActionAtMs: plan.nextRetryAtMs };
   }
 
-  const hasResumableRetry = plan.retryCount > 0;
+  const hasResumableRetry = plan.planType === 'teacher' && plan.retryCount > 0;
   const morningPending =
     plan.morningStatus === 'pending' &&
     plan.morningDueAtMs !== null &&
@@ -500,7 +513,7 @@ export function computeSectionDailyPlan(params: {
   const planId = buildSectionPlanDocId(classKey, dateString);
   const nowIso = new Date(nowMs).toISOString();
 
-  // Evaluate at 07:30 AM PKT on `dateString` to derive exact payloads, job keys, and first valid class
+  // Evaluate at 07:00 AM PKT on `dateString` to derive exact payloads, job keys, and first valid class
   const evalAnchorMs = karachiMinutesToEpochMs(dateString, SCHEDULE_MORNING_SUMMARY_MINUTES_PKT);
   const evalRes = evaluateSectionScheduleAlertWindows({
     schedule,
@@ -756,6 +769,7 @@ export function computeTeacherDailyPlan(params: {
   const timetableVersion = shortHash({
     teacherUid,
     dateString,
+    slots: teacherEval.classes.map(c => [c.pre30JobKey, c.pre30Payload, c.occurrence.endTime]),
     activeCount: teacherEval.activeCount,
     firstEntry: teacherEval.firstActiveClass?.occurrence.entryId || null,
     firstStart: teacherEval.firstActiveClass?.occurrence.startTime || null,
@@ -895,6 +909,17 @@ export function computeTeacherDailyPlan(params: {
     pre30DueAtMs,
     pre30ClassStartAtMs,
     pre30Status,
+    laterClasses: teacherEval.classes.slice(1).filter(c =>
+      !isTerminalPlanSubStatus(logs?.get(c.pre30JobKey)?.status)
+    ).map(({ occurrence: o, classKey, sectionLabel, pre30JobKey, pre30Payload, pre30TriggerMinutes, startMinutes }) => ({
+      classKey, classId: sectionLabel, pre30JobKey, pre30Payload,
+      pre30DueAtMs: karachiMinutesToEpochMs(dateString, pre30TriggerMinutes),
+      pre30ClassStartAtMs: karachiMinutesToEpochMs(dateString, startMinutes),
+      firstClass: { entryId: o.entryId, subjectId: o.subjectId || null,
+        subjectName: o.subjectName, subjectCode: o.subjectCode || o.code || null,
+        startTime: o.startTime, endTime: o.endTime, room: o.room || null,
+        teacherName: o.teacherName || null, sectionLabel, classKey },
+    })),
     pre30JobKey: first.pre30JobKey,
     pre30Payload: {
       title: first.pre30Payload.title,
@@ -937,7 +962,7 @@ export function computeTeacherDailyPlan(params: {
 
 /**
  * Executes the SINGLE indexed due-work query on `notificationDailyPlans`:
- *   WHERE status == 'pending' AND nextActionAt <= now ORDER BY nextActionAt ASC LIMIT batchSize
+ *   WHERE dateString == todayPKT AND status == 'pending' AND nextActionAt <= now ORDER BY nextActionAt ASC LIMIT batchSize
  */
 export async function queryDueDailyPlans(params: {
   db: PushDbAdapter;
@@ -949,33 +974,20 @@ export async function queryDueDailyPlans(params: {
   const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
   const nowDate = new Date(nowMs);
 
-  let rawDocs: Array<{ id: string; data: Record<string, any> }> = [];
-  if (typeof db.queryDocs === 'function') {
-    rawDocs = await db.queryDocs(
-      'notificationDailyPlans',
-      [
-        { field: 'status', op: 'EQUAL', value: 'pending' },
-        { field: 'nextActionAt', op: 'LESS_THAN_OR_EQUAL', value: nowDate },
-      ],
-      idToken,
-      safeLimit,
-      { orderBy: { field: 'nextActionAt', direction: 'asc' } }
-    );
-  } else {
-    const all = await listAllDocsPaginated(db, 'notificationDailyPlans', idToken);
-    rawDocs = all
-      .filter((d) => {
-        if (cleanStr(d.data?.status) !== 'pending') return false;
-        const tsMs = normalizeTimestampToMs(d.data?.nextActionAt ?? d.data?.nextActionAtMs);
-        return tsMs !== null && tsMs <= nowMs;
-      })
-      .sort((a, b) => {
-        const ta = normalizeTimestampToMs(a.data?.nextActionAt ?? a.data?.nextActionAtMs) ?? 0;
-        const tb = normalizeTimestampToMs(b.data?.nextActionAt ?? b.data?.nextActionAtMs) ?? 0;
-        return ta - tb;
-      })
-      .slice(0, safeLimit);
+  if (!db.queryDocs) {
+    throw new Error('The notification queue requires indexed Firestore queries.');
   }
+  const rawDocs = await db.queryDocs(
+    'notificationDailyPlans',
+    [
+      { field: 'dateString', op: 'EQUAL', value: getKarachiTodayDateString(nowMs) },
+      { field: 'status', op: 'EQUAL', value: 'pending' },
+      { field: 'nextActionAt', op: 'LESS_THAN_OR_EQUAL', value: nowDate },
+    ],
+    idToken,
+    safeLimit,
+    { orderBy: { field: 'nextActionAt', direction: 'asc' } }
+  );
 
   return rawDocs
     .map((d) => normalizePlanFromFirestore(d.id, d.data))

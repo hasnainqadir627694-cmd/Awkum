@@ -1,5 +1,8 @@
+import { fetchTeacherSlots, type TeacherSlot } from '../../lib/classCancellationService';
 import React from 'react';
 import {
+  Users,
+  ClipboardList,
   Plus,
   Upload,
   ChevronRight,
@@ -19,7 +22,7 @@ import {
 import { ClassStudentItem } from '../../data/classRosterData';
 import { AssignmentItem, DocumentItem } from '../../data/portalData';
 import { AttendanceSession } from '../../lib/attendanceService';
-import { getKarachiDateTime } from '../../lib/scheduleEngine';
+import { getKarachiDateTime, timeStringToMinutes } from '../../lib/scheduleEngine';
 import { computeCombinedSectionAttendanceSummary } from '../../lib/smartAttendancePolicy';
 import { TeacherAlertRecord } from '../../lib/teacherAlertService';
 import {
@@ -29,6 +32,7 @@ import {
 
 interface TeacherDashboardViewProps {
   teacher: AdminUser;
+  onAttendanceDateChange: (date: string) => void;
   assignedSubjectsList: SubjectConfig[];
   activeAssignments?: SubjectTeacherAssignment[];
   selectedAssignment?: SubjectTeacherAssignment | null;
@@ -57,6 +61,7 @@ interface TeacherDashboardViewProps {
 
 export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
   teacher,
+  onAttendanceDateChange,
   assignedSubjectsList,
   activeAssignments: activeTeachingAssignments,
   selectedAssignment,
@@ -74,6 +79,16 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
   onOpenUploadDocument,
   onSelectAssignmentForSubmissions,
 }) => {
+  const [slots, setSlots] = React.useState<TeacherSlot[]>([]);
+  const [clock, setClock] = React.useState(() => getKarachiDateTime());
+  React.useEffect(() => {
+    let active = true;
+    setSlots([]);
+    fetchTeacherSlots().then(res => { if (active) setSlots(res.slots || []); }).catch(() => {});
+    const timer = setInterval(() => setClock(getKarachiDateTime()), 30000);
+    return () => { active = false; clearInterval(timer); };
+  }, [teacher.uid, clock.date]);
+  const upcoming = slots.find(slot => timeStringToMinutes(slot.startTime) > clock.totalMinutes);
   const [attendanceDate, setAttendanceDate] = React.useState<string>(
     () => getKarachiDateTime().date
   );
@@ -130,63 +145,43 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* 1. Header Greeting & Selected Subject Workspace Banner */}
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <span className="text-xs font-semibold text-[#806A56]">Welcome Back</span>
-            <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">
-              {teacher.name || 'Subject Teacher'}
+      <div className="space-y-4">
+        <header className="flex items-center justify-between gap-3">
+          <div className="min-w-0 break-words">
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#38271C]">
+              Welcome back{teacher.name && `, ${teacher.name}`}
             </h1>
-            <p className="text-xs text-[#806A56] mt-0.5">
-              {teacher.department || 'Department of Computer Science'} · AWKUM Mardan
+            <p className="text-xs text-[#755F4B] mt-1">
+              {teacher.department && `${teacher.department} · `}AWKUM Mardan
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigateTab('today-classes')}
-            className="min-h-[42px] px-4 py-2 bg-[#FFFDF9] border border-[#D8C7B4] hover:border-[#493222] hover:bg-[#EFE3D3] text-[#38271C] text-xs font-bold rounded-xl transition-colors cursor-pointer inline-flex items-center justify-center gap-2 shrink-0 self-start sm:self-center shadow-2xs"
-          >
-            <CalendarDays className="w-4 h-4 text-[#493222]" />
-            <span>Today&apos;s Classes</span>
+          <button type="button" onClick={() => onNavigateTab('today-classes')}
+            className="min-h-11 px-3 bg-white border border-[#D8C7B4] hover:bg-[#EFE3D3] text-[#38271C] text-xs font-bold rounded-xl flex items-center justify-center gap-2 shrink-0 cursor-pointer">
+            <CalendarDays size={16} /> My Schedule
           </button>
-        </div>
+        </header>
+        {upcoming && <button onClick={() => onNavigateTab('today-classes')} className="w-full rounded-2xl bg-white border border-[#D8C7B4] p-4 text-left break-words">
+          <span className="text-xs font-semibold">Next class in {timeStringToMinutes(upcoming.startTime) - clock.totalMinutes} min · {upcoming.startTime} PKT</span>
+          <strong className="block">{upcoming.subjectName}</strong>
+          <span className="text-sm">{upcoming.sectionLabel} {upcoming.room && ' · ' + upcoming.room}</span>
+        </button>}
 
-        {/* Selected Subject Banner Card */}
-        <div className="p-4.5 bg-[#493222] text-[#FFF9F1] rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-md border border-[#38271C]">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-12 h-12 rounded-xl bg-amber-400/20 text-amber-300 flex items-center justify-center font-mono font-bold text-lg shrink-0 border border-amber-400/30">
-              {selectedSubject.code ? selectedSubject.code.slice(0, 3) : 'SUB'}
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-[10px] uppercase font-bold tracking-wider text-amber-300">
-                  Assigned Subject Workspace
-                </span>
-                <span className="px-2 py-0.5 bg-[#FFF9F1] text-[#38271C] text-[10px] font-extrabold rounded-md tracking-tight">
-                  {formatTeacherClassSectionBadge(selectedAssignment || selectedSubject)}
-                </span>
-              </div>
-              <h2 className="text-lg sm:text-xl font-extrabold text-[#FFF9F1] tracking-tight drop-shadow-xs truncate mt-0.5">
-                {selectedSubject.code ? `${selectedSubject.code} — ` : ''}
-                {selectedSubject.name}
-              </h2>
-              <span className="text-xs text-[#E6D8C7] font-medium block mt-0.5">
-                {formatTeacherClassSectionBadge(selectedAssignment || selectedSubject)}
-                {selectedAssignment?.academicSession || selectedSubject?.academicSession
-                  ? ` · ${selectedAssignment?.academicSession || selectedSubject?.academicSession}`
-                  : ''}
-                {' · AWKUM Department of Computer Science / SE'}
-              </span>
-            </div>
-          </div>
-
-          <div className="text-left sm:text-right shrink-0">
-            <span className="inline-block px-3 py-1.5 bg-amber-400/20 text-amber-300 text-xs font-extrabold rounded-xl border border-amber-400/30">
-              {selectedSubject.creditHours || 3} Credit Hours
+        <section className="relative isolate overflow-hidden rounded-3xl bg-linear-to-br from-[#38271C] to-[#714932] p-5 sm:p-6 text-white">
+          <BookOpen aria-hidden="true" strokeWidth={1} className="absolute -right-5 -bottom-10 size-44 -rotate-12 text-white/10 -z-10" />
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#FFE1B3]">
+            <BookOpen size={16} />
+            {selectedSubject.code || 'Current course'}
+            <span className="rounded-full bg-white/10 px-3 py-1 text-white">
+              {formatTeacherClassSectionBadge(selectedAssignment || selectedSubject)}
             </span>
           </div>
-        </div>
+          <h2 className="mt-3 text-2xl sm:text-3xl font-bold capitalize break-words">{selectedSubject.name}</h2>
+          <p className="mt-1 text-sm text-[#F7E7D7]">
+            {[selectedAssignment?.academicSession || selectedSubject.academicSession,
+              selectedSubject.creditHours != null ? `${selectedSubject.creditHours} credit hours` : null
+            ].filter(Boolean).join(' · ')}
+          </p>
+        </section>
 
         {/* Real-time CR Incoming Arrival Reminder */}
         {incomingAlerts.length > 0 && (
@@ -214,52 +209,22 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
         )}
       </div>
 
-      {/* 2. Key Metrics Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div
-          onClick={() => onNavigateTab('students')}
-          className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs hover:border-[#493222] transition-colors cursor-pointer"
-        >
-          <span className="text-[11px] font-bold text-[#806A56] uppercase tracking-wider block">
-            Total Students
-          </span>
-          <div className="text-2xl font-bold text-[#38271C] mt-1">
-            {totalEnrolledStudents}
-          </div>
-          <span className="text-[10px] text-[#668064] font-medium block mt-1">
-            Enrolled Roster
-          </span>
-        </div>
-
-        <div
-          onClick={() => onNavigateTab('assignments')}
-          className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs hover:border-[#493222] transition-colors cursor-pointer"
-        >
-          <span className="text-[11px] font-bold text-[#806A56] uppercase tracking-wider block">
-            Assignments
-          </span>
-          <div className="text-2xl font-bold text-[#38271C] mt-1">
-            {assignments.length}
-          </div>
-          <span className="text-[10px] text-[#668064] font-medium block mt-1">
-            {activeAssignments.length} Active Work
-          </span>
-        </div>
-
-        <div
-          onClick={() => onNavigateTab('documents')}
-          className="p-4 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs hover:border-[#493222] transition-colors cursor-pointer"
-        >
-          <span className="text-[11px] font-bold text-[#806A56] uppercase tracking-wider block">
-            Documents
-          </span>
-          <div className="text-2xl font-bold text-[#38271C] mt-1">
-            {subjectDocsCount}
-          </div>
-          <span className="text-[10px] text-[#806A56] font-medium block mt-1">
-            Uploaded Files
-          </span>
-        </div>
+      <div className="grid grid-cols-3 gap-2 sm:gap-4">
+        {([
+          { tab: 'students', label: 'Students', count: totalEnrolledStudents, Icon: Users, color: 'bg-[#E4EFE6] text-[#39624B]' },
+          { tab: 'assignments', label: 'Assignments', count: assignments.length, Icon: ClipboardList, color: 'bg-[#F9E9CF] text-[#90551D]' },
+          { tab: 'documents', label: 'Documents', count: subjectDocsCount, Icon: FileText, color: 'bg-[#E5ECF7] text-[#385D86]' },
+        ] as const).map(({ tab, label, count, Icon, color }) => (
+          <button key={tab} type="button" onClick={() => onNavigateTab(tab)}
+            className="group min-w-0 rounded-2xl border border-[#E6D8C7] bg-white p-2.5 sm:p-4 text-left hover:border-[#97785C] transition-colors cursor-pointer">
+            <span className="flex items-center justify-between">
+              <span className={`rounded-xl p-2 ${color}`}><Icon size={18} /></span>
+              <ChevronRight size={16} className="text-[#967C65] group-hover:text-[#38271C]" />
+            </span>
+            <strong className="block mt-2 text-2xl text-[#38271C] tabular-nums">{count}</strong>
+            <span className="block text-[11px] sm:text-sm font-medium text-[#705843] break-words">{label}</span>
+          </button>
+        ))}
       </div>
 
       {/* 3. Quick Action Buttons Bar */}
@@ -292,10 +257,10 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
             </div>
             <div>
               <h2 className="text-sm font-bold text-[#38271C]">
-                Section Attendance Summary — {formatTeacherClassSectionBadge(selectedAssignment || selectedSubject)}
+                <span id="teacher-attendance">Section attendance</span>
               </h2>
               <p className="text-[11px] text-[#806A56]">
-                Combined Boys (CR) &amp; Girls (GR) daily section attendance record
+                {formatTeacherClassSectionBadge(selectedAssignment || selectedSubject)} · Daily CR and GR reports
               </p>
             </div>
           </div>
@@ -304,7 +269,10 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
             <input
               type="date"
               value={attendanceDate}
-              onChange={(e) => setAttendanceDate(e.target.value)}
+              onChange={(e) => {
+                setAttendanceDate(e.target.value);
+                onAttendanceDateChange(e.target.value);
+              }}
               aria-label="Attendance summary date"
               className="px-2.5 py-1.5 bg-white border border-[#E6D8C7] rounded-xl text-xs font-bold text-[#38271C]"
             />
@@ -338,10 +306,10 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
                         ? combinedAttendance.combinedEnrolled
                         : combinedAttendance.combinedMarkedEnrolled || combinedAttendance.combinedEnrolled
                     }`
-                  : `0 / ${combinedAttendance.combinedEnrolled}`}
+                  : `\u2014 / ${combinedAttendance.combinedEnrolled}`}
               </span>
               <span className="text-xs font-bold text-[#668064] tabular-nums">
-                {combinedAttendance.combinedPercentage}%
+                {combinedAttendance.hasAnyTrackFinalized ? `${combinedAttendance.combinedPercentage}%` : null}
               </span>
             </div>
             <span className="text-[11px] text-[#806A56] block mt-0.5">
@@ -374,10 +342,10 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
               <span className="text-xl font-bold text-[#38271C] tabular-nums">
                 {combinedAttendance.boys.finalized
                   ? `${combinedAttendance.boys.present} / ${combinedAttendance.boys.enrolled}`
-                  : `0 / ${combinedAttendance.boys.enrolled}`}
+                  : `\u2014 / ${combinedAttendance.boys.enrolled}`}
               </span>
               <span className="text-xs font-bold text-[#493222] tabular-nums">
-                {combinedAttendance.boys.percentage}%
+                {combinedAttendance.boys.finalized ? `${combinedAttendance.boys.percentage}%` : null}
               </span>
             </div>
             <span className="text-[11px] text-[#806A56] block mt-0.5 truncate">
@@ -412,10 +380,10 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
               <span className="text-xl font-bold text-[#38271C] tabular-nums">
                 {combinedAttendance.girls.finalized
                   ? `${combinedAttendance.girls.present} / ${combinedAttendance.girls.enrolled}`
-                  : `0 / ${combinedAttendance.girls.enrolled}`}
+                  : `\u2014 / ${combinedAttendance.girls.enrolled}`}
               </span>
               <span className="text-xs font-bold text-[#4E694C] tabular-nums">
-                {combinedAttendance.girls.percentage}%
+                {combinedAttendance.girls.finalized ? `${combinedAttendance.girls.percentage}%` : null}
               </span>
             </div>
             <span className="text-[11px] text-[#806A56] block mt-0.5 truncate">
@@ -539,7 +507,7 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <FileText className="w-4 h-4 text-[#493222]" />
-            <h2 className="text-sm font-bold text-[#38271C]">Active Subject Assignments</h2>
+            <h2 className="text-sm font-bold text-[#38271C]">Active assignments ({activeAssignments.length})</h2>
           </div>
           <button
             type="button"
@@ -551,19 +519,19 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
           </button>
         </div>
 
-        {assignments.length === 0 ? (
+        {activeAssignments.length === 0 ? (
           <div className="p-6 bg-white border border-[#E6D8C7] rounded-2xl text-center space-y-2">
             <Clock className="w-8 h-8 text-[#806A56] mx-auto opacity-50" />
             <span className="font-bold text-xs text-[#38271C] block">
-              No Assignments Published Yet
+              No active assignments
             </span>
             <p className="text-[11px] text-[#806A56]">
-              Click &quot;+ New Task&quot; above to publish a course assignment for your students.
+              Use New Task to publish an assignment.
             </p>
           </div>
         ) : (
           <div className="space-y-2.5">
-            {assignments.slice(0, 3).map((asg) => (
+            {activeAssignments.slice(0, 3).map((asg) => (
               <div
                 key={asg.id}
                 className="p-3.5 bg-white border border-[#E6D8C7] hover:border-[#D8C7B4] rounded-2xl flex items-center justify-between gap-3 transition-colors"

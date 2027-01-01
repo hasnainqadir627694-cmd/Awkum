@@ -108,6 +108,8 @@ function seedBaselineUniversityData(): Record<string, Record<string, Record<stri
       uid_master_admin: {
         uid: 'uid_master_admin',
         email: MASTER_ADMIN_EMAIL_RESET_POLICY,
+        role: 'master_admin',
+        status: 'active',
         active: true,
         revoked: false,
       },
@@ -491,6 +493,8 @@ test('Scenarios 7-11: Cancel, wrong phrase, missing/corrupt backup, expiry, and 
       uid: 'uid_master_admin',
       email: MASTER_ADMIN_EMAIL_RESET_POLICY,
       revoked: false,
+      role: 'master_admin',
+      status: 'active',
       active: true,
     });
 
@@ -725,11 +729,11 @@ test('Scenario 15: UI isolation, bottom sidebar placement, zero client deletion,
   const layoutSrc = fs.readFileSync(
     path.join(root, 'src/components/admin/AdminLayout.tsx'),
     'utf8'
-  );
+  ).replace(/\r\n/g, '\n');
   const dangerViewSrc = fs.readFileSync(
     path.join(root, 'src/components/admin/DangerZoneResetView.tsx'),
     'utf8'
-  );
+  ).replace(/\r\n/g, '\n');
   const clientServiceSrc = fs.readFileSync(
     path.join(root, 'src/lib/systemResetService.ts'),
     'utf8'
@@ -779,11 +783,11 @@ test('Scenario 16: Immediate Entry Gate & persistence security prevents auto-wip
   const dangerViewSrc = fs.readFileSync(
     path.join(root, 'src/components/admin/DangerZoneResetView.tsx'),
     'utf8'
-  );
+  ).replace(/\r\n/g, '\n');
   const layoutSrc = fs.readFileSync(
     path.join(root, 'src/components/admin/AdminLayout.tsx'),
     'utf8'
-  );
+  ).replace(/\r\n/g, '\n');
 
   // 1. DangerZoneResetView requires Master Admin password immediately upon entry before showing controls
   assert.ok(dangerViewSrc.includes('const [isEntryUnlocked, setIsEntryUnlocked] = useState<boolean>(false)'));

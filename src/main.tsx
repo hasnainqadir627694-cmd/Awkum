@@ -1,7 +1,6 @@
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
-import { BrandingProvider } from './context/BrandingContext';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { setRootServiceWorkerRegistrar } from './lib/pwaNotificationService';
 import { attachPwaUpdateLifecycle } from './lib/pwaUpdateManager';
@@ -9,9 +8,7 @@ import { requestPersistentOfflineStorage } from './lib/offlineCacheService';
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>
-    <BrandingProvider>
-      <App />
-    </BrandingProvider>
+    <App />
   </ErrorBoundary>
 );
 

@@ -17,13 +17,7 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isSignedIn() && (
-        (request.auth.token.email != null && request.auth.token.email.lower() == 'hasnainbuilds724656@gmail.com') ||
-        (hasRequesterProfile() && requesterProfile().get('role', '') in ['master_admin', 'admin']) ||
-        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', '') == 'active' &&
-          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', '') in ['master_admin', 'admin'])
-      );
+      return isActiveMasterAdmin();
     }
 
     function isBootstrapAllowed() {
@@ -57,33 +51,19 @@ service cloud.firestore {
     }
 
     function isAuthoritativeMasterAdmin() {
-      return isSignedIn() &&
-        isActiveAccount() &&
-        hasVerifiedTokenEmail() &&
-        (
-          request.auth.token.email.lower() == 'hasnainbuilds724656@gmail.com' ||
-          (
-            exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', '') == 'active' &&
-            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', '') in ['master_admin', 'admin']
-          )
-        ) &&
-        (!hasRequesterProfile() || requesterProfile().get('role', '') in ['master_admin', 'admin'] || requesterProfile().get('email', '').lower() == 'hasnainbuilds724656@gmail.com');
+      return hasVerifiedTokenEmail() && isActiveAccount() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', '') == 'active' &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', '') in ['master_admin', 'admin'] &&
+        (!hasRequesterProfile() || requesterProfile().get('role', '') in ['master_admin', 'admin']);
     }
 
     function isActiveMasterAdmin() {
-      return isAuthoritativeMasterAdmin() || isBootstrapMasterAdmin() || (isSignedIn() && request.auth.token.email != null && request.auth.token.email.lower() == 'hasnainbuilds724656@gmail.com');
+      return isAuthoritativeMasterAdmin() || isBootstrapMasterAdmin();
     }
 
     function isVerifiedActiveMasterAdmin() {
-      return isAuthoritativeMasterAdmin() &&
-        (
-          !exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-          (
-            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', '') == 'active' &&
-            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', '') in ['master_admin', 'admin']
-          )
-        );
+      return isAuthoritativeMasterAdmin();
     }
 
     function isValidDeveloperTeamMemberDoc(data, memberId) {
@@ -1014,15 +994,11 @@ service cloud.firestore {
       allow update, delete: if isAdmin();
     }
 
-    // 6. University Branding & Portal Configuration
+    // Retired logo and login image documents are inaccessible, even to admins.
+    // /branding/** and /pages/branding_settings use the default deny rule.
     match /config/{docId} {
-      allow read: if true;
-      allow write: if isAdmin();
-    }
-
-    match /branding/{docId} {
-      allow read: if true;
-      allow write: if isAdmin();
+      allow get: if !(docId in ['branding', 'loginPhoto']);
+      allow write: if !(docId in ['branding', 'loginPhoto']) && isAdmin();
     }
 
     match /appConfig/{docId} {
@@ -1102,7 +1078,8 @@ service cloud.firestore {
     }
 
     match /sections/{sectionId} {
-      allow read: if isAdmin() || isSignedIn() || isRepForDoc(resource.data);
+      allow read: if isAdmin() || (isActiveRep() &&
+        requesterProfile().get('sectionId', '') == sectionId);
       allow create, update, delete: if isAdmin();
     }
 
@@ -1172,7 +1149,7 @@ service cloud.firestore {
     }
 
     match /classes/{classId} {
-      allow read: if isAdmin() || isSignedIn() || isRepForDoc(resource.data);
+      allow read: if isAdmin() || isRepForDoc(resource.data);
       allow write: if isAdmin();
     }
 

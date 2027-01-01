@@ -4,6 +4,7 @@ import {
   setDoc,
   getDoc,
   getDocFromServer,
+  runTransaction,
   deleteDoc,
   collection,
   query,
@@ -30,6 +31,7 @@ import {
   normalizeWeekday,
 } from './scheduleEngine';
 import {
+  checkTeachingConflicts,
   triggerSectionScheduleSync,
   triggerUnifiedNotificationBroadcast,
 } from './pwaNotificationService';
@@ -1157,6 +1159,13 @@ export async function publishSchedule(
   const repRoleLabel = crUser.role === 'gr' ? 'GR' : 'CR';
 
   try {
+    const checked = schedule.items.length ? await checkTeachingConflicts(schedule) : { conflicts: [], guards: [] };
+    if (!checked) return { success: false, error: 'Teacher availability could not be verified. Save your draft and retry.' };
+    if (checked.conflicts.length) {
+      const slots = schedule.items.filter(i => checked.conflicts.includes(i.id))
+        .map(i => [i.teacherName, i.subjectName, i.day, i.startTime + ' – ' + i.endTime].filter(Boolean).join(' · '));
+      return { success: false, error: 'Teacher already booked in another section. Change the time before publishing.\n' + slots.join('\n') };
+    }
     // 1. Get current version if schedule doc exists
     let newVersion = 1;
     let existingSectionId = schedule.sectionId;
@@ -1201,7 +1210,17 @@ export async function publishSchedule(
     });
 
     // 2. Persist authoritative published schedule document
-    await setDoc(doc(db, 'schedules', scheduleDocId), publishedPayload);
+    await runTransaction(db, async tx => {
+      const snapshots = await Promise.all(checked.guards.map(g => tx.get(doc(db, 'schedules', g.id))));
+      for (const [index, snap] of snapshots.entries()) {
+        const record = snap.data();
+        const version = record ? String(record.updatedAt || record.publishedAt || '').trim() : null;
+        if (version !== checked.guards[index].version) {
+          throw new Error('Another timetable changed. Retry to check teacher availability again.');
+        }
+      }
+      tx.set(doc(db, 'schedules', scheduleDocId), publishedPayload);
+    });
 
     // 3. Archive version in scheduleHistory for rollbacks and auditability
     const historyDocId = `${cleanId}_v${newVersion}`;
@@ -1261,7 +1280,7 @@ export async function publishSchedule(
       status: 'success',
     });
 
-    // 6. Sync server schedule config for 7:30 AM PKT & T-30m reminders + notify section
+    // 6. Sync server schedule config for 7:00 AM PKT & T-30m reminders + notify section
     triggerSectionScheduleSync(publishedPayload).catch(() => {});
     const ttNotif = formatTimetableMinimalPayload({
       assignedClass: schedule.classId,
@@ -1560,6 +1579,7 @@ export async function saveScheduleOverride(
     });
 
     await setDoc(doc(db, 'scheduleOverrides', docId), payload);
+    void triggerSectionScheduleSync({ classId: override.classId, exceptionDate: override.date });
 
     await recordAuditLog({
       action: override.type === 'cancelled' ? 'Schedule Exception: Class Cancelled' : 'Schedule Exception: Class Rescheduled',
@@ -1597,10 +1617,12 @@ export async function saveScheduleOverride(
 export async function deleteScheduleOverride(
   overrideId: string,
   userEmail: string,
-  classId?: string
+  classId?: string,
+  exceptionDate?: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
     await deleteDoc(doc(db, 'scheduleOverrides', overrideId));
+    if (classId && exceptionDate) void triggerSectionScheduleSync({ classId, exceptionDate });
 
     await recordAuditLog({
       action: 'Schedule Exception Removed',

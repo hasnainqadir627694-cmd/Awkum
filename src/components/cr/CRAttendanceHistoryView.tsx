@@ -96,7 +96,7 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
   });
 
   return (
-    <div className="space-y-4 pb-20 md:pb-4">
+    <div className="space-y-4 md:pb-4">
       {/* 1. Header with back button */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -137,7 +137,7 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
       </div>
 
       {/* 2. Search & Filter Bar */}
-      <div className="bg-[#FFF9F1] p-3 rounded-2xl border border-[#E6D8C7] flex flex-col sm:flex-row items-center gap-2.5">
+      <div className="student-card bg-white p-3 rounded-2xl border border-[#E9E2D9] flex flex-col sm:flex-row items-center gap-2.5">
         <div className="relative flex-1 w-full">
           <Search className="w-4 h-4 text-[#806A56] absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
@@ -210,7 +210,7 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                   <div className="flex items-start gap-3">
                     <div className="w-11 h-11 rounded-2xl bg-[#EFE3D3] text-[#493222] font-bold text-xs flex flex-col items-center justify-center shrink-0">
-                      <span className="uppercase text-[9px] tracking-wider text-[#806A56]">{sess.dayOfWeek}</span>
+                      <span title={sess.dayOfWeek} className="uppercase text-[9px] tracking-wider text-[#806A56]">{sess.dayOfWeek.slice(0, 3)}</span>
                       <span className="text-sm font-bold leading-tight">{sess.date.split('-')[2]}</span>
                     </div>
 

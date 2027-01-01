@@ -1,0 +1,62 @@
+/* Keep dense records in their own horizontal scroll area. */
+.admin-workspace {
+  scrollbar-gutter: stable;
+  --admin-rule: #e6d8c7;
+  --admin-shadow: 0 2px 5px #49322206, 0 8px 22px #49322204;
+}
+html[data-theme="dark"] .admin-workspace {
+  --admin-rule: #404248;
+  --admin-shadow: 0 4px 14px #0002;
+}
+.admin-workspace > * {
+  max-width: 96rem;
+  margin-inline: auto;
+}
+.admin-workspace > .max-w-4xl { max-width: 56rem; margin-inline: 0; }
+.admin-workspace h1 {
+  font: 750 clamp(1.32rem, 2vw, 1.75rem)/1.24 'Plus Jakarta Sans', sans-serif;
+  letter-spacing: -.035em;
+  overflow-wrap: anywhere;
+}
+.admin-workspace h1 + p { margin-top: .4rem; line-height: 1.6; max-width: 68ch; }
+.admin-workspace :is(h2,h3) { text-wrap: pretty; overflow-wrap: anywhere; }
+.admin-workspace > div > :is(.rounded-3xl,.rounded-2xl).border {
+  border-radius: 1.1rem;
+  box-shadow: var(--admin-shadow);
+}
+.admin-workspace :is(button, input, select, textarea):focus-visible {
+  outline: 2px solid #ba813d;
+  outline-offset: 2px;
+}
+.admin-workspace .flex:has(> div > h1) { flex-wrap: wrap; }
+.admin-workspace .flex:has(> div > h1) > div { max-width: 100%; min-width: 0; }
+.admin-workspace .flex:has(> div > h1) > .flex { flex-wrap: wrap; }
+.admin-workspace .overflow-x-auto { scrollbar-width: thin; scrollbar-color: #ab8a66 transparent; }
+.admin-workspace .overflow-x-auto > button { min-height: 40px; }
+.admin-table table { min-width: 48rem; font-variant-numeric: tabular-nums; }
+.admin-table th { white-space: nowrap; letter-spacing: .05em; font-size: 11px; }
+.admin-table td { vertical-align: middle; line-height: 1.5; }
+.admin-table td button, .admin-actions button { min-height: 42px; min-width: 42px; cursor: pointer; }
+.admin-table td button:has(> svg:only-child) { display: inline-grid; place-items: center; }
+.admin-actions button { border-radius: .65rem; font-size: 13px; }
+.admin-workspace :is(input[type="search"],input[type="text"],select) { min-height: 42px; }
+@media (max-width: 767px) {
+  .admin-workspace { padding: 12px 14px max(24px, env(safe-area-inset-bottom)); scrollbar-gutter: auto; }
+  .admin-workspace > .flex:first-child { margin-bottom: 8px; }
+  .admin-workspace > div > :is(.p-5,.p-6,.p-8):not(.fixed) { padding: 15px; }
+  .admin-workspace > div > .grid { gap: 12px; }
+  .admin-workspace > div > .flex:has(> div > h1) { flex-direction: column; align-items: stretch; gap: 12px; }
+  .admin-workspace > div > .flex:has(> div > h1) > button { justify-content: center; min-height: 44px; }
+  .admin-workspace :is(input,select,textarea):not([type="checkbox"],[type="radio"],[type="range"],[type="file"],[type="color"]) {
+    max-width: 100%; min-width: 0; font-size: 16px;
+  }
+  .admin-workspace :is(input,textarea)::placeholder { font-size: 13px; }
+  .admin-workspace :is(.grid,.flex) > .flex-1 { min-width: 0; }
+  .admin-workspace .grid > div { min-width: 0; }
+  .admin-workspace :is(.rounded-2xl,.rounded-3xl) > p { overflow-wrap: anywhere; }
+  .admin-workspace[data-section="users"] [aria-label="Filter students by gender"] { width: 100%; }
+  .admin-workspace[data-section="users"] [aria-label="Filter students by gender"] button { flex: 1; padding: 8px 3px; min-height: 38px; }
+  .admin-workspace[data-section="users"] div:has(> [aria-label="Filter students by gender"]) > button { flex: 1 0 auto; justify-content: center; max-width: 100%; min-height: 42px; }
+  .admin-workspace .admin-table :is(th,td) { padding: 11px 12px; }
+  .admin-workspace .admin-table td { font-size: 13px; }
+}

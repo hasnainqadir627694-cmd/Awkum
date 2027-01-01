@@ -523,6 +523,12 @@ async function startTestHarness(
   getNow: () => number
 ) {
   const { store, adapter } = createInMemoryAttendanceDb(initialState);
+  const queries: Array<{ col: string; fields: string[] }> = [];
+  const queryDocs = adapter.queryDocs!.bind(adapter);
+  adapter.queryDocs = (col, filters, token, max) => {
+    queries.push({ col, fields: filters.map(f => f.field) });
+    return queryDocs(col, filters, token, max);
+  };
   const app = await createServerApp({
     skipVite: true,
     verifyCallerOverride: async (req) => {
@@ -560,6 +566,7 @@ async function startTestHarness(
 
   return {
     store,
+    queries,
     api,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
@@ -1386,4 +1393,28 @@ test('Test J: Firestore Security Rules enforce least-privilege attendance, task 
     auditBlockMatch[0].includes('allow update, delete: if false;'),
     'attendanceAudit must be strictly append-only'
   );
+});
+
+test('Dashboard and assistant picker skip session and share history without bypassing role checks', async () => {
+  const h = await startTestHarness(buildSeedState(), () => pktMs('09:15'));
+  try {
+    const route = `/api/attendance/cr/review?classId=BSCS%203A&date=${TEST_DATE}`;
+    for (const projection of ['today-task', 'tasks']) {
+      h.queries.length = 0;
+      const result = await h.api('GET', route + '&projection=' + projection, TOKENS.crA.idToken);
+      assert.equal(result.status, 200);
+      assert.equal(h.queries.some(q => ['attendanceSessions', 'attendanceShareHistory'].includes(q.col)), false);
+      assert.deepEqual(h.queries.find(q => q.col === 'attendanceAssistantTasks')?.fields,
+        projection === 'today-task' ? ['classId', 'attendanceDate'] : ['classId']);
+      const denied = await h.api('GET', route + '&projection=' + projection, TOKENS.student1.idToken);
+      assert.equal(denied.status, 403);
+    }
+    h.queries.length = 0;
+    assert.equal((await h.api('GET', route, TOKENS.crA.idToken)).status, 200);
+    for (const col of ['attendanceSessions', 'attendanceShareHistory']) {
+      assert.ok(h.queries.some(q => q.col === col));
+    }
+  } finally {
+    await h.close();
+  }
 });

@@ -62,7 +62,7 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
   });
 
   return (
-    <div className="space-y-4 pb-20 md:pb-4">
+    <div className="space-y-4 md:pb-4">
       {/* 1. Header with back button */}
       <div className="flex items-center justify-between pt-1">
         <button
@@ -83,12 +83,12 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
           {groupLabel} Class Roster
         </h1>
         <p className="text-xs text-[#806A56] mt-0.5">
-          {isGR ? 'Female' : 'Male'} enrollment directory for {assignedClass} ({roster.length} registered {groupLabel.toLowerCase()})
+          {roster.length} {roster.length === 1 ? 'student' : 'students'} enrolled · {assignedClass}
         </p>
       </div>
 
       {/* 2. Search & Filter Controls */}
-      <div className="space-y-2 bg-[#FFF9F1] p-3 rounded-2xl border border-[#E6D8C7]">
+      <div className="space-y-2 student-card bg-white p-3 rounded-2xl border border-[#E9E2D9]">
         <div className="relative">
           <Search className="w-4 h-4 text-[#806A56] absolute left-3 top-1/2 -translate-y-1/2" />
           <input

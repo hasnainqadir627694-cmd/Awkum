@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './apiFetch';
 /**
  * Authoritative Frontend API Client & Real-Time Firestore Subscription Helpers
  * for the AWKUM ClassHub Smart Live Attendance, Temporary Assistant Delegation,
@@ -139,6 +140,8 @@ export class SmartAttendanceApiError extends Error {
 }
 
 async function getBearerHeaders(): Promise<Record<string, string>> {
+  // A cached workspace can mount before Firebase restores the signed-in user.
+  if (auth && !auth.currentUser) await auth.authStateReady();
   const user = auth?.currentUser;
   if (!user) {
     throw new SmartAttendanceApiError(
@@ -349,12 +352,14 @@ export async function submitAttendanceToCR(payload: {
 }
 
 export async function fetchCRAttendanceReview(params?: {
+  projection?: 'today-task' | 'tasks';
   date?: string;
   classId?: string;
 }): Promise<CRAttendanceReviewResponse> {
   const qs = new URLSearchParams();
   if (params?.date) qs.set('date', params.date);
   if (params?.classId) qs.set('classId', params.classId);
+  if (params?.projection) qs.set('projection', params.projection);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return attendanceRequest<CRAttendanceReviewResponse>(`/cr/review${suffix}`);
 }

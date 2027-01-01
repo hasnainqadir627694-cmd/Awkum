@@ -504,6 +504,8 @@ erDiagram
 
 ## 5. Data Validation & Integrity Rules
 
+Master Admin writes checked by the shared API guard require a verified account with an active `admins/{uid}` record and the `master_admin` role. A profile or matching email alone cannot grant this access. Missing student enrollment fields stay empty until the account or its own cached profile supplies them.
+
 1. **Deterministic Session Uniqueness**: Document ID `${classId}_${date}` guarantees at the database level that no more than one attendance session can exist for a section on a given day.
 2. **Attendance Range Constraint**: `attendancePercentage` must be an integer between $0$ and $100$.
 3. **Audit Log Immutability**: Rules in `firestore.rules` permit `create` on `/auditLogs`, but explicitly forbid `update` and `delete`.

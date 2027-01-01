@@ -16,6 +16,9 @@ import type {
 } from '../../server/teacherInvitationHandler';
 import type { AcademicDeletionDbAdapter } from '../../server/academicDeletionHandler';
 import {
+  evaluateDuePlanAction,
+  normalizePlanFromFirestore,
+  queryDueDailyPlans,
   buildSectionPlanDocId,
   buildTeacherPlanDocId,
   karachiDateTimeToEpochMs,
@@ -486,6 +489,7 @@ function seedMultiSectionAuditDb(db: AuditMemoryFirestore) {
     assignedClasses: ['BSCS 3B'],
     status: 'active',
   });
+  db.seed('admins', 'admin_1', { uid: 'admin_1', role: 'master_admin', status: 'active' });
   db.seed('users', 'admin_1', {
     uid: 'admin_1',
     email: 'hasnainbuilds724656@gmail.com',
@@ -1530,4 +1534,168 @@ test('Pillar 5: Measure exact Firestore document writes for all 6 operational wo
   assert.equal(singleSuccessNotificationWrites, 30, 'Exactly 30 student notifications written');
   assert.ok(singleSuccessDispatchWrites <= 70, `30-student dispatch total writes incl. notificationLogs (${singleSuccessDispatchWrites}) must stay <= 70`);
   assert.ok(failedAttemptWrites + retryRecoveryWrites <= 30, 'Failed + retry writes must remain small');
+});
+
+test('Cron selects only due plans for the PKT day before applying the batch limit', async () => {
+  const db = new AuditMemoryFirestore();
+  seedMultiSectionAuditDb(db);
+  const now = { value: karachiDateTimeToEpochMs(DAY_1, '00:01') };
+  await makeController(db, now).controller.runSchedulerTick('');
+  const id = buildSectionPlanDocId(cleanScheduleClassKey('BSCS 3A'), DAY_1);
+  const data = db.readRaw(PLANS_COL, id);
+  assert.ok(data);
+  db.seed(PLANS_COL, 'old', { ...data, dateString: DAY_0, status: 'pending', nextActionAt: new Date(now.value - 120000) });
+  db.seed(PLANS_COL, id, { ...data, status: 'pending', nextActionAt: new Date(now.value) });
+  db.opLog.length = 0;
+  const params = { db: db.createAdapter(), nowMs: now.value, limit: 1, idToken: '' };
+  const plans = await queryDueDailyPlans(params);
+  assert.deepEqual(plans.map(p => p.dateString), [DAY_1]);
+  await assert.rejects(queryDueDailyPlans({ ...params, db: { ...params.db, queryDocs: undefined } }), /indexed/);
+  assert.deepEqual(db.opLog.map(op => [op.op, op.docsReturned]), [['queryDocs', 1]]);
+});
+
+test('PWA queue: Tuesday A only, exact PKT boundaries, cold restart, idle reads and device expiry', async () => {
+  const db = new AuditMemoryFirestore();
+  seedMultiSectionAuditDb(db);
+  const now = { value: karachiDateTimeToEpochMs(DAY_1, '06:58') };
+  const pushes: Array<{ endpoint: string; ttl?: number; url: string }> = [];
+  const sendFn: PushSendFn = async (sub, raw, opts) => {
+    pushes.push({ endpoint: sub.endpoint, ttl: opts?.TTL, url: JSON.parse(raw).url });
+    return { statusCode: 201 };
+  };
+  const { controller } = makeController(db, now, { sendFn });
+  await controller.runSchedulerTick('');
+  db.opLog.length = 0;
+  now.value = karachiDateTimeToEpochMs(DAY_1, '06:59');
+  await controller.runSchedulerTick('');
+  assert.deepEqual(db.opLog.filter(op => ['getDoc','queryDocs','listDocs'].includes(op.op)).map(op => op.collection), [PLANS_COL]);
+  assert.equal(pushes.length, 0);
+  now.value = karachiDateTimeToEpochMs(DAY_1, '07:00');
+  await controller.runSchedulerTick('');
+  const restarted = makeController(db, now, { sendFn }).controller;
+  await restarted.runSchedulerTick('');
+  assert.deepEqual(pushes.map(p => p.endpoint), ['https://push.example.test/sub_stu_a1', 'https://push.example.test/sub_teacher_1']);
+  assert.equal(pushes[0].url, '/schedule');
+  now.value = karachiDateTimeToEpochMs(DAY_1, '09:29');
+  await restarted.runSchedulerTick('');
+  now.value = karachiDateTimeToEpochMs(DAY_1, '09:30');
+  await restarted.runSchedulerTick('');
+  await restarted.runSchedulerTick('');
+  const students = pushes.filter(p => p.endpoint.includes('sub_stu'));
+  assert.deepEqual(students.map(p => p.endpoint), [pushes[0].endpoint, pushes[0].endpoint]);
+  assert.equal(students[1].ttl, 1800);
+});
+
+test('PWA queue: no delivery to deleted accounts and one reminder at 08:30 for 09:00', async () => {
+  const db = new AuditMemoryFirestore();
+  seedMultiSectionAuditDb(db);
+  const now = { value: karachiDateTimeToEpochMs(DAY_0, '06:58') };
+  const { controller, pushCalls } = makeController(db, now);
+  await controller.runSchedulerTick('');
+  const id = buildSectionPlanDocId(cleanScheduleClassKey('BSCS 3B'), DAY_0);
+  const plan = normalizePlanFromFirestore(id, db.readRaw(PLANS_COL, id));
+  assert.ok(plan);
+  const delayed = { ...plan, morningStatus: 'accepted_by_push_service' as const,
+    retryCount: 1, nextRetryAtMs: karachiDateTimeToEpochMs(DAY_0, '08:35') };
+  assert.equal(evaluateDuePlanAction(delayed, karachiDateTimeToEpochMs(DAY_0, '09:00'), DAY_0).kind, 'expired');
+  db.remove('users','stu_a1');
+  for (const time of ['07:00','07:00','08:29','08:30','08:30']) {
+    now.value = karachiDateTimeToEpochMs(DAY_0, time);
+    await controller.runSchedulerTick('');
+    const students = pushCalls.filter(p => p.endpoint.includes('sub_stu'));
+    assert.equal(students.length, time === '08:30' ? 2 : 1);
+    assert.ok(students.every(p => p.endpoint.endsWith('/sub_stu_b1')));
+  }
+});
+
+test('CR override sync re-plans the affected date and preserves sent morning alerts', async () => {
+  const db = new AuditMemoryFirestore();
+  seedMultiSectionAuditDb(db);
+  const now = { value: karachiDateTimeToEpochMs(DAY_0, '07:00') };
+  await makeController(db, now).controller.runSchedulerTick('');
+  const srv = await startTestServer(db, now);
+  try {
+    const planId = buildSectionPlanDocId(cleanScheduleClassKey('BSCS 3B'), DAY_0);
+    const refresh = (classId: string) => srv.requestJson('POST', '/api/notifications/sync-schedule',
+      { schedule: { classId }, exceptionDate: DAY_0 });
+    db.seed('users', 'stu_b1', { ...db.readRaw('users','stu_b1'), roles: ['student','cr'], isCR: true });
+    srv.setCaller('stu_b1','b1@awkum.edu.pk');
+    assert.equal((await refresh('BSCS 3A')).status, 403);
+    db.seed('scheduleOverrides', 'ov', { classId: 'BSCS 3B', date: DAY_0, entryId: 'ent_dsa_mon', type: 'cancelled' });
+    assert.equal((await refresh('BSCS 3B')).status, 200);
+    assert.equal(db.readRaw(PLANS_COL, planId)?.nextActionAtMs, karachiDateTimeToEpochMs(DAY_0, '12:30'));
+    db.remove('scheduleOverrides','ov');
+    assert.equal((await refresh('BSCS 3B')).status, 200);
+    assert.equal(db.readRaw(PLANS_COL, planId)?.nextActionAtMs, karachiDateTimeToEpochMs(DAY_0, '08:30'));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Rescheduling the same entry after a delivered reminder sends once at the new time', async () => {
+  const db = new AuditMemoryFirestore();
+  seedMultiSectionAuditDb(db);
+  const now = { value: karachiDateTimeToEpochMs(DAY_0, '07:00') };
+  const { controller, pushCalls } = makeController(db, now);
+  await controller.runSchedulerTick('');
+  now.value = karachiDateTimeToEpochMs(DAY_0, '08:30');
+  await controller.runSchedulerTick('');
+  const schedule = db.readRaw('schedules', 'schedule_bscs_3b')!;
+  schedule.items[0].startTime = '11:00';
+  schedule.items[0].endTime = '12:00';
+  db.seed('schedules', schedule.id, schedule);
+  now.value = karachiDateTimeToEpochMs(DAY_0, '08:35');
+  await controller.regeneratePlansForSection({ schedule: schedule as any, idToken: '' });
+  now.value = karachiDateTimeToEpochMs(DAY_0, '10:30');
+  await controller.runSchedulerTick('');
+  await controller.runSchedulerTick('');
+  assert.equal(pushCalls.filter(p => p.endpoint.endsWith('/sub_stu_b1')).length, 3);
+});
+
+test('Missing teacher and failed in-app writes do not silently complete deliveries', async () => {
+  const db = new AuditMemoryFirestore();
+  seedMultiSectionAuditDb(db);
+  const now = { value: karachiDateTimeToEpochMs(DAY_0, '06:50') };
+  const { controller, pushCalls } = makeController(db, now);
+  await controller.runSchedulerTick('');
+  db.remove('users','teacher_1');
+  db.onBeforeSetDoc = async col => { if (col === 'notifications') throw new Error('Temporary write failure'); };
+  now.value = karachiDateTimeToEpochMs(DAY_0, '07:00');
+  await controller.runSchedulerTick('');
+  const id = buildSectionPlanDocId(cleanScheduleClassKey('BSCS 3B'), DAY_0);
+  assert.equal(db.readRaw(PLANS_COL, id)?.morningStatus, 'pending');
+  db.onBeforeSetDoc = undefined;
+  now.value = karachiDateTimeToEpochMs(DAY_0, '07:30');
+  await controller.runSchedulerTick('');
+  assert.equal(db.readRaw(PLANS_COL, id)?.morningStatus, 'accepted_by_push_service');
+  assert.equal(pushCalls.filter(p => p.endpoint.endsWith('/sub_stu_b1')).length, 1);
+  assert.ok(!pushCalls.some(p => p.endpoint.endsWith('/sub_teacher_1')));
+});
+
+test('CR checks overlapping assignments across sections without publishing or exposing the other class', async () => {
+  const db = new AuditMemoryFirestore();
+  seedMultiSectionAuditDb(db);
+  const now = { value: karachiDateTimeToEpochMs(DAY_0, '07:00') };
+  const srv = await startTestServer(db, now);
+  try {
+    db.seed('users', 'stu_b1', { ...db.readRaw('users','stu_b1'), roles: ['student','cr'], isCR: true });
+    srv.setCaller('stu_b1','b1@awkum.edu.pk');
+    db.seed('schedules', 'other', { status: 'published', sectionId: 'sec_a', classId: 'BSCS 3A',
+      items: [{ day: 'wed', subjectId: 'sub_algo', startTime: '10:00', endTime: '11:00' }] });
+    const res = await srv.requestJson('POST', '/api/notifications/sync-schedule', {
+      checkConflicts: true, schedule: { classId: 'BSCS 3B', items: [
+        { id: 'overlap', day: 'wed', subjectId: 'sub_dsa', startTime: '10:30', endTime: '11:00' },
+        { id: 'adjacent', day: 'wed', subjectId: 'sub_dsa', startTime: '11:00', endTime: '12:00' },
+      ] }
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json, { success: true, conflicts: ['overlap'] });
+    const clear = await srv.requestJson('POST', '/api/notifications/sync-schedule', {
+      checkConflicts: true, schedule: { classId: 'BSCS 3B', items: [
+        { id: 'adjacent', day: 'wed', subjectId: 'sub_dsa', startTime: '11:00', endTime: '12:00' },
+      ] }
+    });
+    assert.deepEqual(clear.json.conflicts, []);
+    assert.ok(clear.json.guards.some((g: any) => g.id === 'schedule_bscs_3a'));
+  } finally { await srv.close(); }
 });

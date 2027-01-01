@@ -1,3 +1,4 @@
+import { AdminTableScroll } from './AdminTableScroll';
 import React, { useState } from 'react';
 import { Search, Download, RefreshCw, AlertCircle, Shield } from 'lucide-react';
 import { AuditLogItem } from '../../data/adminData';
@@ -134,7 +135,7 @@ export const SystemActivityLogsView: React.FC<SystemActivityLogsViewProps> = ({
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">System Activity Logs</h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            On-demand administrative audit trail of security events, explicit logins, and role governance
+            Review sign-ins, role changes and security events.
             {activeUpdatedAt
               ? ` · Last fetched ${new Date(activeUpdatedAt).toLocaleTimeString([], {
                   hour: '2-digit',
@@ -250,7 +251,7 @@ export const SystemActivityLogsView: React.FC<SystemActivityLogsViewProps> = ({
 
       {/* 3. Data Table */}
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl overflow-hidden shadow-2xs">
-        <div className="overflow-x-auto">
+        <AdminTableScroll label="Activity logs">
           {activeLogTab === 'audit' ? (
             <table className="w-full text-left text-xs">
               <thead className="bg-[#F8F0E5]/80 text-[#806A56] uppercase text-[10px] tracking-wider font-bold border-b border-[#E6D8C7]">
@@ -358,7 +359,7 @@ export const SystemActivityLogsView: React.FC<SystemActivityLogsViewProps> = ({
               </tbody>
             </table>
           )}
-        </div>
+        </AdminTableScroll>
       </div>
     </div>
   );

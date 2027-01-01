@@ -328,6 +328,7 @@ function buildIndependentSectionsSeed() {
         ],
       },
     },
+    admins: { 'admin-1': { uid: 'admin-1', role: 'master_admin', status: 'active' } },
     users: {
       'admin-1': {
         uid: 'admin-1',
@@ -721,6 +722,7 @@ test('Audit Criterion 5: Admin-only Scheduler Dry-Run Simulator evaluates PKT wi
       currentCaller = {
         uid: 'admin-1',
         email: 'hasnainbuilds724656@gmail.com',
+        emailVerified: true,
         idToken: 'tok-admin',
       };
       const writesBefore = writes.length;
@@ -824,6 +826,7 @@ test('Audit Criterion 6: Admin-only Scheduler Diagnostics enforces RBAC, reports
         currentCaller = {
           uid: 'admin-1',
           email: 'hasnainbuilds724656@gmail.com',
+          emailVerified: true,
           idToken: 'tok-admin',
         };
         const diagRes = await httpReq(`${baseUrl}/api/notifications/scheduler/diagnostics`);

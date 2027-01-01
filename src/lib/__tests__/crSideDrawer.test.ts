@@ -107,7 +107,7 @@ test('CRLayout integrates hamburger trigger, keeps Student Portal pill clean, an
   );
 
   // Main work area reserves bottom clearance for fixed mobile nav
-  assert.match(layoutSrc, /<main className="p-4 pb-24 flex-1">/);
+  assert.match(layoutSrc, /<main className="p-4 pb-24 [^"]*flex-1[^"]*">/);
 
   // CRSideDrawer receives live Firestore-backed state from CRLayout
   assert.match(layoutSrc, /<CRSideDrawer[\s\S]*?isOpen=\{isDrawerOpen\}/);

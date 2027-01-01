@@ -1,6 +1,6 @@
-const CACHE_NAME = 'awkum-classhub-cache-v10';
+const CACHE_NAME = 'awkum-classhub-cache-v11';
 const NOTES_CACHE_NAME = 'awkum-classhub-notes-v1';
-const SW_SCHEMA_VERSION = '2026-12-public-catalog-v1';
+const SW_SCHEMA_VERSION = 'fixed-crest-v1';
 const OFFLINE_NOTES_MAX_BYTES = 100 * 1024 * 1024; // 100 MB automatic LRU cap
 const ASSETS_TO_CACHE = [
   '/',
@@ -1105,6 +1105,12 @@ self.addEventListener('fetch', (event) => {
           (await caches.match('/'));
 
         if (cachedShell && !cachedShell.redirected) {
+          // Local Vite modules are unversioned. Their React preamble must come from
+          // the same server revision, even on the first visit after a restart.
+          if (['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+            const latest = await revalidateAppShellInBackground(event.request).catch(() => null);
+            return latest && !latest.redirected ? latest : cachedShell;
+          }
           const bgRevalidation = revalidateAppShellInBackground(event.request).catch(() => {});
           try {
             if (typeof event.waitUntil === 'function') {

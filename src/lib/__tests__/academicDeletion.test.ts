@@ -79,6 +79,8 @@ function seedAcademicUniversityData(): Record<string, Record<string, Record<stri
       fb_master_admin: {
         uid: 'fb_master_admin',
         email: MASTER_ADMIN_EMAIL_RESET_POLICY,
+        role: 'master_admin',
+        status: 'active',
         active: true,
         revoked: false,
       },
@@ -472,6 +474,8 @@ test('Security Gates: rejects unauthenticated, non-admin, unverified, revoked, s
     srv.data.get('admins')!.set('fb_master_admin', {
       uid: 'fb_master_admin',
       email: MASTER_ADMIN_EMAIL_RESET_POLICY,
+      role: 'master_admin',
+      status: 'active',
       active: true,
       revoked: false,
     });
@@ -803,6 +807,8 @@ test('Hierarchical Academic Class & Section Permanent Cascade: audits and purges
       fb_master_admin: {
         uid: 'fb_master_admin',
         email: MASTER_ADMIN_EMAIL_RESET_POLICY,
+        role: 'master_admin',
+        status: 'active',
         active: true,
         revoked: false,
       },
@@ -977,6 +983,8 @@ test('Safe Subject Removal / Archive: audits, revokes unclaimed invitations, saf
       fb_master_admin: {
         uid: 'fb_master_admin',
         email: MASTER_ADMIN_EMAIL_RESET_POLICY,
+        role: 'master_admin',
+        status: 'active',
         active: true,
         revoked: false,
       },

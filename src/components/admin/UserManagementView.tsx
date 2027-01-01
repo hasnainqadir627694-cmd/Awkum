@@ -1,3 +1,4 @@
+import { AdminTableScroll } from './AdminTableScroll';
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   Search,
@@ -46,6 +47,7 @@ import {
 import { UserAvatar } from '../common/UserAvatar';
 
 interface UserManagementViewProps {
+  initialSearch?: string;
   users: AdminUser[];
   viewer?: AdminUser;
   onUpdateUser: (userId: string, updates: Partial<AdminUser>) => void;
@@ -61,6 +63,7 @@ interface UserManagementViewProps {
 
 export const UserManagementView: React.FC<UserManagementViewProps> = ({
   users,
+  initialSearch = '',
   viewer,
   onUpdateUser,
   onDeleteUserCompletely,
@@ -74,7 +77,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'all' | 'students' | 'teachers' | 'crs' | 'grs' | 'firebase' | 'pending'>('all');
   const [genderFilter, setGenderFilter] = useState<'all' | 'male' | 'female'>('all');
-  const [searchTerm, setSearchTerm] = useState('');
+  const [searchTerm, setSearchTerm] = useState(initialSearch);
   const [selectedUser, setSelectedUser] = useState<AdminUser | null>(null);
   const [actionMenuUser, setActionMenuUser] = useState<string | null>(null);
   const [confirmSuspendUser, setConfirmSuspendUser] = useState<AdminUser | null>(null);
@@ -332,25 +335,25 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">User Management</h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            View, search and manage all registered AWKUM users and student identities
+            Find accounts, review verification and manage roles.
           </p>
         </div>
       </div>
 
       {/* 2. Search & Controls */}
       <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-[#FFF9F1] p-3 rounded-2xl border border-[#E6D8C7]">
-        <div className="relative w-full sm:w-96">
+        <div className="relative w-full sm:min-w-52 sm:flex-1">
           <Search className="w-4 h-4 text-[#806A56] absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Search by user, email or student ID..."
+            aria-label="Search users" placeholder="Name, email or student ID"
             className="w-full pl-9 pr-3.5 py-2 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
           />
         </div>
 
-        <div className="flex items-center gap-2 w-full sm:w-auto justify-end flex-wrap">
+        <div className="flex items-center gap-2 w-full sm:w-auto justify-start sm:justify-end flex-wrap">
           {legacyStudentsMissingGenderCount > 0 && (
             <button
               type="button"
@@ -375,9 +378,9 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                 setReconcileFeedback(null);
                 try {
                   await onReconcileAll();
-                  setReconcileFeedback('Successfully synchronized Firebase Auth, vacated orphaned subjects, and updated aggregates.');
+                  setReconcileFeedback('Checked the account directory and updated registry totals.');
                 } catch (e: any) {
-                  setReconcileFeedback(e?.message || 'Reconciliation completed.');
+                  setReconcileFeedback(e?.message || 'Reconciliation failed.');
                 } finally {
                   setIsReconciling(false);
                   setTimeout(() => setReconcileFeedback(null), 5000);
@@ -525,9 +528,17 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         </button>
       </div>
 
-      {/* 4. Users Table */}
+      <div className="flex items-center justify-between gap-3 text-xs text-[#806A56]">
+        <span aria-live="polite"><strong className="text-[#38271C]">{filteredUsers.length} of {allAvailableUsers.length}</strong> {allAvailableUsers.length === 1 ? 'account' : 'accounts'}</span>
+        {(searchTerm || genderFilter !== 'all' || activeTab !== 'all') && (
+          <button className="font-bold text-[#493222] underline underline-offset-4 cursor-pointer"
+            onClick={() => { setSearchTerm(''); setGenderFilter('all'); setActiveTab('all'); setActionMenuUser(null); }}>
+            Clear filters
+          </button>
+        )}
+      </div>
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl overflow-hidden shadow-2xs">
-        <div className="overflow-x-auto">
+        <AdminTableScroll label="User accounts">
           <table className="w-full text-left text-xs">
             <thead className="bg-[#F8F0E5]/80 text-[#806A56] uppercase text-[10px] tracking-wider font-bold border-b border-[#E6D8C7]">
               <tr>
@@ -659,14 +670,28 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                       <button
                         onClick={() => setActionMenuUser(actionMenuUser === user.id ? null : user.id)}
                         className="p-1.5 hover:bg-[#EFE3D3] rounded-lg text-[#806A56] hover:text-[#38271C] transition-colors cursor-pointer"
-                        aria-label="Actions"
+                        aria-label={`Actions for ${user.name}`} aria-expanded={actionMenuUser === user.id}
                       >
                         <MoreVertical className="w-4 h-4" />
                       </button>
 
                       {/* Dropdown Action Menu */}
                       {actionMenuUser === user.id && (
-                        <div className="absolute right-4 top-10 w-52 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-xl py-1.5 z-30 text-left divide-y divide-[#E6D8C7]/40">
+                        <dialog
+                          aria-label={`Manage ${user.name}`}
+                          ref={node => { if (node && !node.open) node.showModal(); }}
+                          onCancel={() => setActionMenuUser(null)}
+                          onClick={event => { if (event.target === event.currentTarget) setActionMenuUser(null); }}
+                          className="admin-actions m-auto w-[92vw] max-w-sm max-h-[85dvh] rounded-2xl bg-[#FFF9F1] text-[#38271C] text-left shadow-xl backdrop:bg-black/50"
+                        >
+                          <div className="p-3 divide-y divide-[#E6D8C7]">
+                            <div className="flex items-center justify-between gap-2 pb-2 px-2">
+                              <div className="min-w-0">
+                                <h2 className="text-base font-bold break-words">{user.name}</h2>
+                                <p className="text-xs break-all text-[#806A56]">{user.email}</p>
+                              </div>
+                              <button aria-label="Close account actions" onClick={() => setActionMenuUser(null)} className="p-3"><X size={18}/></button>
+                            </div>
                           <div className="py-1">
                             <button
                               onClick={() => {
@@ -812,7 +837,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                               )}
                             </div>
                           )}
-                        </div>
+                          </div>
+                        </dialog>
                       )}
                     </td>
                   </tr>
@@ -820,15 +846,9 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               )}
             </tbody>
           </table>
-        </div>
+        </AdminTableScroll>
 
-        {/* Pagination Footer */}
-        <div className="p-4 border-t border-[#E6D8C7] bg-[#F8F0E5]/50 flex items-center justify-between text-xs text-[#806A56]">
-          <span>Showing {filteredUsers.length} of {allAvailableUsers.length} registered accounts</span>
-          <div className="flex items-center gap-1.5">
-            <span className="px-2.5 py-1 bg-[#493222] text-[#FFF9F1] font-bold rounded-lg">1</span>
-          </div>
-        </div>
+
       </div>
 
       {/* Confirmation Modal for Suspension */}
@@ -1222,6 +1242,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                     try {
                       await onDeleteUserCompletely(deleteConfirmUser);
                       setDeleteConfirmUser(null);
+                    } catch (error: any) {
+                      window.alert(error.message || 'Account deletion failed.');
                     } finally {
                       setIsDeleting(false);
                     }

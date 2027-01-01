@@ -138,7 +138,7 @@ async function runTests() {
     ],
   };
 
-  await test('1. Teacher 7:30 AM PKT summary triggers on class day across multi-section schedule', () => {
+  await test('1. Teacher 7:00 AM PKT summary triggers on class day across multi-section schedule', () => {
     const eval732 = evaluateTeacherScheduleAlertWindows({
       teacherUid: 'teacher-1',
       teacherEmail: 'tariq.mehmood@awkum.edu.pk',
@@ -156,17 +156,17 @@ async function runTests() {
     assert.ok(eval732.morningPayload?.body.includes('09:00 AM'));
     assert.ok(eval732.morningPayload?.body.includes('Room 204'));
 
-    // Before 7:30 AM PKT (including 07:05 / 07:29) should NOT be active
+    // Before 7:00 AM PKT (06:59) should NOT be active
     const eval729 = evaluateTeacherScheduleAlertWindows({
       teacherUid: 'teacher-1',
       teacherEmail: 'tariq.mehmood@awkum.edu.pk',
       schedules: [scheduleSecA, scheduleSecB],
-      nowMs: pktIso('2026-06-08', '07:29'),
+      nowMs: pktIso('2026-06-08', '06:59'),
     });
     assert.equal(eval729.morningWindowActive, false);
   });
 
-  await test('2. Zero-class day stays completely silent for teacher (no 7:30 AM summary or T-30m)', () => {
+  await test('2. Zero-class day stays completely silent for teacher (no 7:00 AM summary or T-30m)', () => {
     // Tuesday 2026-06-09 -> teacher-1 has 0 classes (only teacher-2 teaches)
     const evalNoClass = evaluateTeacherScheduleAlertWindows({
       teacherUid: 'teacher-1',
@@ -181,7 +181,7 @@ async function runTests() {
     assert.equal(evalNoClass.duePre30Classes.length, 0);
   });
 
-  await test('3. 30-min pre-class alert triggers ONLY for teacher first valid class and recalculates when first class is cancelled', () => {
+  await test('3. 30-min pre-class alert triggers for each teacher class and recalculates when first class is cancelled', () => {
     // 08:30 AM PKT -> 30 min before Class 1 (09:00 Section A)
     const evalClass1 = evaluateTeacherScheduleAlertWindows({
       teacherUid: 'teacher-1',
@@ -197,15 +197,15 @@ async function runTests() {
       'BSSE - Section A · 09:00 AM · Room 204'
     );
 
-    // 11:00 AM PKT -> 30 min before Class 2 (11:30 Section B), but Class 1 was NOT cancelled -> NO T-30m alert!
-    const evalClass2Skipped = evaluateTeacherScheduleAlertWindows({
+    // 11:00 AM PKT -> 30 min before Class 2 (11:30 Section B)
+    const evalClass2 = evaluateTeacherScheduleAlertWindows({
       teacherUid: 'teacher-1',
       teacherEmail: 'tariq.mehmood@awkum.edu.pk',
       schedules: [scheduleSecA, scheduleSecB],
       nowMs: pktIso('2026-06-08', '11:00'),
     });
-    assert.equal(evalClass2Skipped.duePre30Classes.length, 0);
-    assert.equal(evalClass2Skipped.pre30WindowActive, false);
+    assert.equal(evalClass2.duePre30Classes.length, 1);
+    assert.equal(evalClass2.pre30WindowActive, true);
 
     // Cancel Class 1 -> Class 2 (11:30 Section B) becomes the first valid class and triggers at 11:00 AM!
     const evalPromotedClass2 = evaluateTeacherScheduleAlertWindows({
@@ -234,7 +234,7 @@ async function runTests() {
     assert.equal(evalPromotedClass2.cancelledCount, 1);
   });
 
-  await test('4. Scheduler tick dispatches teacher 7:30 AM & first-valid-class-only T-30m alerts idempotently', async () => {
+  await test('4. Scheduler tick dispatches teacher 7:00 AM & per-class T-30m alerts idempotently', async () => {
     const { db, store } = createMemoryDb();
     await db.setDoc('schedules', scheduleSecA.id, scheduleSecA as any, '');
     await db.setDoc('schedules', scheduleSecB.id, scheduleSecB as any, '');
@@ -274,19 +274,19 @@ async function runTests() {
     const tick3 = await controller.runSchedulerTick('');
     assert.equal(tick3.teacherPre30AlertsTriggered, 1);
 
-    // Advance to 11:00 PKT -> Class 2 does NOT trigger T-30m
+    // Advance to 11:00 PKT -> Class 2 triggers T-30m
     mockNow = pktIso('2026-06-08', '11:00');
     const tick4 = await controller.runSchedulerTick('');
-    assert.equal(tick4.teacherPre30AlertsTriggered, 0);
+    assert.equal(tick4.teacherPre30AlertsTriggered, 1);
 
     const teacherNotifs = Array.from(store.get('notifications')?.values() || []).filter(
       (n) => n.recipientUid === 'teacher-1'
     );
-    assert.equal(teacherNotifs.length, 2); // 1 morning + 1 first-class T-30m
+    assert.equal(teacherNotifs.length, 3);
     assert.ok(teacherNotifs.some((n) => n.eventType === 'teacher_schedule_morning_summary'));
     assert.equal(
       teacherNotifs.filter((n) => n.eventType === 'teacher_class_reminder_30m').length,
-      1
+      2
     );
   });
 
@@ -540,7 +540,7 @@ async function runTests() {
       assert.equal(sync1.authoritativeScheduler, 'external_cron_job');
       assert.equal(sync1.pre30TriggeredCount, 0);
 
-      // Authoritative scheduler tick starting at 08:30 AM (missed 07:30 AM) coalesces morning + T-30m into one combined alert
+      // Authoritative scheduler tick starting at 08:30 AM (missed 07:00 AM) coalesces morning + T-30m into one combined alert
       const tickRes = await fetch(`${baseUrl}/api/notifications/scheduler/tick`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-cron-secret': 'test-cron-secret' },

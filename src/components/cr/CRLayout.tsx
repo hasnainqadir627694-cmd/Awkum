@@ -1,3 +1,4 @@
+import { ThemeToggle } from '../common/ThemeToggle';
 import React, { lazy, startTransition, Suspense, useState, useEffect, useRef } from 'react';
 import {
   LayoutDashboard,
@@ -400,7 +401,7 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
                       : 'About Developer';
 
   return (
-    <div className="min-h-screen w-full bg-[#F8F0E5] text-[#38271C] flex flex-col md:flex-row selection:bg-[#493222] selection:text-[#FFF9F1]">
+    <div className="rep-shell min-h-screen w-full text-[#38271C] flex flex-col md:flex-row selection:bg-[#493222] selection:text-[#FFF9F1]">
       {/* Desktop Sidebar: visible on md: (768px) and wider */}
       <div className="hidden md:block shrink-0">
         <CRDesktopSidebar
@@ -438,23 +439,26 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
               </button>
 
               <AwkumEmblem size={30} className="shrink-0" />
-              <div className="flex flex-col leading-tight min-w-0">
+              <div className="hidden min-[410px]:flex flex-col leading-tight min-w-0">
                 <span className="font-serif font-bold text-sm tracking-wide text-[#38271C] truncate">
                   AWKUM
                 </span>
                 <span className="text-[10px] font-semibold text-[#806A56] truncate">
                   {isGR ? 'GR Portal' : 'CR Panel'}
+                  <span className="hidden min-[480px]:inline">
                   {currentUser.className && currentUser.sectionName
                     ? ` · ${currentUser.className} · Sec ${currentUser.sectionName.replace(/^section\s+/i, '')}`
                     : assignedClass
                     ? ` · ${assignedClass}`
                     : ''}
+                  </span>
                 </span>
               </div>
             </div>
 
             {/* Right: Refresh + Student Portal Switch Pill + Representative Profile Avatar */}
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <ThemeToggle />
               <button
                 type="button"
                 onClick={() => void handleManualRefresh()}
@@ -470,10 +474,10 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
                 type="button"
                 onClick={onReturnToStudentPortal}
                 className="min-h-[38px] flex items-center gap-1.5 px-3 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-full text-xs font-bold transition-all shadow-md hover:shadow-lg cursor-pointer active:scale-95 group border border-[#38271C] touch-manipulation"
-                title="Return to Student Portal"
+                aria-label="STUDENT PORTAL" title="Return to Student Portal"
               >
                 <ArrowLeft className="w-3.5 h-3.5 text-amber-300 group-hover:-translate-x-0.5 transition-transform shrink-0" />
-                <span className="tracking-wide uppercase font-extrabold text-[10px] sm:text-xs">STUDENT PORTAL</span>
+                <span className="tracking-wide uppercase font-extrabold text-[10px] sm:text-xs">STUDENT<span className="hidden min-[430px]:inline"> PORTAL</span></span>
               </button>
 
               <button
@@ -528,6 +532,7 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
             </div>
 
             <div className="flex items-center gap-2.5 shrink-0">
+              <ThemeToggle />
               <button
                 type="button"
                 onClick={() => void handleManualRefresh()}
@@ -593,22 +598,8 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
           message="Showing cached class roster, schedule, daily attendance & reports."
         />
 
-        <PushPermissionBanner
-          uid={crActorUid}
-          email={currentUser.email}
-          role={repMode}
-          roles={currentUser.roles || ['student', repMode]}
-          gender={normalizeStudentGender(currentUser.gender, genderScope)}
-          isCR={isUserCR(currentUser)}
-          isGR={isUserGR(currentUser)}
-          classId={currentUser.classId || null}
-          sectionId={currentUser.sectionId || null}
-          assignedClass={assignedClass || null}
-          className="mx-4 mt-3 md:mx-6 md:mt-4 lg:mx-8"
-        />
-
         {/* Main Work Area */}
-        <main className="p-4 pb-24 md:p-6 md:pb-10 lg:p-8 lg:pb-12 flex-1 w-full">
+        <main className="p-4 pb-24 min-w-0 max-md:pb-[calc(6rem+env(safe-area-inset-bottom))] md:p-6 md:pb-10 lg:p-8 lg:pb-12 flex-1 w-full">
           <div className="w-full max-w-7xl mx-auto">
           {activeTab === 'dashboard' && (
             <div className="space-y-4">
@@ -618,17 +609,19 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
                   <button onClick={() => setSuccessToast(null)} className="text-emerald-700 font-bold ml-2 cursor-pointer">×</button>
                 </div>
               )}
-              <CRSmartAttendanceReviewCard
-                currentUser={currentUser}
-                assignedClass={assignedClass}
-                sectionId={currentUser.sectionId}
-                attendanceDate={todayKey}
-                representativeMode={repMode}
-                genderScope={genderScope}
-                onOpenAssignAssistant={() => setIsAssignAssistantOpen(true)}
-                refreshTrigger={smartAttendanceRefreshKey}
-              />
               <CRDashboardView
+                liveReview={
+                  <CRSmartAttendanceReviewCard
+                    currentUser={currentUser}
+                    assignedClass={assignedClass}
+                    sectionId={currentUser.sectionId}
+                    attendanceDate={todayKey}
+                    representativeMode={repMode}
+                    genderScope={genderScope}
+                    onOpenAssignAssistant={() => setIsAssignAssistantOpen(true)}
+                    refreshTrigger={smartAttendanceRefreshKey}
+                  />
+                }
                 assignedClass={assignedClass}
                 classNameLabel={currentUser.className}
                 sectionNameLabel={currentUser.sectionName}
@@ -778,6 +771,19 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
               )}
             </Suspense>
           )}
+          <PushPermissionBanner
+            uid={crActorUid}
+            email={currentUser.email}
+            role={repMode}
+            roles={currentUser.roles || ['student', repMode]}
+            gender={normalizeStudentGender(currentUser.gender, genderScope)}
+            isCR={isUserCR(currentUser)}
+            isGR={isUserGR(currentUser)}
+            classId={currentUser.classId || null}
+            sectionId={currentUser.sectionId || null}
+            assignedClass={assignedClass || null}
+            className="mt-6"
+          />
           </div>
         </main>
       </div>
@@ -785,74 +791,31 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
       {/* Bottom Sticky Mobile Navigation for CR/GR Portal (mobile only) */}
       <nav
         aria-label={isGR ? 'GR Portal Bottom Navigation' : 'CR Bottom Navigation'}
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#FFFDF9]/95 backdrop-blur-md border-t border-[#E6D8C7] py-2 px-3 shadow-lg"
+        className="md:hidden fixed inset-x-0 bottom-0 z-40 bg-[#FFFDF9]/95 backdrop-blur-md border-t border-[#E6D8C7] pt-1.5 pb-[calc(.375rem+env(safe-area-inset-bottom))] shadow-[0_-4px_20px_#38271C0D]"
       >
-        <div className="flex items-center justify-around">
-          <button
-            type="button"
-            onClick={() => handleNavigateTab('dashboard')}
-            className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-xl transition-all cursor-pointer touch-manipulation ${
-              activeTab === 'dashboard' ? 'text-[#493222] font-bold' : 'text-[#806A56]'
-            }`}
-          >
-            <LayoutDashboard className={`w-5 h-5 ${activeTab === 'dashboard' ? 'stroke-[2.2]' : 'stroke-[1.8]'}`} />
-            <span className="text-[10px]">Dashboard</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleNavigateTab('attendance')}
-            className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-xl transition-all cursor-pointer touch-manipulation ${
-              activeTab === 'attendance' ? 'text-[#493222] font-bold' : 'text-[#806A56]'
-            }`}
-          >
-            <CalendarCheck className={`w-5 h-5 ${activeTab === 'attendance' ? 'stroke-[2.2]' : 'stroke-[1.8]'}`} />
-            <span className="text-[10px]">Attendance</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleNavigateTab('schedule')}
-            className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-xl transition-all cursor-pointer touch-manipulation ${
-              activeTab === 'schedule' ? 'text-[#493222] font-bold' : 'text-[#806A56]'
-            }`}
-          >
-            <Calendar className={`w-5 h-5 ${activeTab === 'schedule' ? 'stroke-[2.2]' : 'stroke-[1.8]'}`} />
-            <span className="text-[10px]">Schedule</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleNavigateTab('students')}
-            className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-xl transition-all cursor-pointer touch-manipulation ${
-              activeTab === 'students' ? 'text-[#493222] font-bold' : 'text-[#806A56]'
-            }`}
-          >
-            <Users className={`w-5 h-5 ${activeTab === 'students' ? 'stroke-[2.2]' : 'stroke-[1.8]'}`} />
-            <span className="text-[10px]">Students</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleNavigateTab('history')}
-            className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-xl transition-all cursor-pointer touch-manipulation ${
-              activeTab === 'history' ? 'text-[#493222] font-bold' : 'text-[#806A56]'
-            }`}
-          >
-            <History className={`w-5 h-5 ${activeTab === 'history' ? 'stroke-[2.2]' : 'stroke-[1.8]'}`} />
-            <span className="text-[10px]">History</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleNavigateTab('notify')}
-            className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-xl transition-all cursor-pointer touch-manipulation ${
-              activeTab === 'notify' ? 'text-[#493222] font-bold' : 'text-[#806A56]'
-            }`}
-          >
-            <BellRing className={`w-5 h-5 ${activeTab === 'notify' ? 'stroke-[2.2]' : 'stroke-[1.8]'}`} />
-            <span className="text-[10px]">Alerts</span>
-          </button>
+        <div className="grid grid-cols-6 max-w-xl mx-auto">
+          {([
+            ['dashboard', 'Dashboard', 'Home', LayoutDashboard],
+            ['attendance', 'Attendance', 'Mark', CalendarCheck],
+            ['schedule', 'Schedule', 'Plan', Calendar],
+            ['students', 'Students', 'Roster', Users],
+            ['history', 'History', 'History', History],
+            ['notify', 'Alerts', 'Alerts', BellRing],
+          ] as const).map(([id, label, shortLabel, Icon]) => {
+            const selected = activeTab === id;
+            return (
+              <button key={id} type="button" aria-label={label}
+                aria-current={selected ? 'page' : undefined}
+                onClick={() => handleNavigateTab(id)}
+                className={`flex flex-col items-center justify-center gap-1 min-h-14 text-[11px] tracking-tight cursor-pointer touch-manipulation ${selected ? 'font-bold text-[#38271C]' : 'font-medium text-[#705843]'}`}>
+                <span className={`rounded-full px-3 py-1 transition-colors ${selected ? 'bg-[#493222] text-white' : ''}`}>
+                  <Icon size={19} strokeWidth={selected ? 2.2 : 1.8} />
+                </span>
+                <span className="min-[480px]:hidden">{shortLabel}</span>
+                <span className="hidden min-[480px]:inline">{label}</span>
+              </button>
+            );
+          })}
         </div>
       </nav>
 

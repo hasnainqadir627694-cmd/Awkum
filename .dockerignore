@@ -61,7 +61,6 @@ scripts
 *.md
 Dockerfile
 .dockerignore
-bun.lock
 firebase.json
 firebase-blueprint.json
 firestore.rules

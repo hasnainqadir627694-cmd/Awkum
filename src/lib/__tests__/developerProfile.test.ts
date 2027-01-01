@@ -488,6 +488,7 @@ test('Developer Profile (11): POST /api/admin/developer-profile enforces Master 
     return m;
   };
 
+  colMap('admins').set('adm-1', { uid: 'adm-1', role: 'master_admin', status: 'active' });
   const srv = await startTestServer({
     verifyCallerOverride: async (req) => {
       const authHeader = req.headers.authorization || '';
@@ -593,7 +594,7 @@ test('Developer Profile (11): POST /api/admin/developer-profile enforces Master 
   }
 });
 
-test('Developer Profile (12): GET /api/admin/developer-profile/status enforces Master Admin RBAC, auto-provisions missing admins/{uid} for verified Master Admin, and rejects revoked/conflicting records', async () => {
+test('Developer Profile (12): GET /api/admin/developer-profile/status enforces Master Admin RBAC, never auto-provisions missing admins/{uid}, and rejects revoked/conflicting records', async () => {
   const store = new Map<string, Map<string, Record<string, any>>>();
   const colMap = (col: string) => {
     let m = store.get(col);
@@ -649,7 +650,16 @@ test('Developer Profile (12): GET /api/admin/developer-profile/status enforces M
     });
     assert.equal(forbidden.status, 403);
 
-    // 1. Missing admins/adm-1 for verified Master Admin -> auto-provisions admins/adm-1 and reports ready
+    // Readiness checks never create admin credentials.
+    const missing = await fetch(`${srv.baseUrl}/api/admin/developer-profile/status`, {
+      headers: { Authorization: 'Bearer admin' },
+    });
+    assert.equal(missing.status, 200);
+    assert.equal((await missing.json()).canPersist, false);
+    assert.equal(colMap('admins').has('adm-1'), false);
+
+    // After explicit provisioning, the same caller can persist.
+    colMap('admins').set('adm-1', { uid: 'adm-1', role: 'master_admin', status: 'active' });
     const provisionedRes = await fetch(`${srv.baseUrl}/api/admin/developer-profile/status`, {
       headers: { Authorization: 'Bearer admin' },
     });
@@ -659,10 +669,10 @@ test('Developer Profile (12): GET /api/admin/developer-profile/status enforces M
     assert.equal(provisionedJson.adminRecordPresent, true);
     assert.equal(provisionedJson.blockingCode, null);
     assert.equal(provisionedJson.uid, 'adm-1');
-    const autoProvisionedDoc = colMap('admins').get('adm-1');
-    assert.ok(autoProvisionedDoc);
-    assert.equal(autoProvisionedDoc.role, 'master_admin');
-    assert.equal(autoProvisionedDoc.status, 'active');
+    const provisionedDoc = colMap('admins').get('adm-1');
+    assert.ok(provisionedDoc);
+    assert.equal(provisionedDoc.role, 'master_admin');
+    assert.equal(provisionedDoc.status, 'active');
 
     // 2. Explicitly suspended/revoked admins/adm-1 is rejected with 403 and NOT overwritten
     colMap('admins').set('adm-1', {
@@ -922,6 +932,7 @@ test('Developer Profile (14): Team member WebP upload validates image/webp paylo
 
   // 3. Server /api/upload restricts awkum_classhub/team_members strictly to verified active Master Admin
   const srv = await startTestServer({
+    adminRecordReaderOverride: async uid => uid === 'adm-1' ? { uid, role: 'master_admin', status: 'active' } : null,
     verifyCallerOverride: async (req) => {
       const authHeader = req.headers.authorization || '';
       if (authHeader === 'Bearer student') return { uid: 'stu-1', email: 'stu@awkum.edu.pk', emailVerified: true, idToken: 'student' };
@@ -994,6 +1005,7 @@ test('Developer Profile (15): Server /api/admin/developer-team* enforces Master 
   let failNextProfileProjectionWrite = false;
   let clockMs = Date.parse('2026-12-12T10:00:00.000Z');
 
+  colMap('admins').set('adm-1', { uid: 'adm-1', role: 'master_admin', status: 'active' });
   const srv = await startTestServer({
     developerTeamNowOverride: () => {
       clockMs += 1000;
@@ -1490,6 +1502,7 @@ test('Developer Profile (16): Published Cloud Run PERMISSION_DENIED falls back c
     return new Response(JSON.stringify({ error: 'Unhandled mock REST route' }), { status: 404 });
   }) as typeof fetch;
 
+  colMap('admins').set('adm-pub', { uid: 'adm-pub', role: 'master_admin', status: 'active' });
   const srv = await startTestServer({
     adminDbOverride: failingAdminDb,
     isProductionOverride: true,
@@ -1503,7 +1516,7 @@ test('Developer Profile (16): Published Cloud Run PERMISSION_DENIED falls back c
   });
 
   try {
-    // Status check succeeds via caller REST fallback and auto-provisions admins/adm-pub
+    // Status check succeeds via caller REST fallback with an existing admins/adm-pub record
     const statusRes = await fetch(`${srv.baseUrl}/api/admin/developer-profile/status`, {
       headers: { Authorization: 'Bearer admin' },
     });
@@ -1700,6 +1713,7 @@ test('Developer Profile (16): Published Cloud Run PERMISSION_DENIED falls back c
     return new Response(JSON.stringify({ error: 'Unhandled mock REST route' }), { status: 404 });
   }) as typeof fetch;
 
+  colMap('admins').set('adm-pub', { uid: 'adm-pub', role: 'master_admin', status: 'active' });
   const srv = await startTestServer({
     adminDbOverride: failingAdminDb,
     isProductionOverride: true,
@@ -1713,7 +1727,7 @@ test('Developer Profile (16): Published Cloud Run PERMISSION_DENIED falls back c
   });
 
   try {
-    // Status check succeeds via caller REST fallback and auto-provisions admins/adm-pub
+    // Status check succeeds via caller REST fallback with an existing admins/adm-pub record
     const statusRes = await fetch(`${srv.baseUrl}/api/admin/developer-profile/status`, {
       headers: { Authorization: 'Bearer admin' },
     });

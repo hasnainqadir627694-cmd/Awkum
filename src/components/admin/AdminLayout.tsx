@@ -1,3 +1,5 @@
+import './admin.css';
+import { ThemeToggle } from '../common/ThemeToggle';
 import React, { lazy, startTransition, Suspense, useState, useEffect } from 'react';
 import {
   LayoutDashboard,
@@ -10,7 +12,6 @@ import {
   CalendarCheck,
   CalendarDays,
   CheckSquare,
-  Palette,
   FileText,
   Settings,
   LogOut,
@@ -50,8 +51,6 @@ const loadAttendanceOverviewView = () =>
   import('./AttendanceOverviewView').then((m) => ({ default: m.AttendanceOverviewView }));
 const loadAssignmentsOverviewView = () =>
   import('./AssignmentsOverviewView').then((m) => ({ default: m.AssignmentsOverviewView }));
-const loadBrandingAppearanceView = () =>
-  import('./BrandingAppearanceView').then((m) => ({ default: m.BrandingAppearanceView }));
 const loadSystemActivityLogsView = () =>
   import('./SystemActivityLogsView').then((m) => ({ default: m.SystemActivityLogsView }));
 const loadSettingsSecurityView = () =>
@@ -74,7 +73,6 @@ const TeacherAssignmentsView = lazy(loadTeacherAssignmentsView);
 const CRAssignmentsView = lazy(loadCRAssignmentsView);
 const AttendanceOverviewView = lazy(loadAttendanceOverviewView);
 const AssignmentsOverviewView = lazy(loadAssignmentsOverviewView);
-const BrandingAppearanceView = lazy(loadBrandingAppearanceView);
 const SystemActivityLogsView = lazy(loadSystemActivityLogsView);
 const SettingsSecurityView = lazy(loadSettingsSecurityView);
 const PanelAccessManagementView = lazy(loadPanelAccessManagementView);
@@ -92,7 +90,6 @@ function preloadAdminPortalModules(canAccessDangerZone: boolean): void {
   void loadCRAssignmentsView().catch(() => {});
   void loadAttendanceOverviewView().catch(() => {});
   void loadAssignmentsOverviewView().catch(() => {});
-  void loadBrandingAppearanceView().catch(() => {});
   void loadDeveloperProfileManager().catch(() => {});
   void loadSystemActivityLogsView().catch(() => {});
   void loadSettingsSecurityView().catch(() => {});
@@ -153,7 +150,6 @@ export type AdminViewType =
   | 'grs'
   | 'attendance'
   | 'assignments'
-  | 'branding'
   | 'developer-team'
   | 'logs'
   | 'settings'
@@ -175,7 +171,6 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
     'grs',
     'attendance',
     'assignments',
-    'branding',
     'developer-team',
     'logs',
     'settings',
@@ -227,10 +222,39 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
   const [settingsFocusSection, setSettingsFocusSection] = useState<'developer-profile' | 'team-members' | null>(null);
   const [settingsFocusTick, setSettingsFocusTick] = useState(0);
 
-  const navigateToView = (view: AdminViewType) => {
+  const finder = React.useRef<HTMLDialogElement>(null);
+  const searchInput = React.useRef<HTMLInputElement>(null);
+  const main = React.useRef<HTMLElement>(null);
+  const [userQuery, setUserQuery] = useState('');
+  const openFinder = () => {
+    setProfileDropdownOpen(false);
+    setGlobalSearch('');
+    finder.current?.showModal();
+    searchInput.current?.focus();
+  };
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        openFinder();
+      }
+      if (event.key === 'Escape') {
+        setMobileMenuOpen(false);
+        setProfileDropdownOpen(false);
+      }
+    };
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  }, []);
+  useEffect(() => { main.current?.scrollTo(0, 0); }, [activeView, userQuery]);
+
+  const navigateToView = (view: AdminViewType, query = '') => {
+    finder.current?.close();
+    setGlobalSearch('');
     setMobileMenuOpen(false);
     setProfileDropdownOpen(false);
     startTransition(() => {
+      setUserQuery(query);
       setActiveView(view);
     });
   };
@@ -347,7 +371,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
       return;
     }
     let cancelled = false;
-    const maxLogs = activeView === 'dashboard' ? 40 : 100;
+    const maxLogs = activeView === 'dashboard' ? 6 : 100;
     setIsLoadingAuditLogs(true);
     setAuditLogsError(null);
     fetchAuditLogs(maxLogs)
@@ -422,6 +446,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
 
   const handleDeleteUserCompletely = async (targetUser: AdminUser) => {
     const res = await deleteUserAccountCompletely(currentUser.email, targetUser);
+    if (!res.success) throw new Error(res.error || 'Account deletion failed');
     if (res.success) {
       setUsers((prev) =>
         prev.filter((u) => u.email.toLowerCase() !== targetUser.email.toLowerCase() && u.id !== targetUser.id)
@@ -527,8 +552,9 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
   };
 
   const handleReconcileAll = async () => {
-    await reconcileAllAccountsWithAuth(currentUser.email);
-    await handleRefreshFirebaseUsers();
+    const result = await reconcileAllAccountsWithAuth(currentUser.email);
+    if (!result.success) throw new Error(result.message);
+    setUsers(getRegisteredUsers());
   };
 
   // Save Role Assignment
@@ -542,7 +568,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
     if (!targetUser) return;
 
     if (newRole === 'cr') {
-      grantCRAccess(currentUser.email, targetUser.email, assignedClass || 'BSCS 3A', targetUser.uid).then((res) => {
+      grantCRAccess(currentUser.email, targetUser.email, assignedClass || '', targetUser.uid).then((res) => {
         if (res.success && res.user) {
           setUsers((prev) =>
             prev
@@ -606,27 +632,56 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
     }
   };
 
-  const navItems = [
-    { id: 'dashboard' as AdminViewType, label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'users' as AdminViewType, label: 'User Management', icon: Users },
-    { id: 'panel-access' as AdminViewType, label: 'Panel Access Mgmt', icon: Shield, highlight: true },
-    { id: 'classes' as AdminViewType, label: 'Classes & Sections', icon: Layers },
-    { id: 'calendar' as AdminViewType, label: 'Academic Calendar', icon: CalendarDays },
-    { id: 'subjects' as AdminViewType, label: 'Subjects Management', icon: BookOpen },
-    { id: 'teachers' as AdminViewType, label: 'Teacher Assignments', icon: Briefcase },
-    { id: 'crs' as AdminViewType, label: 'CR & GR Representatives', icon: UserCheck },
-    { id: 'attendance' as AdminViewType, label: 'Attendance Overview', icon: CalendarCheck },
-    { id: 'assignments' as AdminViewType, label: 'Assignments Overview', icon: CheckSquare },
-    { id: 'branding' as AdminViewType, label: 'Branding & Login Appearance', icon: Palette, highlight: true },
-    { id: 'developer-team' as AdminViewType, label: 'Developer & Team', icon: Code2 },
-    { id: 'logs' as AdminViewType, label: 'System Activity Logs', icon: FileText },
-    { id: 'settings' as AdminViewType, label: 'Settings & Security', icon: Settings },
-  ];
+  const groups = [
+    { title: 'Overview', items: [
+      { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, terms: 'home' },
+      { id: 'attendance', label: 'Attendance', icon: CalendarCheck, terms: 'reports' },
+      { id: 'assignments', label: 'Assignments', icon: CheckSquare, terms: 'tasks' },
+    ] },
+    { title: 'People & access', items: [
+      { id: 'users', label: 'User Management', icon: Users, terms: 'students accounts verification' },
+      { id: 'teachers', label: 'Teacher Assignments', icon: Briefcase, terms: 'faculty invitation' },
+      { id: 'crs', label: 'CR & GR Representatives', icon: UserCheck, terms: 'class roles' },
+      { id: 'panel-access', label: 'Panel Access', icon: Shield, terms: 'permissions' },
+    ] },
+    { title: 'Academics', items: [
+      { id: 'classes', label: 'Classes & Sections', icon: Layers, terms: 'semester' },
+      { id: 'subjects', label: 'Subjects', icon: BookOpen, terms: 'courses curriculum' },
+      { id: 'calendar', label: 'Academic Calendar', icon: CalendarDays, terms: 'holidays dates' },
+    ] },
+    { title: 'System', items: [
+      { id: 'developer-team', label: 'Developer & Team', icon: Code2, terms: 'members' },
+      { id: 'logs', label: 'Activity Logs', icon: FileText, terms: 'audit history' },
+      { id: 'settings', label: 'Settings & Security', icon: Settings, terms: 'password' },
+    ] },
+  ] as const;
+  const current = activeView === 'grs' ? 'crs' : activeView;
+  const pages = groups.flatMap(group => [...group.items]);
+  const query = globalSearch.trim().toLowerCase();
+  const results = pages.filter(page => (page.label + ' ' + page.terms).toLowerCase().includes(query));
+  const accounts = query ? users.filter(u => String(u.status) !== 'deleted' &&
+    [u.name, u.email, u.studentId].some(field => field?.toLowerCase().includes(query))).slice(0, 5) : [];
+  const navigation = (
+    <nav aria-label="Admin sections" className="flex-1 px-3 py-3 space-y-4">
+      {groups.map(group => (
+        <div key={group.title}>
+          <h2 className="px-3 mb-1 text-[10px] uppercase tracking-widest font-bold text-[#D6A564]">{group.title}</h2>
+          {group.items.map(({ id, label, icon: Icon }) => (
+            <button key={id} aria-current={current === id ? 'page' : undefined}
+              onClick={() => navigateToView(id)}
+              className={`flex items-center gap-3 w-full rounded-xl px-3 min-h-11 lg:min-h-10 text-left text-[13px] font-semibold cursor-pointer ${current === id ? 'bg-[#493222] text-white ring-1 ring-white/15' : 'text-[#D5C2B4] hover:bg-[#342217] hover:text-white'}`}>
+              <Icon className="w-4 h-4 shrink-0" />{label}
+            </button>
+          ))}
+        </div>
+      ))}
+    </nav>
+  );
 
   return (
-    <div className="min-h-screen bg-[#F8F0E5] text-[#38271C] flex selection:bg-[#493222] selection:text-[#FFF9F1]">
+    <div className="h-dvh overflow-hidden bg-[#F8F0E5] text-[#38271C] flex selection:bg-[#493222] selection:text-[#FFF9F1]">
       {/* 1. Desktop Left Sidebar (Dark Espresso-Brown) */}
-      <aside className="hidden lg:flex w-68 bg-[#24170F] text-[#FFF9F1] flex-col shrink-0 border-r border-[#38251A] shadow-2xl">
+      <aside className="hidden lg:flex overflow-y-auto w-68 bg-[#24170F] text-[#FFF9F1] flex-col shrink-0 border-r border-[#38251A] shadow-2xl">
         {/* Top University Branding Badge */}
         <div className="p-5 border-b border-[#38251A] flex items-center gap-3 bg-[#1C120B]">
           <AwkumEmblem size={38} className="text-[#FFF9F1] shrink-0" />
@@ -640,28 +695,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
           </div>
         </div>
 
-        {/* 12 Navigation Menu Items */}
-        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1 scrollbar-thin scrollbar-thumb-white/10">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const isActive = activeView === item.id;
-
-            return (
-              <button
-                key={item.id}
-                onClick={() => navigateToView(item.id)}
-                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                  isActive
-                    ? 'bg-[#493222] text-[#FFF9F1] shadow-xs ring-1 ring-white/15'
-                    : 'text-[#D5C2B4] hover:bg-[#342217] hover:text-white'
-                } ${item.highlight && !isActive ? 'text-[#E2A03F]' : ''}`}
-              >
-                <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-amber-400' : 'opacity-80'}`} />
-                <span className="truncate">{item.label}</span>
-              </button>
-            );
-          })}
-        </nav>
+        {navigation}
 
         <div className="px-3 pt-2 pb-2 border-t border-[#38251A] space-y-1">
           <button
@@ -754,100 +788,53 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
               <Menu className="w-5 h-5" />
             </button>
 
-            {/* Top search bar matching Mockup 2 */}
-            <div className="relative w-full max-w-md hidden sm:block">
-              <Search className="w-4 h-4 text-[#806A56] absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={globalSearch}
-                onChange={(e) => setGlobalSearch(e.target.value)}
-                placeholder="Search users, classes, subjects or 'awkum'..."
-                className="w-full pl-9 pr-3.5 py-1.5 bg-[#F8F0E5]/60 hover:bg-[#F8F0E5] border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
-              />
-
-              {/* Dynamic Search Dropdown */}
-              {globalSearch.trim() && (
-                <div className="absolute top-11 left-0 right-0 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-xl overflow-hidden z-40 animate-in zoom-in-95 divide-y divide-[#E6D8C7]">
-                  {/* Matching 'awkum' or university query: shows the distinctive circular avatar */}
-                  {globalSearch.toLowerCase().includes('awkum') && (
-                    <div
-                      onClick={() => {
-                        setActiveView('branding');
-                        setGlobalSearch('');
-                      }}
-                      className="p-3.5 hover:bg-[#F3E9DD] transition-colors cursor-pointer flex items-center gap-3"
-                    >
-                      {/* THAT CIRCLE: Circle containing the updated AWKUM logo */}
-                      <div className="w-11 h-11 rounded-full bg-[#FFFDF9] border border-[#493222]/30 flex items-center justify-center shrink-0 shadow-2xs overflow-hidden">
-                        <AwkumEmblem size={30} />
-                      </div>
-                      <div className="flex-1 min-w-0 text-left">
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-xs text-[#38271C]">
-                            Abdul Wali Khan University Mardan
-                          </span>
-                          <span className="px-2 py-0.5 bg-[#EAF2E9] text-[#668064] text-[9px] font-bold rounded-full">
-                            University
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-[#806A56] truncate mt-0.5">
-                          Garden Campus, Mardan · Click to manage live Branding & Appearance
-                        </p>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Matching registered users */}
-                  {users
-                    .filter(
-                      (u) =>
-                        u.name.toLowerCase().includes(globalSearch.toLowerCase()) ||
-                        u.email.toLowerCase().includes(globalSearch.toLowerCase())
-                    )
-                    .slice(0, 3)
-                    .map((matchedUser) => (
-                      <div
-                        key={matchedUser.id}
-                        onClick={() => {
-                          setActiveView('users');
-                          setGlobalSearch('');
-                        }}
-                        className="p-3 hover:bg-[#F3E9DD] transition-colors cursor-pointer flex items-center gap-2.5 text-left"
-                      >
-                        <UserAvatar
-                          name={matchedUser.name}
-                          target={{
-                            uid: matchedUser.uid,
-                            id: matchedUser.id,
-                            email: matchedUser.email,
-                            assignedClass: matchedUser.assignedClass,
-                            profileImage: matchedUser.profileImage ?? null,
-                          }}
-                          viewer={currentUser}
-                          portalContext="admin_portal"
-                          fallbackAvatarUrl={matchedUser.avatarUrl}
-                          size="xs"
-                          shape="circle"
-                          tone="warm"
-                          className="w-8 h-8"
-                        />
-                        <div className="flex-1 min-w-0">
-                          <span className="font-bold text-xs text-[#38271C]">{matchedUser.name}</span>
-                          <span className="text-[10px] text-[#806A56] font-mono block truncate">{matchedUser.email}</span>
-                        </div>
-                        <span className="text-[10px] font-bold uppercase px-2 py-0.5 bg-[#F8F0E5] text-[#806A56] rounded-md">
-                          {matchedUser.role}
-                        </span>
-                      </div>
-                    ))}
+            <button onClick={openFinder} aria-label="Search admin pages and users"
+              className="flex items-center gap-2 min-h-10 px-3 rounded-xl border border-[#E6D8C7] bg-[#F8F0E5] text-xs text-[#493222] font-semibold cursor-pointer sm:w-full">
+              <Search size={16} /><span className="sm:hidden">Search</span>
+              <span className="hidden sm:inline">Find a page or user</span>
+              <kbd className="ml-auto hidden lg:block text-[11px]">Ctrl K</kbd>
+            </button>
+            <dialog ref={finder} aria-label="Search admin pages and users"
+              onClick={e => { if (e.target === e.currentTarget) finder.current?.close(); }}
+              className="fixed m-auto w-[94vw] max-w-lg rounded-2xl shadow-2xl bg-[#FFFDF9] text-[#38271C] backdrop:bg-black/50">
+              <div className="p-3">
+                <div className="flex items-center gap-2 border-b border-[#E6D8C7] pb-2">
+                  <Search size={18} />
+                  <input ref={searchInput} type="search" aria-label="Find a page or user"
+                    placeholder="Page, name, email or student ID" value={globalSearch}
+                    onChange={e => setGlobalSearch(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key !== 'Enter' || !query) return;
+                      if (results.length) navigateToView(results[0].id);
+                      else navigateToView('users', accounts[0]?.email || query);
+                    }}
+                    className="flex-1 min-w-0 px-2 py-2 text-sm rounded-lg bg-transparent" />
+                  <button className="p-2" aria-label="Close search" onClick={() => finder.current?.close()}><X size={18}/></button>
                 </div>
-              )}
-            </div>
+                <div className="max-h-[54dvh] overflow-y-auto pt-1" key={query}>
+                  {results.map(({id, icon: Icon, label}) => (
+                    <button key={id} onClick={() => navigateToView(id)}
+                      className="flex gap-3 items-center w-full p-3 hover:bg-[#F3E9DD] rounded-xl text-sm font-semibold">
+                      <Icon size={16}/>{label}
+                    </button>
+                  ))}
+                  {accounts.map(u => (
+                    <button key={u.id} onClick={() => navigateToView('users', u.email || u.name)}
+                      className="block text-left w-full p-3 hover:bg-[#F3E9DD] rounded-xl text-sm font-semibold">
+                      {u.name} · {u.role}<span className="block text-xs truncate font-normal">{u.email}</span>
+                    </button>
+                  ))}
+                  {query && <button onClick={() => navigateToView('users', query)}
+                    className="w-full p-3 text-left text-sm font-bold hover:bg-[#F3E9DD] rounded-xl truncate">Search all users for “{query}”</button>}
+                </div>
+              </div>
+            </dialog>
           </div>
 
           {/* Right: Profile Pill */}
           <div className="flex items-center gap-3">
 
+            <ThemeToggle />
             {/* Profile Dropdown */}
             <div className="relative">
               <button
@@ -942,14 +929,22 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
         />
 
         {/* Content Canvas */}
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto">
+        <main ref={main} data-section={current} className="admin-workspace flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto">
+          {current !== 'dashboard' && (
+            <div className="mb-3 flex items-center gap-2 text-xs text-[#806A56]">
+              <button className="font-semibold hover:underline py-2 cursor-pointer" onClick={() => navigateToView('dashboard')}>Dashboard</button>
+              <span aria-hidden="true">/</span>
+              <strong>{groups.find(group => group.items.some(item => item.id === current))?.title ?? 'Danger Zone'}</strong>
+              <button onClick={() => main.current?.scrollTo(0, 0)} className="sr-only focus:not-sr-only">Top of section</button>
+            </div>
+          )}
           {activeView === 'dashboard' && (
             <AdminDashboardOverview
               users={users}
               auditLogs={auditLogs}
               isLoadingAuditLogs={isLoadingAuditLogs}
               auditLogsUpdatedAt={auditLogsUpdatedAt}
-              onRefreshAuditLogs={() => void loadAuditLogs(40, true)}
+              onRefreshAuditLogs={() => void loadAuditLogs(6, true)}
               viewer={currentUser}
               onNavigate={(v) => navigateToView(v as AdminViewType)}
             />
@@ -959,6 +954,8 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
             <Suspense fallback={<AdminTabLoadingFallback />}>
               {activeView === 'users' && (
                 <UserManagementView
+                  key={userQuery}
+                  initialSearch={userQuery}
                   users={users}
                   viewer={currentUser}
                   onUpdateUser={handleUpdateUser}
@@ -1031,18 +1028,14 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
 
               {activeView === 'assignments' && <AssignmentsOverviewView />}
 
-              {activeView === 'branding' && (
-                <BrandingAppearanceView adminEmail={currentUser.email} />
-              )}
-
               {activeView === 'developer-team' && (
                 <div className="space-y-4 max-w-4xl">
                   <div>
                     <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">
-                      Developer Profile &amp; Team Showcase
+                      Developer &amp; team
                     </h1>
                     <p className="text-xs text-[#806A56] mt-0.5">
-                      Customize the Lead Developer portfolio and manage Team Members in dedicated tabs across all portals
+                      Edit the developer profile and team shown across portals.
                     </p>
                   </div>
                   <DeveloperProfileManager
@@ -1093,7 +1086,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
             className="fixed inset-0 bg-black/50 backdrop-blur-xs"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <aside className="relative w-72 max-w-[80vw] bg-[#24170F] text-[#FFF9F1] flex flex-col h-full z-10 shadow-2xl">
+          <aside className="relative overflow-y-auto w-80 max-w-[90vw] bg-[#24170F] text-[#FFF9F1] flex flex-col h-full z-10 shadow-2xl">
             <div className="p-4 border-b border-[#38251A] flex items-center justify-between bg-[#1C120B]">
               <div className="flex items-center gap-2">
                 <AwkumEmblem size={32} className="text-[#FFF9F1]" />
@@ -1107,26 +1100,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
               </button>
             </div>
 
-            <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const isActive = activeView === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    onClick={() => {
-                      navigateToView(item.id);
-                    }}
-                    className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-semibold cursor-pointer ${
-                      isActive ? 'bg-[#493222] text-white' : 'text-[#D5C2B4] hover:bg-[#342217]'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </nav>
+            {navigation}
 
             <div className="px-3 pt-2 pb-2 border-t border-[#38251A] space-y-1">
               <button

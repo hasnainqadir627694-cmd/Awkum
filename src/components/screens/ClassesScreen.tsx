@@ -1,16 +1,5 @@
 import React, { useState } from 'react';
-import {
-  Search,
-  ChevronRight,
-  Code2,
-  Monitor,
-  Briefcase,
-  BookOpen,
-  Calculator,
-  Atom,
-  FileText,
-  CheckSquare,
-} from 'lucide-react';
+import { Search, ChevronRight, BookOpen } from 'lucide-react';
 import { SubjectInfo, DocumentItem, AssignmentItem } from '../../data/portalData';
 import { SubjectDetailView } from './SubjectDetailView';
 import { UserAvatar } from '../common/UserAvatar';
@@ -112,53 +101,37 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
     );
   }
 
-  const filteredSubjects = subjects.filter(
-    (s) =>
-      s.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      s.teacher.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      s.fullName.toLowerCase().includes(searchQuery.toLowerCase())
+  const query = searchQuery.trim().toLowerCase();
+  const filteredSubjects = subjects.filter((subject) =>
+    [subject.name, subject.fullName, subject.teacher, subject.code].some(
+      (value) => value?.toLowerCase().includes(query)
+    )
   );
 
-  const getSubjectIcon = (iconName: string) => {
-    switch (iconName) {
-      case 'code':
-        return <Code2 className="w-5 h-5 text-[#493222]" />;
-      case 'monitor':
-        return <Monitor className="w-5 h-5 text-[#493222]" />;
-      case 'briefcase':
-        return <Briefcase className="w-5 h-5 text-[#493222]" />;
-      case 'book':
-        return <BookOpen className="w-5 h-5 text-[#493222]" />;
-      case 'calculator':
-        return <Calculator className="w-5 h-5 text-[#493222]" />;
-      case 'atom':
-        return <Atom className="w-5 h-5 text-[#493222]" />;
-      default:
-        return <BookOpen className="w-5 h-5 text-[#493222]" />;
-    }
-  };
-
   return (
-    <div className="space-y-4 pb-20 lg:pb-8">
-      {/* Title */}
-      <div className="flex items-center justify-between pt-1">
-        <div>
-          <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-[#38271C]">
-            My Classes
-          </h2>
-          <p className="text-xs font-medium text-[#806A56] mt-0.5">
-            Curriculum Courses · Department of Computer Science &amp; Software Engineering
-          </p>
+    <div className="space-y-3 lg:pb-8">
+      <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">My Classes</h1>
+
+      {/* Search Input */}
+      {subjects.length > 0 && (
+        <div className="relative">
+          <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-[#806A56]" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            aria-label="Search classes, codes or teachers"
+            placeholder="Search classes, codes or teachers"
+            className="w-full pl-10 pr-4 py-2.5 bg-white border border-[#DED5CA] rounded-xl text-sm text-[#38271C] placeholder:text-[#826E5D] outline-none focus:border-[#493222] focus:ring-1 focus:ring-[#493222] transition-all shadow-2xs"
+          />
         </div>
-        <span className="text-xs font-bold text-[#493222] bg-[#EFE3D3] px-3 py-1 rounded-full border border-[#E6D8C7]">
-          {subjects.length} {subjects.length === 1 ? 'Subject' : 'Subjects'}
-        </span>
-      </div>
+      )}
 
       {/* Controlled Manual Refresh Control for Class Documents & Study Material */}
       {(onRefreshDocuments || documentsLastRefreshedAt || documentsSyncStatus !== 'idle' || isOffline) && (
         <StudentManualSyncBar
           compact
+          minimal
           buttonLabel="Refresh Documents"
           onRefresh={onRefreshDocuments}
           isRefreshing={isRefreshingDocuments}
@@ -171,23 +144,9 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
         />
       )}
 
-      {/* Search Input */}
-      {subjects.length > 0 && (
-        <div className="relative">
-          <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-[#806A56]" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search classes or professors..."
-            className="w-full pl-10 pr-4 py-2.5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] placeholder:text-[#B39E8A] outline-none focus:border-[#493222] focus:ring-1 focus:ring-[#493222] transition-all shadow-2xs"
-          />
-        </div>
-      )}
-
       {/* Subject Cards List or Empty States */}
       {subjects.length === 0 ? (
-        <div className="p-8 text-center bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl space-y-2">
+        <div className="p-8 text-center student-card bg-white border border-[#E9E2D9] rounded-2xl space-y-2">
           <BookOpen className="w-10 h-10 text-[#B39E8A] mx-auto" />
           <h3 className="text-sm font-bold text-[#38271C]">No Classes Configured Yet</h3>
           <p className="text-xs text-[#806A56] max-w-sm mx-auto leading-relaxed">
@@ -195,13 +154,13 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
           </p>
         </div>
       ) : filteredSubjects.length === 0 ? (
-        <div className="p-6 text-center bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl">
+        <div className="p-6 text-center student-card bg-white border border-[#E9E2D9] rounded-2xl">
           <p className="text-xs text-[#806A56]">
-            No classes or professors match &ldquo;{searchQuery}&rdquo;.
+            No classes match &ldquo;{searchQuery}&rdquo;.
           </p>
         </div>
       ) : (
-        <div className="space-y-2.5 md:space-y-0 md:grid md:grid-cols-2 lg:grid-cols-3 md:gap-4">
+        <div className="grid gap-3 lg:grid-cols-2 lg:gap-4">
           {filteredSubjects.map((subject) => {
             const docCount = documents.filter((d) =>
               doesStudentContentMatchSubject(d, subject)
@@ -211,69 +170,39 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
               doesStudentContentMatchSubject(a, subject)
             ).length;
 
-            return (
-              <div
-                key={subject.id}
-                onClick={() => onSelectSubject(subject.id)}
-                className="p-3.5 bg-[#FFF9F1] hover:bg-[#FFFDF9] border border-[#E6D8C7] hover:border-[#493222] rounded-2xl transition-all shadow-xs cursor-pointer group flex items-center justify-between active:scale-[0.99]"
-              >
-                <div className="flex items-center gap-3.5">
-                  <div className="w-11 h-11 rounded-xl bg-[#F8F0E5] border border-[#E6D8C7] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
-                    {getSubjectIcon(subject.iconName)}
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-bold text-[#38271C] group-hover:text-[#493222] transition-colors">
-                      {subject.name}
-                    </h3>
-                    {(() => {
-                      const teacherInput = {
-                        teacherUid: subject.teacherUid,
-                        subjectId: subject.id,
-                        teacherEmail: subject.teacherEmail,
-                        teacherName: subject.teacher,
-                      };
-                      const resolvedName = teacherIdentity
-                        ? teacherIdentity.resolveTeacherName(teacherInput)
-                        : subject.teacher;
-                      const resolvedTarget = teacherIdentity
-                        ? teacherIdentity.resolveTeacherTarget(teacherInput)
-                        : null;
-                      return (
-                        <div className="flex items-center gap-1.5 mt-1">
-                          <UserAvatar
-                            name={resolvedName}
-                            target={resolvedTarget}
-                            viewer={teacherIdentity?.viewer}
-                            portalContext="student_portal"
-                            studentScopedSubjects={teacherIdentity?.studentScopedSubjects}
-                            size="xs"
-                            tone="warm"
-                            className="w-5 h-5 text-[9px]"
-                          />
-                          <p className="text-xs text-[#806A56] truncate">{resolvedName}</p>
-                        </div>
-                      );
-                    })()}
-                    <div className="flex items-center gap-3 text-[10px] text-[#806A56] mt-1.5 font-medium">
-                      <span className="flex items-center gap-1">
-                        <FileText className="w-3 h-3 text-[#493222]" />
-                        <span>{docCount} Files</span>
-                      </span>
-                      <span>·</span>
-                      <span className="flex items-center gap-1">
-                        <CheckSquare className="w-3 h-3 text-[#C84B31]" />
-                        <span>{asgCount} {asgCount === 1 ? 'Assignment' : 'Assignments'}</span>
-                      </span>
-                      <span>·</span>
-                      <span>{subject.room}</span>
-                    </div>
-                  </div>
-                </div>
+            const teacherInput = {
+              teacherUid: subject.teacherUid,
+              subjectId: subject.id,
+              teacherEmail: subject.teacherEmail,
+              teacherName: subject.teacher,
+            };
+            const resolvedName = teacherIdentity?.resolveTeacherName(teacherInput) ?? subject.teacher;
+            const resolvedTarget = teacherIdentity?.resolveTeacherTarget(teacherInput) ?? null;
 
-                <div className="flex items-center gap-1 text-[#806A56] group-hover:text-[#493222] transition-colors">
-                  <ChevronRight className="w-5 h-5" />
+            return (
+              <article key={subject.id} className="relative min-w-0 rounded-2xl bg-white border border-[#E3DAD0] p-5 transition-colors hover:border-[#AC927D] focus-within:border-[#724A32]">
+                <div className="flex items-center justify-between gap-3 text-xs font-medium text-[#725C4B]">
+                  <span className="tracking-wide">{subject.code}</span>
+                  <span>{subject.room}</span>
                 </div>
-              </div>
+                <h2 className="mt-2">
+                  <button type="button" onClick={() => onSelectSubject(subject.id)}
+                    className="flex w-full items-center justify-between gap-3 text-left cursor-pointer after:absolute after:inset-0 after:rounded-2xl">
+                    <span className="text-[22px] sm:text-2xl font-bold tracking-tight leading-tight [overflow-wrap:anywhere] first-letter:uppercase">{subject.name}</span>
+                    <ChevronRight aria-hidden="true" size={19} className="shrink-0 text-[#806A56]" />
+                  </button>
+                </h2>
+                <div className="mt-3 flex items-center gap-2 text-sm text-[#594638]">
+                  <UserAvatar name={resolvedName} target={resolvedTarget} viewer={teacherIdentity?.viewer}
+                    portalContext="student_portal" studentScopedSubjects={teacherIdentity?.studentScopedSubjects}
+                    size="xs" tone="warm" className="w-6 h-6 text-[10px]" />
+                  <span className="break-words min-w-0">{resolvedName}</span>
+                </div>
+                <div className="mt-4 flex flex-wrap gap-x-5 gap-y-1 border-t border-[#EFE9E2] pt-3 text-[13px] text-[#725C4B]">
+                  <span>{docCount} {docCount === 1 ? 'file' : 'files'}</span>
+                  <span>{asgCount} {asgCount === 1 ? 'assignment' : 'assignments'}</span>
+                </div>
+              </article>
             );
           })}
         </div>

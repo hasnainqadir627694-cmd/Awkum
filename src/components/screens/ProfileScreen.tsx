@@ -1,3 +1,4 @@
+import { StudentHeading } from '../common/StudentHeading';
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   User,
@@ -191,7 +192,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
 
   // Sub-renderers for clean zero-regression responsive structure
   const renderStudentCard = () => (
-    <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 shadow-xs flex flex-col items-center text-center">
+    <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-5 shadow-xs flex flex-col items-center text-center">
       <div className="relative mb-3 group">
         <button
           type="button"
@@ -226,7 +227,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
         {student.name}
       </h3>
       <p className="text-xs font-semibold text-[#806A56] mt-0.5">
-        {student.program} · {student.session.split('–')[1] || '2026'}
+        {[student.program, student.session].filter(Boolean).join(' · ')}
       </p>
       <div className="flex flex-wrap items-center justify-center gap-2 mt-2">
         <span className="px-3 py-1 bg-[#EFE3D3] text-[#493222] text-xs font-bold rounded-full">
@@ -275,7 +276,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   );
 
   const renderEnrollmentCard = () => (
-    <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-4 sm:p-5 shadow-xs space-y-2.5">
+    <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-4 sm:p-5 shadow-xs space-y-2.5">
       <h4 className="text-xs font-bold text-[#806A56] uppercase tracking-wider mb-2">
         Enrollment Record
       </h4>
@@ -326,7 +327,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   );
 
   const renderSettingsCard = () => (
-    <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-2 sm:p-3 shadow-xs space-y-1">
+    <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-2 sm:p-3 shadow-xs space-y-1">
       <button
         onClick={() => setActiveModal('edit')}
         className="w-full flex items-center justify-between p-3 rounded-xl hover:bg-white text-xs font-semibold text-[#38271C] transition-colors cursor-pointer"
@@ -432,17 +433,10 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   return (
     <>
       {/* Mobile Layout (< 768px) */}
-      <div className="space-y-4 pb-20 md:hidden">
+      <div className="space-y-4 md:hidden">
         {/* Screen Title */}
-        <div className="flex items-center justify-between pt-1">
-          <div>
-            <h2 className="text-xl font-bold tracking-tight text-[#38271C]">
-              Profile &amp; Settings
-            </h2>
-            <p className="text-xs font-medium text-[#806A56] mt-0.5">
-              Student identity &amp; portal preferences
-            </p>
-          </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <StudentHeading page="Profile" title="Profile &amp; Settings" />
         </div>
 
         {renderStudentCard()}
@@ -453,14 +447,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       {/* Desktop Layout (>= 768px) - Balanced 2-column layout */}
       <div className="hidden md:block space-y-6 pb-8">
         <div className="flex items-center justify-between pb-1">
-          <div>
-            <h2 className="text-2xl font-bold tracking-tight text-[#38271C]">
-              Profile &amp; Settings
-            </h2>
-            <p className="text-xs font-medium text-[#806A56] mt-0.5">
-              Student identity, academic credentials &amp; operational preferences
-            </p>
-          </div>
+          <StudentHeading page="Profile" title="Profile &amp; Settings" />
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -477,7 +464,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       {/* MODAL 1: EDIT PROFILE */}
       {activeModal === 'edit' && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 max-w-sm w-full shadow-2xl animate-in zoom-in-95">
+          <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-5 max-w-sm w-full shadow-2xl animate-in zoom-in-95">
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-bold text-sm text-[#38271C]">
                 Edit Contact Details
@@ -561,7 +548,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       {/* MODAL 2: CHANGE PASSWORD */}
       {activeModal === 'password' && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 max-w-sm w-full shadow-2xl animate-in zoom-in-95">
+          <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-5 max-w-sm w-full shadow-2xl animate-in zoom-in-95">
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-bold text-sm text-[#38271C]">
                 Change Password
@@ -656,7 +643,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       {/* MODAL 3: NOTIFICATION & PWA APP SETTINGS */}
       {activeModal === 'notifications' && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 max-w-lg w-full max-h-[90vh] overflow-y-auto shadow-2xl">
+          <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-5 max-w-lg w-full max-h-[90vh] overflow-y-auto shadow-2xl">
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-bold text-sm text-[#38271C]">
                 App Install &amp; Notification Settings
@@ -708,7 +695,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       {/* MODAL 4: HELP & SUPPORT */}
       {activeModal === 'help' && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 max-w-sm w-full shadow-2xl animate-in zoom-in-95">
+          <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-5 max-w-sm w-full shadow-2xl animate-in zoom-in-95">
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-bold text-sm text-[#38271C]">
                 Department Help &amp; Desk
@@ -775,7 +762,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       {/* MODAL 5: FIREBASE HEALTH DIAGNOSTIC */}
       {activeModal === 'firebase' && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 max-w-md w-full shadow-2xl animate-in zoom-in-95 max-h-[90vh] overflow-y-auto">
+          <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-5 max-w-md w-full shadow-2xl animate-in zoom-in-95 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-3">
               <div className="flex items-center gap-2">
                 <div className="p-2 bg-[#F8F0E5] rounded-xl text-[#493222]">
@@ -905,7 +892,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       {/* MODAL 6: OFFLINE NOTES & STORAGE */}
       {activeModal === 'offline-storage' && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-5 max-w-md w-full max-h-[90vh] overflow-y-auto shadow-2xl space-y-4">
+          <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-5 max-w-md w-full max-h-[90vh] overflow-y-auto shadow-2xl space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <div className="p-2 bg-[#F8F0E5] rounded-xl text-[#493222] border border-[#E6D8C7]">

@@ -717,13 +717,15 @@ function test(name: string, run: () => Promise<void>) {
 test('Test A: Aggregates all today classes across active assignments sorted by start time, isolated from other teachers', async () => {
   const nowMs = karachiIsoMs(TEST_DATE, '08:15');
   await withServer({ nowMs: () => nowMs }, async ({ call }) => {
-    const res = await call('GET', '/api/class-cancellations/teacher/today', {
+    const res = await call('GET', '/api/class-cancellations/teacher/today?week=1', {
       uid: 'teacher_1',
       email: 'dr.ahmad@awkum.edu.pk',
     });
 
     assert.equal(res.status, 200);
     assert.equal(res.json.success, true);
+    assert.equal(res.json.week.length, 7);
+    assert.equal(res.json.week[0].classes.length, 3);
     assert.equal(res.json.classes.length, 3);
     assert.deepEqual(
       res.json.classes.map((c: any) => `${c.startTime}:${c.subjectCode}:${c.assignedClass}`),
@@ -1412,7 +1414,7 @@ test('Static Verification: firestore.rules enforces least-privilege exception/ou
     'utf8'
   );
   assert.ok(teacherLayoutText.includes("id: 'today-classes'"));
-  assert.ok(teacherLayoutText.includes("label: \"Today's Classes\""));
+  assert.ok(teacherLayoutText.includes("label: \"My Schedule\""));
   assert.ok(teacherLayoutText.includes('TeacherTodaysClassesView'));
 
   // Verify deterministic exception ID matches scheduleOverrides convention

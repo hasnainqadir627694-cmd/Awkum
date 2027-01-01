@@ -420,7 +420,7 @@ test('public/sw.js serves cached HTML instantly via SWR and pre-warms updated as
   const swPath = path.resolve(process.cwd(), 'public/sw.js');
   const swSource = fs.readFileSync(swPath, 'utf8');
 
-  assert.match(swSource, /const CACHE_NAME = 'awkum-classhub-cache-v10';/);
+  assert.match(swSource, /const CACHE_NAME = 'awkum-classhub-cache-v11';/);
   assert.match(swSource, /const NOTES_CACHE_NAME = 'awkum-classhub-notes-v1';/);
   assert.match(swSource, /const OFFLINE_DB_VERSION = 2;/);
   assert.match(swSource, /const STORE_PENDING_ASSIGNMENTS = 'pendingAssignments';/);

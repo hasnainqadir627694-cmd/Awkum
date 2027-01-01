@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from '../lib/apiFetch';
 import React, {
   createContext,
   useCallback,

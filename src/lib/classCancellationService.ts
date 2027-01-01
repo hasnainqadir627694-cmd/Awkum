@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './apiFetch';
 /**
  * Client service for Teacher Class Cancellation, Controlled Restoration,
  * Outbox Notification Retry, and Real-Time Student In-App Notification Sync.
@@ -23,7 +24,13 @@ import type {
   TeacherScheduledClassItem,
 } from './classCancellationPolicy';
 
+export interface TeachingDay {
+  date: string;
+  classes: Array<Pick<TeacherScheduledClassItem, 'subjectId' | 'subjectName' | 'assignedClass' | 'startTime' | 'endTime' | 'room'> & { cancelled: boolean }>;
+}
+
 export interface TeacherTodaysClassesResponse {
+  week?: TeachingDay[];
   success: boolean;
   serverDate: string;
   requestedDate: string;
@@ -169,6 +176,7 @@ export async function fetchTeacherTodaysClasses(params?: {
   refresh?: boolean;
 }): Promise<TeacherTodaysClassesResponse> {
   const search = new URLSearchParams();
+  search.set('week', '1');
   if (params?.date) search.set('date', params.date);
   if (params?.teacherUid) search.set('teacherUid', params.teacherUid);
   if (params?.refresh) search.set('refresh', '1');
@@ -536,3 +544,6 @@ export function subscribeToTeacherClassExceptions(
     }
   );
 }
+
+export type TeacherSlot = { subjectName: string; sectionLabel: string; startTime: string; room?: string };
+export const fetchTeacherSlots = () => requestJson<{ slots: TeacherSlot[] }>('/api/class-cancellations/teacher/today?next=1');

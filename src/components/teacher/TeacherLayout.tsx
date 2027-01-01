@@ -1,3 +1,4 @@
+import { ThemeToggle } from '../common/ThemeToggle';
 import React, { lazy, startTransition, Suspense, useState, useEffect, useRef } from 'react';
 import {
   LayoutDashboard,
@@ -55,6 +56,7 @@ import {
   AttendanceSession,
   refreshTeacherClassRosterCache,
   subscribeToClassAttendance,
+  getRollingAttendanceCutoffDateStr,
   subscribeToRealClassStudents,
 } from '../../lib/attendanceService';
 import { formatSectionDisplayLabel } from '../../lib/academicStructurePolicy';
@@ -167,6 +169,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
   ]);
   const [activeTab, setActiveTab] = useState<TeacherTabType>(() => {
     if (currentUser.teacherStatus === 'revoked') return 'dashboard';
+    if (window.location.pathname === '/teacher/today-classes') return 'today-classes';
     const cachedTab = readPortalNavState(currentUser.uid || currentUser.id)?.teacherTab;
     return cachedTab && VALID_TEACHER_TABS.has(cachedTab as TeacherTabType)
       ? (cachedTab as TeacherTabType)
@@ -213,6 +216,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
   const [roster, setRoster] = useState<ClassStudentItem[]>(
     () => initialTeacherCache?.roster ?? []
   );
+  const [historyRequested, setHistoryRequested] = useState(false);
   const [sectionAttendanceSessions, setSectionAttendanceSessions] = useState<AttendanceSession[]>(
     () => initialTeacherCache?.sectionAttendanceSessions ?? []
   );
@@ -450,6 +454,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
           {
             sectionId: targetSectionId || undefined,
             liveWindowDays: 2,
+            recentOnly: !historyRequested,
             pauseOnHidden: true,
             gracePeriodMs: 90_000,
           }
@@ -462,6 +467,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
       unsubAttendance();
     };
   }, [
+    historyRequested,
     selectedAssignment?.id,
     selectedAssignment?.sectionId,
     selectedAssignment?.classId,
@@ -520,7 +526,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
     selectedAssignment?.assignedClass,
   ]);
 
-  // 7. Scheduled PKT teacher summaries (7:30 AM PKT) & first-class T-30m reminders are dispatched
+  // 7. Scheduled PKT teacher summaries (7:00 AM PKT) & per-class T-30m reminders are dispatched
   // exclusively by the server-side external cron-job.org scheduler (`POST /api/notifications/scheduler/tick`).
   // Browser-side polling is intentionally disabled so scheduled alerts work when all tabs are closed.
 
@@ -654,6 +660,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
+                <ThemeToggle />
                 {activeTab === 'profile' || activeTab === 'about-developer' ? (
                   <button
                     type="button"
@@ -888,7 +895,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
     activeTab === 'dashboard'
       ? 'Dashboard'
       : activeTab === 'today-classes'
-        ? "Today's Classes"
+        ? "My Schedule"
         : activeTab === 'students'
           ? 'Students Roster'
           : activeTab === 'documents'
@@ -982,7 +989,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
                 {(
                   [
                     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-                    { id: 'today-classes', label: "Today's Classes", icon: CalendarDays },
+                    { id: 'today-classes', label: "My Schedule", icon: CalendarDays },
                     { id: 'students', label: 'Students Roster', icon: Users },
                     { id: 'documents', label: 'Documents Library', icon: FileText },
                     { id: 'assignments', label: 'Tasks & Grading', icon: ClipboardList },
@@ -1121,6 +1128,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
 
             {/* Right: Teacher Profile Avatar & Sign Out */}
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+<ThemeToggle />
 
               <button
                 type="button"
@@ -1235,6 +1243,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
             </div>
 
             <div className="flex items-center gap-2.5 shrink-0">
+              <span className="hidden md:block"><ThemeToggle /></span>
               {activeAssignments.length > 1 && (
                 <>
                   <button
@@ -1370,6 +1379,9 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
           <div className="w-full max-w-7xl mx-auto">
           {activeTab === 'dashboard' && (
             <TeacherDashboardView
+              onAttendanceDateChange={(date) => {
+                if (date && date < getRollingAttendanceCutoffDateStr(2)) setHistoryRequested(true);
+              }}
               teacher={currentUser}
               assignedSubjectsList={activeSubjects}
               activeAssignments={activeAssignments}
@@ -1412,6 +1424,14 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
               {activeTab === 'today-classes' && (
                 <TeacherTodaysClassesView
                   currentUser={effectiveTeacherUser}
+                  onAttendance={(subjectId, label) => {
+                    const assignment = activeAssignments.find(a => a.subjectId === subjectId && a.assignedClass === label);
+                    if (!assignment) return false;
+                    switchSubject(assignment.id);
+                    navigateTo('dashboard');
+                    setTimeout(() => document.getElementById('teacher-attendance')?.scrollIntoView(), 150);
+                    return true;
+                  }}
                   onBackToDashboard={() => navigateTo('dashboard')}
                 />
               )}

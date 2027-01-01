@@ -656,16 +656,16 @@ async function withUnifiedServer(
   }
 }
 
-test('PKT Schedule Window Evaluator: skips zero-class sections, sends 7:30 AM summary and 30m first-class-only reminder, and promotes slot 2 if slot 1 cancelled', () => {
+test('PKT Schedule Window Evaluator: skips zero-class sections, sends 7:00 AM summary and 30m first-class-only reminder, and promotes slot 2 if slot 1 cancelled', () => {
   const seed = buildUnifiedSeed();
   const schedA = seed.schedules.schedule_bsse___section_a as unknown as RecurringSchedule;
   const schedB = seed.schedules.schedule_bsse___section_b as unknown as RecurringSchedule;
 
-  // Section A has NO Monday classes -> 0 notifications even at 07:30 PKT
+  // Section A has NO Monday classes -> 0 notifications even at 07:00 PKT
   const evalA = evaluateSectionScheduleAlertWindows({
     schedule: schedA,
     overrides: [],
-    nowMs: karachiIsoMs(MONDAY_DATE, '07:30'),
+    nowMs: karachiIsoMs(MONDAY_DATE, '07:00'),
   });
   assert.equal(evalA.hasClassesToday, false);
   assert.equal(evalA.morningWindowActive, false);
@@ -673,20 +673,20 @@ test('PKT Schedule Window Evaluator: skips zero-class sections, sends 7:30 AM su
   assert.equal(evalA.morningPayload, null);
   assert.equal(evalA.pre30Payload, null);
 
-  // Before 07:30 PKT -> morning window not active yet
+  // Before 07:00 PKT -> morning window not active yet
   const evalBBefore = evaluateSectionScheduleAlertWindows({
     schedule: schedB,
     overrides: [],
-    nowMs: karachiIsoMs(MONDAY_DATE, '07:29'),
+    nowMs: karachiIsoMs(MONDAY_DATE, '06:59'),
   });
   assert.equal(evalBBefore.hasClassesToday, true);
   assert.equal(evalBBefore.morningWindowActive, false);
 
-  // At 07:30 PKT -> morning summary active, pre-30m not active yet
+  // At 07:00 PKT -> morning summary active, pre-30m not active yet
   const evalBMorning = evaluateSectionScheduleAlertWindows({
     schedule: schedB,
     overrides: [],
-    nowMs: karachiIsoMs(MONDAY_DATE, '07:30'),
+    nowMs: karachiIsoMs(MONDAY_DATE, '07:00'),
   });
   assert.equal(evalBMorning.hasClassesToday, true);
   assert.equal(evalBMorning.activeCount, 2);

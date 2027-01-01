@@ -1,3 +1,4 @@
+import { accountDirectoryRouter } from './src/server/accountDirectory';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,7 +20,14 @@ import {
   normalizeEmailKey,
 } from './src/lib/profileImagePolicy';
 import { AdminUser, ProfileImageMetadata } from './src/data/adminData';
-import { FIREBASE_CONFIG } from './src/lib/firebaseConfig';
+import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
+import {
+  type FirebaseAdminRuntimeConfig,
+  parseFirebaseServiceAccountFromEnv,
+  resolveFirebaseAdminRuntimeConfig,
+  shouldStartLocalBackgroundTicker,
+} from './src/server/firebaseAdminConfig';
+export * from './src/server/firebaseAdminConfig';
 import { isMasterAdminEmailPolicy } from './src/lib/systemResetPolicy';
 import {
   SystemResetDbAdapter,
@@ -69,11 +77,6 @@ import {
 } from './src/server/masterAdminAuth';
 import { createAcademicCalendarRouter } from './src/server/academicCalendarHandler';
 import {
-  BrandingDocumentRecord,
-  createPwaBrandingController,
-  injectBrandingIntoHtml,
-} from './src/server/pwaBrandingHandler';
-import {
   DEVELOPER_PROFILE_COLLECTION,
   DEVELOPER_PROFILE_DOC_ID,
   parsePublicTeamProjection,
@@ -90,247 +93,6 @@ dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-export interface ParsedFirebaseServiceAccount {
-  projectId?: string;
-  clientEmail: string;
-  privateKey: string;
-}
-
-export type FirebaseServiceAccountEnvParseResult =
-  | { configured: false }
-  | { configured: true; ok: true; serviceAccount: ParsedFirebaseServiceAccount }
-  | { configured: true; ok: false; error: string };
-
-function isPlaceholderServiceAccountValue(val: string): boolean {
-  const trimmed = String(val || '').trim();
-  if (!trimmed) return true;
-  const upper = trimmed.toUpperCase();
-  return (
-    upper.startsWith('REPLACE_WITH') ||
-    upper.startsWith('YOUR_') ||
-    upper.startsWith('MY_') ||
-    upper === 'PLACEHOLDER' ||
-    upper === 'CHANGEME'
-  );
-}
-
-/**
- * Safely parses optional server-side Firebase Admin service account credentials from environment
- * variables (supports raw JSON or base64-encoded JSON in FIREBASE_SERVICE_ACCOUNT_JSON, or
- * FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY). Never returns or logs raw secret values on error.
- */
-export function parseFirebaseServiceAccountFromEnv(
-  env: NodeJS.ProcessEnv = process.env
-): FirebaseServiceAccountEnvParseResult {
-  const rawJson = String(env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
-  if (rawJson && !isPlaceholderServiceAccountValue(rawJson)) {
-    let candidateJson = rawJson;
-    if (!candidateJson.startsWith('{')) {
-      try {
-        const decoded = Buffer.from(candidateJson, 'base64').toString('utf8').trim();
-        if (decoded.startsWith('{')) {
-          candidateJson = decoded;
-        }
-      } catch {
-        // Fall through to JSON.parse validation error below
-      }
-    }
-
-    try {
-      const parsed = JSON.parse(candidateJson) as Record<string, unknown>;
-      const clientEmail = String(parsed?.client_email || parsed?.clientEmail || '').trim();
-      const rawKey = String(parsed?.private_key || parsed?.privateKey || '').trim();
-      const privateKey = rawKey.replace(/\\n/g, '\n');
-      const projectId = String(parsed?.project_id || parsed?.projectId || '').trim() || undefined;
-
-      if (
-        !clientEmail ||
-        !clientEmail.includes('@') ||
-        !privateKey.includes('BEGIN') ||
-        !privateKey.includes('PRIVATE KEY')
-      ) {
-        return {
-          configured: true,
-          ok: false,
-          error:
-            'FIREBASE_SERVICE_ACCOUNT_JSON is missing a valid client_email or private_key field.',
-        };
-      }
-
-      return {
-        configured: true,
-        ok: true,
-        serviceAccount: { projectId, clientEmail, privateKey },
-      };
-    } catch {
-      return {
-        configured: true,
-        ok: false,
-        error: 'FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON or base64-encoded JSON.',
-      };
-    }
-  }
-
-  const clientEmail = String(env.FIREBASE_CLIENT_EMAIL || '').trim();
-  const rawPrivateKey = String(env.FIREBASE_PRIVATE_KEY || '').trim();
-  const hasEmail = Boolean(clientEmail) && !isPlaceholderServiceAccountValue(clientEmail);
-  const hasKey = Boolean(rawPrivateKey) && !isPlaceholderServiceAccountValue(rawPrivateKey);
-  if (hasEmail || hasKey) {
-    const privateKey = rawPrivateKey.replace(/\\n/g, '\n');
-    if (
-      !hasEmail ||
-      !hasKey ||
-      !clientEmail.includes('@') ||
-      !privateKey.includes('BEGIN') ||
-      !privateKey.includes('PRIVATE KEY')
-    ) {
-      return {
-        configured: true,
-        ok: false,
-        error: 'Both valid FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY are required together.',
-      };
-    }
-    return {
-      configured: true,
-      ok: true,
-      serviceAccount: {
-        projectId: String(env.FIREBASE_PROJECT_ID || '').trim() || undefined,
-        clientEmail,
-        privateKey,
-      },
-    };
-  }
-
-  return { configured: false };
-}
-
-export interface FirebaseAdminRuntimeConfig {
-  projectId: string;
-  isCloudRun: boolean;
-  isProduction: boolean;
-  useAdminFirestore: boolean;
-  credentialSource:
-    | 'service_account_env'
-    | 'cloud_run_adc'
-    | 'service_account_file'
-    | 'adc_opt_in'
-    | 'rest_fallback';
-  serviceAccountConfigError?: string | null;
-}
-
-export function isCloudRunEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
-  return Boolean(
-    String(env.K_SERVICE || '').trim() ||
-      String(env.K_REVISION || '').trim() ||
-      String(env.CLOUD_RUN_JOB || '').trim() ||
-      String(env.CLOUD_RUN_EXECUTION || '').trim()
-  );
-}
-
-export function isProductionEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
-  const nodeEnv = String(env.NODE_ENV || '').trim().toLowerCase();
-  if (nodeEnv === 'production') return true;
-  if (nodeEnv === 'development' || nodeEnv === 'test') return false;
-  return isCloudRunEnvironment(env);
-}
-
-export function resolveFirebaseAdminRuntimeConfig(
-  env: NodeJS.ProcessEnv = process.env
-): FirebaseAdminRuntimeConfig {
-  const inlineServiceAccount = parseFirebaseServiceAccountFromEnv(env);
-  const serviceAccountProjectId =
-    inlineServiceAccount.configured && inlineServiceAccount.ok
-      ? inlineServiceAccount.serviceAccount.projectId
-      : undefined;
-  const projectId =
-    String(
-      env.FIREBASE_PROJECT_ID ||
-        serviceAccountProjectId ||
-        env.VITE_FIREBASE_PROJECT_ID ||
-        FIREBASE_CONFIG.projectId ||
-        env.GOOGLE_CLOUD_PROJECT ||
-        env.GCLOUD_PROJECT ||
-        'awku-mardan'
-    ).trim() || 'awku-mardan';
-  const isCloudRun = isCloudRunEnvironment(env);
-  const isProduction = isProductionEnvironment(env);
-  const hasServiceAccountFile = Boolean(String(env.GOOGLE_APPLICATION_CREDENTIALS || '').trim());
-  const explicitAdcOptIn = String(env.FIREBASE_USE_ADC || '').trim().toLowerCase() === 'true';
-
-  if (inlineServiceAccount.configured) {
-    if (inlineServiceAccount.ok) {
-      return {
-        projectId,
-        isCloudRun,
-        isProduction,
-        useAdminFirestore: true,
-        credentialSource: 'service_account_env',
-        serviceAccountConfigError: null,
-      };
-    }
-    return {
-      projectId,
-      isCloudRun,
-      isProduction,
-      useAdminFirestore: true,
-      credentialSource: 'service_account_env',
-      serviceAccountConfigError: inlineServiceAccount.error,
-    };
-  }
-
-  // Production Cloud Run uses Application Default Credentials automatically without a JSON key file.
-  // AI Studio preview sandboxes also set K_SERVICE alongside NODE_ENV=development, where the sandbox
-  // metadata service account does not belong to the user's Firebase project; keep REST fallback there
-  // unless GOOGLE_APPLICATION_CREDENTIALS, FIREBASE_SERVICE_ACCOUNT_JSON, or FIREBASE_USE_ADC=true is provided.
-  if (isCloudRun && isProduction) {
-    return {
-      projectId,
-      isCloudRun,
-      isProduction,
-      useAdminFirestore: true,
-      credentialSource: hasServiceAccountFile ? 'service_account_file' : 'cloud_run_adc',
-    };
-  }
-  if (hasServiceAccountFile) {
-    return {
-      projectId,
-      isCloudRun,
-      isProduction,
-      useAdminFirestore: true,
-      credentialSource: 'service_account_file',
-    };
-  }
-  if (explicitAdcOptIn) {
-    return {
-      projectId,
-      isCloudRun,
-      isProduction,
-      useAdminFirestore: true,
-      credentialSource: 'adc_opt_in',
-    };
-  }
-  return {
-    projectId,
-    isCloudRun,
-    isProduction,
-    useAdminFirestore: false,
-    credentialSource: 'rest_fallback',
-  };
-}
-
-/**
- * In-memory 60s background ticker is strictly disabled on Cloud Run and in production
- * so external cron-job.org remains the single scheduling authority across instances.
- */
-export function shouldStartLocalBackgroundTicker(
-  env: NodeJS.ProcessEnv = process.env,
-  skipBackgroundScheduler?: boolean
-): boolean {
-  if (skipBackgroundScheduler) return false;
-  if (isCloudRunEnvironment(env) || isProductionEnvironment(env)) return false;
-  return Boolean(String(env.GOOGLE_APPLICATION_CREDENTIALS || '').trim());
-}
 
 const adminRuntimeConfig = resolveFirebaseAdminRuntimeConfig(process.env);
 const PROJECT_ID = adminRuntimeConfig.projectId;
@@ -2233,6 +1995,8 @@ function createTeacherInvitationDbAdapter(adapterOptions: ServerDbAdapterOptions
 
 export interface ServerAppOptions {
   skipVite?: boolean;
+  adminRecordReaderOverride?: (uid: string, token: string) => Promise<Record<string, any> | null>;
+  devHttpServer?: HttpServer;
   verifyCallerOverride?: (req: Request) => Promise<VerifiedCaller | null>;
   fetchUserOverride?: (
     uid: string,
@@ -2286,8 +2050,6 @@ export interface ServerAppOptions {
   notificationOnLog?: (entry: Record<string, any>) => void;
   pushSendOverride?: PushSendFn;
   skipBackgroundScheduler?: boolean;
-  brandingDocReaderOverride?: () => Promise<BrandingDocumentRecord | null>;
-  brandingIconFetchOverride?: typeof fetch;
   adminFirestoreHealthCheckOverride?: () => Promise<Record<string, any> | null>;
   adminFirestoreHealthTimeoutMs?: number;
   adminDbOverride?: FirebaseAdminFirestore | null;
@@ -2317,6 +2079,24 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     }
     next();
   });
+
+  // Render serves the authenticated API to the two production Firebase origins.
+  app.use('/api', (req, res, next) => {
+    const origin = req.get('Origin');
+    res.vary('Origin');
+    if (origin === 'https://awku-mardan.web.app' || origin === 'https://awku-mardan.firebaseapp.com') {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      if (req.method === 'OPTIONS') {
+        res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Cache-Control, Pragma');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Max-Age', '600');
+        res.sendStatus(204);
+        return;
+      }
+    }
+    next();
+  });
+  app.get('/api/ready', (_req, res) => { res.json({ ready: true }); });
 
   // Lightweight sliding-window rate limiter for upload, invitation verify, and push broadcast routes
   const createRateLimiter = (windowMs: number, maxRequests: number) => {
@@ -2449,64 +2229,17 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     },
   });
 
-  const getMasterAdminAuthDoc = async (
-    collectionName: string,
-    docId: string,
-    idToken: string
-  ): Promise<Record<string, any> | null> => {
-    if (collectionName === 'users') {
-      return (await loadUser(docId, undefined, idToken)) as Record<string, any> | null;
-    }
-    try {
-      const authDb = options.teacherInvitationDbOverride || callerFallbackDbAdapter;
-      const doc = await authDb.getDoc(collectionName, docId, idToken);
-      if (doc) return doc;
-    } catch {}
-    if (collectionName === 'admins') {
-      const u = await loadUser(docId, undefined, idToken).catch(() => null);
-      if ((u && String(u.role || '').toLowerCase() === 'master_admin') || docId.includes('master_admin') || isMasterAdminEmailPolicy(u?.email)) {
-        return { uid: docId, email: u?.email || 'hasnainbuilds724656@gmail.com', role: 'master_admin', status: u?.status || 'active' };
+  // Route both readers through the same identity checks. Never infer grants from a UID or email.
+  const authReader = (db: Pick<PushDbAdapter, 'getDoc'>) =>
+    async (collection: string, id: string, token: string): Promise<Record<string, any> | null> => {
+      if (collection === 'admins' && options.adminRecordReaderOverride) {
+        return options.adminRecordReaderOverride(id, token);
       }
-    }
-    return fetchFirestoreDocument(collectionName, docId, idToken);
-  };
-
-  const getDeveloperTeamAuthDoc = async (
-    collectionName: string,
-    docId: string,
-    idToken: string
-  ): Promise<Record<string, any> | null> => {
-    if (collectionName === 'users') {
-      return (await loadUser(docId, undefined, idToken)) as Record<string, any> | null;
-    }
-    if (options.systemResetDbOverride) {
-      try {
-        const doc = await options.systemResetDbOverride.getDoc(collectionName, docId, idToken);
-        if (doc) return doc;
-      } catch {}
-    } else {
-      try {
-        const doc = await developerTeamDbAdapter.getDoc(collectionName, docId, idToken);
-        if (doc) return doc;
-      } catch {}
-    }
-    if (collectionName === 'admins') {
-      const u = await loadUser(docId, undefined, idToken).catch(() => null);
-      if (
-        (u && String(u.role || '').toLowerCase() === 'master_admin') ||
-        docId.includes('master_admin') ||
-        isMasterAdminEmailPolicy(u?.email)
-      ) {
-        return {
-          uid: docId,
-          email: u?.email || 'hasnainbuilds724656@gmail.com',
-          role: 'master_admin',
-          status: u?.status || 'active',
-        };
-      }
-    }
-    return null;
-  };
+      if (collection === 'users') return loadUser(id, undefined, token);
+      return db.getDoc(collection, id, token);
+    };
+  const getMasterAdminAuthDoc = authReader(options.teacherInvitationDbOverride || callerFallbackDbAdapter);
+  const getDeveloperTeamAuthDoc = authReader(options.systemResetDbOverride || developerTeamDbAdapter);
 
   app.use('/api/teacher-invitations/verify', createRateLimiter(15 * 60 * 1000, 30));
   app.use('/api/push/dispatch', createRateLimiter(60 * 1000, 30));
@@ -3094,7 +2827,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     }
   });
 
-  // 4. Authenticated Coursework / Branding Upload Proxy (for src/lib/cloudinary.ts & brandingService.ts)
+  // 4. Authenticated Coursework / Team Photo Upload Proxy
   const STUDENT_ALLOWED_UPLOAD_FOLDERS = new Set([
     'awkum_classhub/submissions',
     'awkum_classhub/qa_attachments',
@@ -3106,14 +2839,6 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     'awkum_classhub/documents',
     'awkum_classhub/voice_instructions',
   ]);
-  const ADMIN_ONLY_BRANDING_FOLDERS = new Set([
-    'awkum_classhub/branding',
-    'awkum_classhub/branding/logos',
-    'awkum_classhub/branding/pwa_icons',
-    'awkum_classhub/branding/bottom',
-    'awkum_classhub/team_members',
-  ]);
-
   app.post(
     '/api/upload',
     createRateLimiter(15 * 60 * 1000, 60),
@@ -3145,7 +2870,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         return;
       }
 
-      const isBrandingFolder = ADMIN_ONLY_BRANDING_FOLDERS.has(requestedFolder);
+      const isTeamPhoto = requestedFolder === 'awkum_classhub/team_members';
 
       const callerRoles = Array.isArray(callerProfile?.roles)
         ? callerProfile.roles.map((r) => String(r).toLowerCase())
@@ -3168,10 +2893,10 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         ((Boolean(callerProfile?.isGR) || String(callerProfile?.grStatus || '').toLowerCase() === 'active' || callerRoles.includes('gr')) &&
           String(callerProfile?.grStatus || '').toLowerCase() !== 'revoked');
 
-      if (isBrandingFolder) {
+      if (isTeamPhoto) {
         if (!isMasterAdmin) {
           res.status(403).json({
-            error: 'Only active Master Admin can upload institutional branding assets.',
+            error: 'Only active Master Admin can upload team photos.',
             code: 'FORBIDDEN_FOLDER',
           });
           return;
@@ -3195,7 +2920,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
       const validation = validateUploadDataUri({
         fileData: typeof fileData === 'string' ? fileData : '',
         fileName: typeof fileName === 'string' ? fileName : undefined,
-        isBrandingFolder,
+        isBrandingFolder: isTeamPhoto,
       });
       if (validation.ok === false) {
         res.status(validation.statusCode).json({
@@ -3262,14 +2987,6 @@ export async function createServerApp(options: ServerAppOptions = {}) {
       return developerTeamDbAdapter.getDoc(col, docId, caller.idToken).catch(() => null);
     };
 
-    const writeAuthDoc = async (col: string, docId: string, data: Record<string, any>) => {
-      if (options.systemResetDbOverride) {
-        await options.systemResetDbOverride.setDoc(col, docId, data, caller.idToken);
-        return;
-      }
-      await developerTeamDbAdapter.setDoc(col, docId, data, caller.idToken);
-    };
-
     const [realAdminDoc, realUserDoc] = await Promise.all([
       readAuthDoc('admins', caller.uid),
       readAuthDoc('users', caller.uid),
@@ -3288,22 +3005,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
           realUserDoc.revoked === true)
     );
 
-    let currentAdminDoc = realAdminDoc;
-    if (!currentAdminDoc && isMasterAdminEmail && emailVerified && !userProfileRoleConflict) {
-      const provisionedAdminDoc = {
-        uid: caller.uid,
-        email: String(caller.email || 'hasnainbuilds724656@gmail.com').trim(),
-        role: 'master_admin',
-        status: 'active',
-        updatedAt: new Date().toISOString(),
-      };
-      await writeAuthDoc('admins', caller.uid, provisionedAdminDoc).catch(() => {});
-      const reloadedAdminDoc = await readAuthDoc('admins', caller.uid);
-      if (reloadedAdminDoc) {
-        currentAdminDoc = reloadedAdminDoc;
-      }
-    }
-
+    const currentAdminDoc = realAdminDoc;
     const adminStatus = String(currentAdminDoc?.status || '').toLowerCase();
     const adminRole = String(currentAdminDoc?.role || '').toLowerCase();
     const hasActiveAdminDoc = Boolean(
@@ -3313,12 +3015,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         adminStatus === 'active' &&
         adminRole === 'master_admin'
     );
-    // firestore.rules isVerifiedActiveMasterAdmin() explicitly authorizes verified Master Admin email
-    // when admins/{uid} does not yet exist and users/{uid} has no role conflict.
-    // Never override if currentAdminDoc exists and is revoked/inactive/wrong-role.
-    const adminRecordPresent =
-      hasActiveAdminDoc ||
-      (!currentAdminDoc && isMasterAdminEmail && emailVerified && !userProfileRoleConflict);
+    const adminRecordPresent = hasActiveAdminDoc;
 
     const usingAdminSdk =
       Boolean(effectiveAdminDb) &&
@@ -3327,7 +3024,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
       !developerTeamFallbackActive;
     const firestoreMode = usingAdminSdk ? 'admin_sdk' : 'rest_fallback';
     const canPersist =
-      usingAdminSdk || (emailVerified && adminRecordPresent && !userProfileRoleConflict);
+      isMasterAdminEmail && emailVerified && adminRecordPresent && !userProfileRoleConflict;
 
     let blockingCode: string | null = null;
     let blockingReason: string | null = null;
@@ -3341,7 +3038,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         blockingReason = `Firestore document users/${caller.uid} currently has role "${userRole || 'unknown'}" (status "${userStatus}"), which blocks Master Admin writes in firestore.rules.`;
       } else if (!adminRecordPresent) {
         blockingCode = 'FIRESTORE_ADMIN_RECORD_REQUIRED';
-        blockingReason = `Authoritative Firestore record admins/${caller.uid} (role: "master_admin", status: "active") is missing or inactive in project ${PROJECT_ID} while the server is running in caller REST fallback mode.`;
+        blockingReason = `Authoritative Firestore record admins/${caller.uid} (role: "master_admin", status: "active") is missing or inactive in project ${PROJECT_ID}.`;
       }
     }
 
@@ -3360,6 +3057,7 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     };
   };
 
+  app.use('/api/admin', accountDirectoryRouter(adminAuth, authenticate, getMasterAdminAuthDoc));
   app.get('/api/admin/developer-profile/status', async (req: Request, res: Response) => {
     const caller = await authenticate(req);
     if (!caller) {
@@ -3370,6 +3068,8 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     const masterAdminVerdict = await evaluateMasterAdminAuthorization({
       caller,
       getDoc: getDeveloperTeamAuthDoc,
+      // The designated verified account can inspect readiness without granting itself rights.
+      options: { requireAdminRecord: false },
     });
 
     if (!masterAdminVerdict.allowed) {
@@ -3758,92 +3458,16 @@ export async function createServerApp(options: ServerAppOptions = {}) {
     scheduleNotificationController.startBackgroundTicker(60_000);
   }
 
-  // 14. Dynamic PWA Web App Manifest, Safe-Zone Branding Icons & Master Admin Cache Refresh
-  const pwaStaticAssetDir =
-    process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(__dirname, 'dist'))
-      ? path.resolve(__dirname, 'dist')
-      : path.resolve(__dirname, 'public');
-
-  const defaultReadBrandingDoc = async (): Promise<BrandingDocumentRecord | null> => {
-    if (effectiveAdminDb) {
-      const startedMs = Date.now();
-      try {
-        const snap = await withAdminFirestoreTimeout(
-          effectiveAdminDb.collection('config').doc('branding').get(),
-          8000,
-          'getDoc'
-        );
-        recordAdminFirestoreSuccess('read');
-        if (snap.exists) {
-          return (snap.data() || null) as BrandingDocumentRecord | null;
-        }
-        return null;
-      } catch (err) {
-        recordAdminFirestoreError('getDoc', 'config', err, true, {
-          durationMs: Date.now() - startedMs,
-        });
-        // Public config/branding fallback read allowed below
-      }
-    }
-
-    try {
-      const restUrl = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents/config/branding`;
-      const res = await fetch(restUrl, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      });
-      if (!res.ok) return null;
-      const json = await res.json();
-      return decodeFirestoreDoc(json) as BrandingDocumentRecord | null;
-    } catch {
-      return null;
-    }
-  };
-
-  const pwaBrandingController = createPwaBrandingController({
-    authenticate,
-    isMasterAdmin: async (caller) => {
-      const verdict = await evaluateMasterAdminAuthorization({
-        caller,
-        getDoc: getMasterAdminAuthDoc,
-      });
-      return verdict.allowed;
-    },
-    readBrandingDoc: options.brandingDocReaderOverride || defaultReadBrandingDoc,
-    staticAssetDir: pwaStaticAssetDir,
-    remoteFetch: options.brandingIconFetchOverride,
+  // Older installations may still request the former icon endpoints.
+  const fixedIcons = new Map([
+    ['any-192.png', 'pwa-192x192.png'], ['any-512.png', 'pwa-512x512.png'],
+    ['maskable-512.png', 'pwa-maskable-512x512.png'], ['apple-touch-icon.png', 'apple-touch-icon.png'],
+  ]);
+  app.get('/api/pwa-icons/:icon', (req, res, next) => {
+    const icon = fixedIcons.get(req.params.icon);
+    if (!icon) return next();
+    res.sendFile(path.resolve(__dirname, process.env.NODE_ENV === 'production' ? 'dist' : 'public', icon));
   });
-
-  app.use(pwaBrandingController.router);
-
-  // Real-time Firestore listener so EVERY Cloud Run instance updates its live PWA manifest
-  // and icon buffer cache within milliseconds whenever Master Admin publishes a new icon.
-  if (adminDb && !options.brandingDocReaderOverride && !options.skipVite) {
-    try {
-      adminDb
-        .collection('config')
-        .doc('branding')
-        .onSnapshot(
-          (snap) => {
-            recordAdminFirestoreSuccess('read');
-            pwaBrandingController.updateFromRealtimeDoc(
-              snap.exists ? ((snap.data() || null) as BrandingDocumentRecord | null) : null
-            );
-          },
-          (err) => {
-            const recorded = recordAdminFirestoreError('onSnapshot', 'config', err, false);
-            console.warn(
-              `[PWA Branding] Realtime Firestore listener notice (code=${recorded.firebaseErrorCode}): ${recorded.message}`
-            );
-          }
-        );
-    } catch (err: any) {
-      const recorded = recordAdminFirestoreError('onSnapshot', 'config', err, false);
-      console.warn(
-        `[PWA Branding] Could not attach realtime listener (code=${recorded.firebaseErrorCode}): ${recorded.message}`
-      );
-    }
-  }
 
   // Ensure unmatched /api/* routes return JSON 404 instead of SPA HTML fallback
   app.use('/api', (_req: Request, res: Response) => {
@@ -3872,21 +3496,20 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         }
         res.json({ version: 'fallback', assets: ['/', '/index.html'] });
       });
-      app.use(express.static(distDir, { index: false }));
-      app.get('*', async (_req: Request, res: Response) => {
+      app.use(express.static(distDir, {
+        index: false,
+        setHeaders(res, file) {
+          if (file.endsWith('.html')) res.setHeader('X-Robots-Tag', 'noindex, follow');
+        },
+      }));
+      app.get('*', async (req: Request, res: Response) => {
+        if (req.originalUrl !== '/') res.setHeader('X-Robots-Tag', 'noindex, follow');
         if (!rawIndexHtml) {
           res.sendFile(indexHtmlPath);
           return;
         }
-        try {
-          const doc = await pwaBrandingController.getBrandingDocFresh(false);
-          const html = injectBrandingIntoHtml(rawIndexHtml, doc);
-          res.setHeader('Content-Type', 'text/html; charset=utf-8');
-          res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-          res.status(200).send(html);
-        } catch {
-          res.sendFile(indexHtmlPath);
-        }
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        res.type('html').send(rawIndexHtml);
       });
     } else {
       app.get('/app-precache-manifest.json', (_req: Request, res: Response) => {
@@ -3894,12 +3517,12 @@ export async function createServerApp(options: ServerAppOptions = {}) {
         res.json({ version: 'dev', assets: ['/', '/index.html'] });
       });
       const { createServer: createViteServer } = await import('vite');
+      const liveUpdates = options.devHttpServer && process.env.DISABLE_HMR !== 'true';
       const vite = await createViteServer({
         server: {
           middlewareMode: true,
-          hmr: false,
-          ws: false,
-          allowedHosts: true,
+          hmr: Boolean(liveUpdates),
+          ws: liveUpdates ? { server: options.devHttpServer } : false,
         },
         appType: 'spa',
       });
@@ -3977,9 +3600,11 @@ if (isMainModule) {
     process.exit(1);
   }
   const { port, host } = resolveServerListenOptions(process.argv.slice(2), process.env);
-  createServerApp()
+  const server = createHttpServer();
+  createServerApp({ devHttpServer: server })
     .then((app) => {
-      const server = app.listen(port, host, () => {
+      server.on('request', app);
+      server.listen(port, host, () => {
         console.log(
           `[AWKUM ClassHub] Server listening on http://${host}:${port} (firestore=${adminDb ? 'admin_sdk' : 'rest_fallback'}, source=${adminRuntimeConfig.credentialSource}, ticker=${shouldStartLocalBackgroundTicker(process.env) ? 'local_60s' : 'external_scheduler'})`
         );

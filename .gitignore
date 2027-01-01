@@ -9,5 +9,9 @@ coverage/
 *.pem
 *.key
 *service-account*.json
+*serviceAccount*.json
+*firebase-adminsdk*.json
+*.p12
+*.pfx
 *credentials*.json
 server-*.json

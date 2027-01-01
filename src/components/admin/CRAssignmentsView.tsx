@@ -679,7 +679,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
           <p className="text-xs text-[#806A56]">
             {selectedSection ? (
               <>
-                Strictly scoped to{' '}
+                Section{' '}
                 <span className="font-semibold text-[#38271C]">{selectedSectionBadge}</span>
                 <span className="mx-1.5" aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums font-semibold text-[#38271C]">
@@ -702,7 +702,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
               </>
             ) : (
               <>
-                Assign one Boys Class Representative (CR) and one Girls Representative (GR) for every section
+                Choose a section to assign one CR and one GR
                 <span className="mx-1.5" aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums font-semibold text-[#38271C]">
                   {classes.length}

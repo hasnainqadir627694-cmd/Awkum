@@ -342,7 +342,7 @@ test('Task 4: firestore.rules restricts pushSubscriptions strictly to owner and 
   assert.ok(startIdx !== -1, 'pushSubscriptions match block must exist in firestore.rules');
   const endIdx = rules.indexOf('// 13.', startIdx);
   assert.ok(endIdx > startIdx, 'Expected section boundary after pushSubscriptions block');
-  const block = rules.slice(startIdx, endIdx);
+  const block = rules.slice(startIdx, endIdx).replace(/\r\n/g, '\n');
 
   // Zero cross-user reads by teachers, CRs, or GRs
   assert.equal(block.includes('isActiveTeacher()'), false, 'Teachers must not read other users pushSubscriptions');

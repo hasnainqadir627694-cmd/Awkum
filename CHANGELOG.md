@@ -3,6 +3,17 @@
 All notable changes to the AWKUM ClassHub codebase are documented in this file.  
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+- Required verified admin records for guarded writes and made developer profile diagnostics read-only.
+- Restored local live updates over the application HTTP server and separated portal error recovery and student profile mapping.
+- Removed placeholder student identifiers and enrollment defaults.
+
+- Restored clean npm installs and added a cross-platform test command.
+- Restricted private class and section reads and enforced admin revocation and recovery checks in Firestore rules.
+- Prevented outdated reads from replacing fresh cache entries after a refresh.
+- Deferred document parser downloads and removed unused AI Studio uploads from public assets.
+
 ## [2.54.0] - 2026-12-18
 
 ### Removed & Hardened — Complete Removal of Quiz Module, Readers & Firestore Lockdown

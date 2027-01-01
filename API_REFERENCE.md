@@ -715,7 +715,8 @@ Authoritative server-side router (`src/server/classCancellationHandler.ts`) enab
 
 ### 17.1 Developer Profile Write Readiness Diagnostics
 - **Route**: `GET /api/admin/developer-profile/status`
-- **Authorization**: Strictly active **Master Admin** (`Authorization: Bearer <firebase_id_token>`; returns `401` if unauthenticated, `403` for non-admin or suspended/inactive/revoked accounts).
+- The designated account must present a verified Firebase ID token. Missing credentials return 401. Non-admin, suspended, or revoked accounts receive 403.
+- This read-only check reports `canPersist: false` if the admin record is missing. Only the controlled recovery flow at `POST /api/admin/bootstrap/provision` can provision the first record during an active recovery window.
 - **Behavior**: Returns whether Firestore writes to `appConfig/developerProfile` can succeed in the active runtime (`canPersist`, `firestoreMode`, `projectId`, `uid`, `emailVerified`, `adminRecordPresent`, `userProfileRoleConflict`, `blockingCode`, `blockingReason`).
 
 ### 17.2 Save & Publish Developer Profile Text Metadata

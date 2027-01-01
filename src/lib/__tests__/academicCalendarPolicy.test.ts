@@ -1051,6 +1051,7 @@ test('Case 18: Validation rejects reversed date ranges, invalid scope/class/sect
 test('Case 19: API RBAC — Only Master Admin may write calendar settings/events; CR, Teacher, Student receive 403', async () => {
   const nowMs = new Date('2026-10-10T10:00:00+05:00').getTime();
   const { db } = createInMemoryDb({
+    admins: { 'admin-1': { uid: 'admin-1', role: 'master_admin', status: 'active' } },
     users: {
       'admin-1': { uid: 'admin-1', email: 'hasnainbuilds724656@gmail.com', role: 'master_admin', roles: ['master_admin'], status: 'active' },
       'cr-1': { uid: 'cr-1', email: 'cr@awkum.edu.pk', role: 'student', roles: ['student', 'cr'], isCR: true, crStatus: 'active', status: 'active' },
@@ -1192,6 +1193,7 @@ test('Case 19: API RBAC — Only Master Admin may write calendar settings/events
 test('Case 20: API GET /api/academic/calendar supports filtering and cursor pagination', async () => {
   const nowMs = new Date('2026-10-10T10:00:00+05:00').getTime();
   const { db } = createInMemoryDb({
+    admins: { 'admin-1': { uid: 'admin-1', role: 'master_admin', status: 'active' } },
     users: {
       'admin-1': { uid: 'admin-1', email: 'hasnainbuilds724656@gmail.com', role: 'master_admin', status: 'active' },
     },
@@ -1582,11 +1584,24 @@ test('Case 26: Firestore rules & indexes protect academicCalendarSettings and ac
   assert.match(rulesText, /match \/schedules\/\{scheduleId\}/);
   assert.match(rulesText, /isRepForDoc\(request\.resource\.data\)/);
 
-  // Verify firestore.indexes.json preserves the 4 enabled production composite indexes
+  // Verify firestore.indexes.json preserves notification and attendance indexes
   // and does not require redundant academicCalendar composite indexes (academicCalendar uses
   // unfiltered collection reads + in-memory sorting in both frontend and backend).
   const allIndexes = indexesJson.indexes || [];
-  assert.equal(allIndexes.length, 4);
+  const signatures = allIndexes.map((idx: any) => [
+    idx.collectionGroup,
+    ...idx.fields.map((field: any) => field.fieldPath + '/' + field.order)
+  ].join(' '));
+  assert.deepEqual(signatures.sort(), [
+    ...['classId', 'classid'].flatMap(field => ['ASCENDING', 'DESCENDING'].map(
+      direction => 'attendanceSessions ' + field + '/ASCENDING date/' + direction
+    )),
+    'notificationDailyPlans classKey/ASCENDING dateString/ASCENDING',
+    'notificationDailyPlans dateString/ASCENDING status/ASCENDING',
+    'notificationDailyPlans dateString/ASCENDING status/ASCENDING nextActionAt/ASCENDING',
+    'notificationDailyPlans status/ASCENDING nextActionAt/ASCENDING',
+    'notifications recipientUid/ASCENDING timestamp/DESCENDING',
+  ].sort());
   const calIndexes = allIndexes.filter(
     (idx: any) => idx.collectionGroup === 'academicCalendar'
   );

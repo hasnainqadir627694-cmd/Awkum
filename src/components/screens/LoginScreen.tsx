@@ -1,3 +1,4 @@
+import { ThemeToggle } from '../common/ThemeToggle';
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence, useReducedMotion } from 'motion/react';
 import {
@@ -33,7 +34,6 @@ import {
   signOut,
   updateProfile,
 } from 'firebase/auth';
-import { subscribeToBranding, getCachedBranding, saveCachedBranding, getPublishedBranding } from '../../lib/brandingService';
 import {
   resolveUserRole,
   registerStudentAccount,
@@ -53,7 +53,7 @@ import {
   claimTeacherInvitation,
   normalizeWhatsAppNumber,
 } from '../../lib/teacherInvitationService';
-import { AdminUser, BrandingConfig, StudentGender, UserRole } from '../../data/adminData';
+import { AdminUser, StudentGender, UserRole } from '../../data/adminData';
 import { setSharedCacheUserScope } from '../../lib/firestoreSharedCache';
 
 interface LoginScreenProps {
@@ -145,28 +145,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [showForgotModal, setShowForgotModal] = useState(false);
   const [forgotEmail, setForgotEmail] = useState('');
   const [forgotSent, setForgotSent] = useState(false);
-
-  // Synchronous initialization from local storage cache prevents default branding flash on initial mount
-  const [branding, setBranding] = useState<BrandingConfig>(() => getCachedBranding());
-
-  // Subscribe to live branding updates and available classes in real time
-  useEffect(() => {
-    getPublishedBranding().then((cfg) => {
-      if (cfg) {
-        setBranding(cfg);
-        saveCachedBranding(cfg);
-      }
-    });
-
-    const unsubscribeBranding = subscribeToBranding((cfg) => {
-      setBranding(cfg);
-      saveCachedBranding(cfg);
-    });
-
-    return () => {
-      unsubscribeBranding();
-    };
-  }, []);
 
   // Dynamically load Active + Registration-Open Academic Classes whenever Student Registration opens
   useEffect(() => {
@@ -969,21 +947,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   return (
     <div
       className="min-h-screen bg-[#FBF6EE] text-[#332014] flex flex-col justify-between selection:bg-[#462D1D] selection:text-[#FFF9F2] relative overflow-x-hidden"
-      style={
-        branding.bgImageEnabled && branding.bgImageUrl
-          ? {
-              backgroundImage: `url(${branding.bgImageUrl})`,
-              backgroundSize: `${branding.bgImageScale || 100}%`,
-              backgroundPosition: 'center',
-              backgroundRepeat: 'no-repeat',
-            }
-          : undefined
-      }
     >
-      {/* Optional Background Tint when custom bg image is enabled */}
-      {branding.bgImageEnabled && branding.bgImageUrl && (
-        <div className="absolute inset-0 bg-[#FBF6EE]/75 pointer-events-none z-0" />
-      )}
+      <div className="absolute right-4 top-4 z-30"><ThemeToggle /></div>
 
       {/* UPPER CONTENT: BRANDING HEADER + FORM */}
       <div className="w-full max-w-[430px] mx-auto px-4 pt-10 sm:pt-12 pb-4 flex-1 flex flex-col items-center z-20">
@@ -992,7 +957,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         <div className="flex flex-col items-center text-center">
           {/* AWKUM Official Crest */}
           <div className="mb-2.5 flex items-center justify-center">
-            <AwkumEmblem size={86} overrideLogoUrl={branding.logoUrl} className="drop-shadow-xs" />
+            <AwkumEmblem size={86} className="drop-shadow-xs" />
           </div>
 
           {/* "AWKUM" Serif Heading */}
@@ -1828,7 +1793,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       </div>
 
       {/* 6. BOTTOM CAMPUS BUILDING & FLUID OVERLAPPING WAVES (Exact match to reference mockup) */}
-      {branding.bottomImageEnabled && (branding.bottomImageUrl || '/images/awkum-campus-building.jpg') && (
         <div className="w-full relative mt-auto overflow-hidden pointer-events-none select-none z-10 flex flex-col justify-end">
           
           {/* Building image container without waves */}
@@ -1837,23 +1801,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             <div className="absolute inset-x-0 top-0 h-10 sm:h-14 bg-linear-to-b from-[#FBF6EE] to-transparent z-10 pointer-events-none" />
 
             <img
-              src={branding.bottomImageUrl || '/images/awkum-campus-building.jpg'}
+              src="/images/awkum-campus-building.jpg"
               alt="AWKUM Campus Building"
               className="w-full h-auto min-h-[260px] sm:min-h-[340px] md:min-h-[420px] max-h-[64vh] object-cover object-bottom block"
-              style={{
-                transform:
-                  branding.bottomImageScale && branding.bottomImageScale !== 100
-                    ? `scale(${branding.bottomImageScale / 100})`
-                    : undefined,
-                transformOrigin: 'bottom center',
-              }}
               onError={(e) => {
                 (e.currentTarget as HTMLElement).style.display = 'none';
               }}
             />
           </div>
         </div>
-      )}
 
       {/* Forgot Password Modal */}
       {showForgotModal && (

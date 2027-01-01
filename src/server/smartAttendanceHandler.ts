@@ -3742,28 +3742,17 @@ export function createSmartAttendanceRouter(options: SmartAttendanceHandlerOptio
         throw new ApiError(400, 'SECTION_REQUIRED', 'Assigned section is required.');
       }
 
+      // The dashboard and delegation picker do not render session or share history.
+      const todayOnly = req.query.projection === 'today-task';
+      const tasksOnly = todayOnly || req.query.projection === 'tasks';
+      const classFilter = [{ field: 'classId', value: assignedClass }];
+      const taskFilters = todayOnly
+        ? [...classFilter, { field: 'attendanceDate', value: targetDate }]
+        : classFilter;
       const [sessionsRaw, tasksRaw, sharesRaw] = await Promise.all([
-        queryDocsWithFallback(
-          db,
-          'attendanceSessions',
-          [{ field: 'classId', value: assignedClass }],
-          caller.idToken,
-          100
-        ),
-        queryDocsWithFallback(
-          db,
-          'attendanceAssistantTasks',
-          [{ field: 'classId', value: assignedClass }],
-          caller.idToken,
-          100
-        ),
-        queryDocsWithFallback(
-          db,
-          'attendanceShareHistory',
-          [{ field: 'classId', value: assignedClass }],
-          caller.idToken,
-          100
-        ),
+        tasksOnly ? [] : queryDocsWithFallback(db, 'attendanceSessions', classFilter, caller.idToken, 100),
+        queryDocsWithFallback(db, 'attendanceAssistantTasks', taskFilters, caller.idToken, 100),
+        tasksOnly ? [] : queryDocsWithFallback(db, 'attendanceShareHistory', classFilter, caller.idToken, 100),
       ]);
 
       const tasks: AttendanceAssistantTaskDoc[] = [];

@@ -200,6 +200,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
   const [isRestoringVersion, setIsRestoringVersion] = useState<boolean>(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [publishWarning, setPublishWarning] = useState('');
   const [showConfirmPublishModal, setShowConfirmPublishModal] = useState<boolean>(false);
   const [entryToDelete, setEntryToDelete] = useState<RecurringScheduleEntry | null>(null);
   const [dayToClear, setDayToClear] = useState<{
@@ -213,6 +214,16 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     setToastMessage({ text, type });
     setTimeout(() => setToastMessage(null), 4500);
   };
+
+  useEffect(() => {
+    const warn = (event: Event) => {
+      if ((event as CustomEvent).detail === assignedClass) {
+        setToastMessage({ type: 'error', text: 'Timetable saved. Reminder sync failed. Check your connection and publish again.' });
+      }
+    };
+    window.addEventListener('awkum:schedule-sync-failed', warn);
+    return () => window.removeEventListener('awkum:schedule-sync-failed', warn);
+  }, [assignedClass]);
 
   // 1. Initial Load and Real-time Listeners
   useEffect(() => {
@@ -759,6 +770,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
     setIsPublishing(true);
     try {
+      setPublishWarning('');
       const res = await publishSchedule(scheduleToPublish, {
         uid: crUser.uid || crUser.id,
         email: crUser.email,
@@ -767,7 +779,8 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       });
 
       if (!res.success) {
-        throw new Error(res.error || 'Failed to publish schedule.');
+        setPublishWarning(res.error || 'Failed to publish schedule.');
+        return;
       }
 
       setWorkingSchedule((prev) => ({
@@ -851,7 +864,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     if (deletingOverrideId) return;
     setDeletingOverrideId(overrideId);
     try {
-      const res = await deleteScheduleOverride(overrideId, crUser.email, assignedClass);
+      const res = await deleteScheduleOverride(overrideId, crUser.email, assignedClass, exceptionDate);
       if (res.success) {
         showToast('Exception removed. Recurring schedule restored for that date.');
       } else {
@@ -1079,7 +1092,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     : [];
 
   return (
-    <div className="space-y-5 pb-24 md:pb-6 w-full">
+    <div className="space-y-5 md:pb-6 w-full">
       {/* Toast Notification */}
       {toastMessage && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-[#493222] text-[#FFF9F1] px-4 py-2.5 rounded-full text-xs font-semibold shadow-lg flex items-center gap-2 animate-in fade-in slide-in-from-top-2">
@@ -1185,7 +1198,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       {viewMode === 'planner' && (
         <div className="space-y-5 animate-in fade-in">
           {/* SECTION A: Current Weekly Schedule Status Banner */}
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-4 sm:p-5 shadow-2xs">
+          <div className="student-card bg-white border border-[#E9E2D9] rounded-3xl p-4 sm:p-5 shadow-2xs">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
               <div className="space-y-1">
                 <div className="flex items-center gap-2 flex-wrap">
@@ -1237,7 +1250,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
               <div className="flex items-center gap-2 self-start md:self-auto shrink-0">
                 <button
                   type="button"
-                  onClick={() => setShowConfirmPublishModal(true)}
+                  onClick={() => { setPublishWarning(''); setShowConfirmPublishModal(true); }}
                   disabled={(totalClassesCount === 0 && !hasUnpublishedChanges) || isPublishing || isDeleting}
                   className="px-4 py-2 bg-[#493222] hover:bg-[#341F12] text-[#FFF9F1] rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-all"
                 >
@@ -1327,7 +1340,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
           {/* SECTION B: Edit Timetable */}
           <div className="space-y-4">
             {/* Weekday Switcher Strip */}
-            <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-2 shadow-2xs">
+            <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-2 shadow-2xs">
               <div className="grid grid-cols-7 gap-1">
                 {WEEKDAYS_ORDER.map((day) => {
                   const countForDay = workingSchedule.items.filter(
@@ -1603,7 +1616,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                   {/* Field 3 & 4: Time Wheel Pickers (Start & End Time) */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
                     {/* Start Time Wheel */}
-                    <div className="bg-[#FFF9F1] p-3 rounded-2xl border border-[#E6D8C7]">
+                    <div className="student-card bg-white p-3 rounded-2xl border border-[#E9E2D9]">
                       <WheelTimePicker
                         label="Class Start Time"
                         value={formStartTime}
@@ -1612,7 +1625,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                     </div>
 
                     {/* End Time Wheel */}
-                    <div className="bg-[#FFF9F1] p-3 rounded-2xl border border-[#E6D8C7]">
+                    <div className="student-card bg-white p-3 rounded-2xl border border-[#E9E2D9]">
                       <WheelTimePicker
                         label="Class End Time"
                         value={formEndTime}
@@ -1773,7 +1786,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
           </div>
 
           {/* SECTION C: Weekly Preview Chart (All 7 Days at a Glance) */}
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-4">
+          <div className="student-card bg-white border border-[#E9E2D9] rounded-3xl p-5 shadow-2xs space-y-4">
             <div className="flex items-center justify-between border-b border-[#E6D8C7] pb-3">
               <div className="flex items-center gap-2">
                 <div className="p-2 bg-[#EFE3D3] rounded-xl text-[#493222]">
@@ -1862,7 +1875,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
       {/* VIEW: EXCEPTIONS & RESCHEDULING (Date-Specific Overrides) */}
       {viewMode === 'exceptions' && (
-        <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-5 animate-in fade-in">
+        <div className="student-card bg-white border border-[#E9E2D9] rounded-3xl p-5 shadow-2xs space-y-5 animate-in fade-in">
           <div className="flex items-center justify-between border-b border-[#E6D8C7] pb-3">
             <div>
               <h3 className="font-bold text-base text-[#38271C]">
@@ -2014,7 +2027,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
       {/* VIEW: SCHEDULE VALIDITY & SEMESTER */}
       {viewMode === 'validity' && (
-        <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 sm:p-6 shadow-2xs space-y-4 animate-in fade-in">
+        <div className="student-card bg-white border border-[#E9E2D9] rounded-3xl p-5 sm:p-6 shadow-2xs space-y-4 animate-in fade-in">
           <div className="border-b border-[#E6D8C7] pb-3">
             <h3 className="font-bold text-base text-[#38271C]">
               Schedule Validity & Academic Term
@@ -2109,7 +2122,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
       {/* VIEW: VERSION HISTORY & ROLLBACK */}
       {viewMode === 'history' && (
-        <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-4 animate-in fade-in">
+        <div className="student-card bg-white border border-[#E9E2D9] rounded-3xl p-5 shadow-2xs space-y-4 animate-in fade-in">
           <div className="border-b border-[#E6D8C7] pb-3">
             <h3 className="font-bold text-base text-[#38271C]">
               Published Version History
@@ -2162,7 +2175,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       {/* CONFIRM PUBLISH MODAL */}
       {showConfirmPublishModal && (
         <div className="fixed inset-0 z-50 bg-[#2E1F14]/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 shadow-xl space-y-4">
+          <div className="w-full max-w-md student-card bg-white border border-[#E9E2D9] rounded-3xl p-6 shadow-xl space-y-4">
             <div className="flex items-center gap-3 pb-3 border-b border-[#E6D8C7]">
               <div className="p-2.5 bg-[#EAF2E9] rounded-2xl text-[#668064]">
                 <Send className="w-5 h-5" />
@@ -2205,6 +2218,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
               Live class countdowns will recalculate automatically in the Student Portal.
             </p>
 
+            {publishWarning && <p role="alert" className="max-h-32 overflow-y-auto whitespace-pre-line text-sm font-semibold text-amber-900 bg-amber-50 p-3 rounded-xl">{publishWarning}</p>}
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -2245,7 +2259,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
           aria-labelledby="delete-schedule-entry-title"
           className="fixed inset-0 z-50 bg-[#2E1F14]/60 backdrop-blur-xs flex items-center justify-center p-4"
         >
-          <div className="w-full max-w-md bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 sm:p-6 shadow-xl space-y-4">
+          <div className="w-full max-w-md student-card bg-white border border-[#E9E2D9] rounded-3xl p-5 sm:p-6 shadow-xl space-y-4">
             <div className="flex items-start gap-3 pb-3 border-b border-[#E6D8C7]">
               <div className="p-2.5 bg-[#FDE8E4] text-[#C84B31] rounded-2xl shrink-0">
                 <Trash2 className="w-5 h-5" />
@@ -2343,7 +2357,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
           aria-labelledby="clear-day-schedule-title"
           className="fixed inset-0 z-50 bg-[#2E1F14]/60 backdrop-blur-xs flex items-center justify-center p-4"
         >
-          <div className="w-full max-w-md bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 sm:p-6 shadow-xl space-y-4">
+          <div className="w-full max-w-md student-card bg-white border border-[#E9E2D9] rounded-3xl p-5 sm:p-6 shadow-xl space-y-4">
             <div className="flex items-start gap-3 pb-3 border-b border-[#E6D8C7]">
               <div className="p-2.5 bg-[#FDE8E4] text-[#C84B31] rounded-2xl shrink-0">
                 <Trash2 className="w-5 h-5" />
@@ -2445,7 +2459,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
           aria-labelledby="restore-version-title"
           className="fixed inset-0 z-50 bg-[#2E1F14]/60 backdrop-blur-xs flex items-center justify-center p-4"
         >
-          <div className="w-full max-w-sm bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-xl space-y-3">
+          <div className="w-full max-w-sm student-card bg-white border border-[#E9E2D9] rounded-3xl p-5 shadow-xl space-y-3">
             <h4 id="restore-version-title" className="font-bold text-sm text-[#38271C]">
               Restore Schedule Version {versionToRestore.version}?
             </h4>
@@ -2487,7 +2501,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       {/* ONE-DAY EXCEPTION MODAL */}
       {exceptionModalItem && (
         <div className="fixed inset-0 z-50 bg-[#2E1F14]/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 shadow-xl space-y-4">
+          <div className="w-full max-w-md student-card bg-white border border-[#E9E2D9] rounded-3xl p-6 shadow-xl space-y-4">
             <div className="flex items-center justify-between pb-2 border-b border-[#E6D8C7]">
               <h4 className="font-bold text-sm text-[#38271C]">
                 {exceptionModalItem.type === 'cancelled' ? 'Cancel Class for Single Date' : 'Reschedule Class for Single Date'}

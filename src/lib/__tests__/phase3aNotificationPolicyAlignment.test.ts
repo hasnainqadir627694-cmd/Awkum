@@ -652,9 +652,9 @@ test('Phase 3A — Teacher Scoped System Alerts (Cases 1–8): enrolled students
 // ============================================================================
 // 2. DAILY 7:30 AM ASIA/KARACHI NOTIFICATIONS (Cases 1–6)
 // ============================================================================
-test('Phase 3A — Daily 7:30 AM PKT Notifications (Cases 1–6): unified 7:30 AM for students & teachers, silent on free/cancelled/invalid days', () => {
-  assert.equal(SCHEDULE_MORNING_SUMMARY_MINUTES_PKT, 7 * 60 + 30);
-  assert.equal(TEACHER_MORNING_SUMMARY_MINUTES_PKT, 7 * 60 + 30);
+test('Phase 3A — Daily PKT Notifications (Cases 1–6): students at 07:00 and teachers at 07:00, silent on free/cancelled/invalid days', () => {
+  assert.equal(SCHEDULE_MORNING_SUMMARY_MINUTES_PKT, 7 * 60);
+  assert.equal(TEACHER_MORNING_SUMMARY_MINUTES_PKT, 7 * 60);
 
   const scheduleWithValidMonday: RecurringSchedule = {
     id: 'sched_a',
@@ -676,33 +676,33 @@ test('Phase 3A — Daily 7:30 AM PKT Notifications (Cases 1–6): unified 7:30 A
     ],
   };
 
-  // Case 1 & 2: Student + Teacher both silent at 07:00 and 07:29, active at 07:30 PKT
-  const stu729 = evaluateSectionScheduleAlertWindows({
+  // Case 1 & 2: Students start at 07:00, teachers at 07:00 PKT
+  const stu659 = evaluateSectionScheduleAlertWindows({
     schedule: scheduleWithValidMonday,
-    nowMs: pktMs(MON, '07:29'),
+    nowMs: pktMs(MON, '06:59'),
   });
-  assert.equal(stu729.morningWindowActive, false);
+  assert.equal(stu659.morningWindowActive, false);
 
-  const stu730 = evaluateSectionScheduleAlertWindows({
+  const stu700 = evaluateSectionScheduleAlertWindows({
     schedule: scheduleWithValidMonday,
-    nowMs: pktMs(MON, '07:30'),
+    nowMs: pktMs(MON, '07:00'),
   });
-  assert.equal(stu730.morningWindowActive, true);
-  assert.equal(stu730.combinedWindowActive, false);
+  assert.equal(stu700.morningWindowActive, true);
+  assert.equal(stu700.combinedWindowActive, false);
 
   const tch700 = evaluateTeacherScheduleAlertWindows({
     teacherUid: 'uid_teacher_a',
     schedules: [scheduleWithValidMonday],
     nowMs: pktMs(MON, '07:00'),
   });
-  assert.equal(tch700.morningWindowActive, false);
+  assert.equal(tch700.morningWindowActive, true);
 
-  const tch729 = evaluateTeacherScheduleAlertWindows({
+  const tch659 = evaluateTeacherScheduleAlertWindows({
     teacherUid: 'uid_teacher_a',
     schedules: [scheduleWithValidMonday],
-    nowMs: pktMs(MON, '07:29'),
+    nowMs: pktMs(MON, '06:59'),
   });
-  assert.equal(tch729.morningWindowActive, false);
+  assert.equal(tch659.morningWindowActive, false);
 
   const tch730 = evaluateTeacherScheduleAlertWindows({
     teacherUid: 'uid_teacher_a',
@@ -810,7 +810,7 @@ test('Phase 3A — Daily 7:30 AM PKT Notifications (Cases 1–6): unified 7:30 A
 // ============================================================================
 // 3. FIRST VALID CLASS 30-MINUTE REMINDER (Cases 1–5)
 // ============================================================================
-test('Phase 3A — First Valid Class T-30m Reminder (Cases 1–5): single first-class reminder for students & teachers, recalculates on cancellation', () => {
+test('Phase 3A — First Valid Class T-30m Reminder (Cases 1–5): first class for students and every class for teachers, recalculates on cancellation', () => {
   const secA: RecurringSchedule = {
     id: 'sched_a',
     classId: 'BSSE - Section A',
@@ -884,16 +884,16 @@ test('Phase 3A — First Valid Class T-30m Reminder (Cases 1–5): single first-
     schedules: [secA, secB],
     nowMs: pktMs(MON, '10:30'),
   });
-  assert.equal(tchAt1030.pre30WindowActive, false);
-  assert.equal(tchAt1030.duePre30Classes.length, 0);
+  assert.equal(tchAt1030.pre30WindowActive, true);
+  assert.equal(tchAt1030.duePre30Classes.length, 1);
 
   const tchAt1230 = evaluateTeacherScheduleAlertWindows({
     teacherUid: 'uid_teacher_a',
     schedules: [secA, secB],
     nowMs: pktMs(MON, '12:30'),
   });
-  assert.equal(tchAt1230.pre30WindowActive, false);
-  assert.equal(tchAt1230.duePre30Classes.length, 0);
+  assert.equal(tchAt1230.pre30WindowActive, true);
+  assert.equal(tchAt1230.duePre30Classes.length, 1);
 
   // Case 3 & 4: First class (slot_1) cancelled -> recalculates and sends T-30m for next valid class (slot_2 at 11:00 -> 10:30)
   const cancelSlot1: ScheduleOverrideItem[] = [

@@ -229,7 +229,7 @@ function buildBaselineSeed() {
       },
     },
     admins: {
-      'admin-1': { uid: 'admin-1', email: 'hasnainbuilds724656@gmail.com', status: 'active' },
+      'admin-1': { uid: 'admin-1', email: 'hasnainbuilds724656@gmail.com', role: 'master_admin', status: 'active' },
     },
     studentEnrollments: {
       enr_a: {
@@ -412,6 +412,7 @@ test('Scenario 1 & 2: Missed 7:30 AM morning alert resuming at 8:30 AM (9:00 AM 
       verifyCaller: async () => ({
         uid: 'admin-1',
         email: 'hasnainbuilds724656@gmail.com',
+        emailVerified: true,
         idToken: 'adm-tok',
       }),
       pushSend: async (sub, payload) => {

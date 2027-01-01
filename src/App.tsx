@@ -25,8 +25,6 @@ import { Header } from './components/common/Header';
 import { BottomNav, TabType } from './components/common/BottomNav';
 import { SideDrawer } from './components/common/SideDrawer';
 import { StudentDesktopSidebar } from './components/common/StudentDesktopSidebar';
-import { DocumentPreviewModal } from './components/common/DocumentPreviewModal';
-import { AssignmentDetailModal } from './components/common/AssignmentDetailModal';
 import { db, auth, evaluateAccountSwitchCacheHygiene } from './lib/firebase';
 import { signOut, onAuthStateChanged } from 'firebase/auth';
 import {
@@ -160,15 +158,16 @@ const ProgressScreen = lazy(loadProgressScreen);
 const ProfileScreen = lazy(loadProfileScreen);
 import {
   resetPushClientSessionState,
+  disconnectPushOnLogout,
   syncExistingPushSubscription,
 } from './lib/pwaNotificationService';
 import {
   PWA_UPDATE_READY_EVENT,
   type PwaUpdateNoticeDetail,
-  isChunkOrDynamicImportError,
-  recoverFromChunkLoadError,
   triggerSafeAppReload,
 } from './lib/pwaUpdateManager';
+import { PortalChunkErrorBoundary, ModalLoadingFallback, PortalLoadingFallback } from './components/common/PortalBoundary';
+import { buildStudentProfileFromUser } from './lib/studentProfile';
 import { AwkumEmblem } from './components/common/AwkumLogo';
 import {
   EmailVerificationPendingScreen,
@@ -187,6 +186,12 @@ const AdminLayout = lazy(loadAdminLayout);
 const TeacherLayout = lazy(loadTeacherLayout);
 const CRLayout = lazy(loadCRLayout);
 
+const DocumentPreviewModal = lazy(() =>
+  import('./components/common/DocumentPreviewModal').then((m) => ({ default: m.DocumentPreviewModal }))
+);
+const AssignmentDetailModal = lazy(() =>
+  import('./components/common/AssignmentDetailModal').then((m) => ({ default: m.AssignmentDetailModal }))
+);
 const FirestoreClientDiagnosticsModal = lazy(() =>
   import('./components/common/FirestoreClientDiagnosticsModal').then((m) => ({
     default: m.FirestoreClientDiagnosticsModal,
@@ -236,112 +241,6 @@ function isLikelyOfflineError(err: unknown): boolean {
     lower.includes('timeout') ||
     lower.includes('aborted')
   );
-}
-
-class PortalChunkErrorBoundary extends React.Component<
-  { children: React.ReactNode },
-  { hasError: boolean; isChunkError: boolean }
-> {
-  constructor(props: { children: React.ReactNode }) {
-    super(props);
-    this.state = { hasError: false, isChunkError: false };
-  }
-
-  static getDerivedStateFromError(error: unknown): { hasError: boolean; isChunkError: boolean } {
-    return {
-      hasError: true,
-      isChunkError: isChunkOrDynamicImportError(error),
-    };
-  }
-
-  componentDidCatch(error: unknown): void {
-    if (isChunkOrDynamicImportError(error)) {
-      void recoverFromChunkLoadError({ versionToken: 'portal-chunk-recovery' });
-    }
-  }
-
-  render() {
-    if (this.state.hasError) {
-      return (
-        <div className="min-h-screen bg-[#F8F0E5] flex flex-col items-center justify-center p-6 text-center">
-          <div className="max-w-sm w-full bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 shadow-md space-y-3">
-            <h2 className="text-base font-bold text-[#38271C]">
-              {this.state.isChunkError ? 'App Update Required' : 'Unable to load workspace'}
-            </h2>
-            <p className="text-xs text-[#806A56]">
-              {this.state.isChunkError
-                ? 'A newer version of AWKUM ClassHub was published. Reload to fetch the updated module.'
-                : 'Check your network connection and retry loading this portal.'}
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                if (this.state.isChunkError) {
-                  void recoverFromChunkLoadError({ versionToken: 'portal-chunk-recovery-manual' }).then(
-                    (reloaded) => {
-                      if (!reloaded) {
-                        this.setState({ hasError: false, isChunkError: false });
-                      }
-                    }
-                  );
-                } else {
-                  this.setState({ hasError: false, isChunkError: false });
-                }
-              }}
-              className="w-full py-2.5 px-4 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl transition-colors cursor-pointer"
-            >
-              {this.state.isChunkError ? 'Reload Updated App' : 'Retry'}
-            </button>
-          </div>
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
-
-function buildStudentProfileFromUser(user: AdminUser, prev?: StudentProfile): StudentProfile {
-  const cleanStudentName =
-    user.name && !user.name.includes('@')
-      ? user.name
-      : user.email
-      ? user.email
-          .split('@')[0]
-          .replace(/[._-]/g, ' ')
-          .replace(/\d+/g, '')
-          .trim()
-          .replace(/\b\w/g, (c) => c.toUpperCase())
-      : 'Student';
-
-  const sameUser = Boolean(prev && prev.uid && prev.uid === user.uid);
-  return {
-    id: user.studentId || user.id || (sameUser ? prev!.id : INITIAL_STUDENT.id),
-    uid: user.uid,
-    name: cleanStudentName,
-    fatherName: user.fatherName || (sameUser ? prev!.fatherName : 'Not Provided'),
-    email: user.email,
-    department: user.department || (sameUser ? prev!.department : 'Software Engineering'),
-    program: `BS ${user.department || (sameUser ? prev!.department : 'Software Engineering')}`,
-    university: 'Abdul Wali Khan University Mardan',
-    session:
-      user.academicSession ||
-      (sameUser && prev!.session ? prev!.session : user.semester?.includes('3rd') ? '2023 – 2027' : '2026 – 2030'),
-    semester: user.semester || (sameUser ? prev!.semester : '1st Semester'),
-    section:
-      user.sectionName ||
-      (user.assignedClass ? user.assignedClass.split(' ').pop() || '1A' : sameUser ? prev!.section : '1A'),
-    cgpa: sameUser ? prev!.cgpa : 0.0,
-    phone: user.phone || (sameUser ? prev!.phone : ''),
-    emergencyContact: sameUser ? prev!.emergencyContact : '',
-    address: sameUser && prev!.address ? prev!.address : 'Garden Campus, Mardan, Khyber Pakhtunkhwa',
-    avatarUrl:
-      user.avatarUrl && !user.avatarUrl.includes('images.unsplash.com')
-        ? user.avatarUrl
-        : sameUser
-        ? prev!.avatarUrl
-        : '',
-    profileImage: user.profileImage !== undefined ? user.profileImage : sameUser ? prev!.profileImage : null,
-  };
 }
 
 // Synchronous frame-0 snapshot read at module bootstrap so repeat visits open instantly with zero loading screen
@@ -403,15 +302,6 @@ if (
   else if (initialPath === '/about-developer') void loadDeveloperProfileView().catch(() => {});
 }
 
-const PortalLoadingFallback: React.FC<{ label?: string }> = ({ label = 'Loading workspace...' }) => (
-  <div className="min-h-screen bg-[#F8F0E5] flex flex-col items-center justify-center p-6 text-center">
-    <div className="w-12 h-12 rounded-2xl bg-[#FFFDF9] border border-[#E6D8C7] flex items-center justify-center mb-3 shadow-sm">
-      <AwkumEmblem size={28} />
-    </div>
-    <p className="text-sm font-semibold text-[#493222]">{label}</p>
-    <p className="text-xs text-[#806A56] mt-1">AWKUM ClassHub</p>
-  </div>
-);
 import {
   AttendanceAssistantTaskDoc,
   isAttendanceAssistantTaskEffectivelyActive,
@@ -2346,15 +2236,17 @@ function AppContent() {
     };
   }, [currentUser?.uid]);
 
-  // 2h. Scheduled PKT daily summaries (7:30 AM PKT) & first-class T-30m reminders are dispatched
+  // 2h. Scheduled PKT daily summaries (7:00 AM PKT) & first-class T-30m reminders are dispatched
   // exclusively by the server-side external cron-job.org scheduler (`POST /api/notifications/scheduler/tick`).
   // Browser-side polling is intentionally disabled so closed-tab delivery is authoritative and zero-duplicate.
 
   // 3. Real-time personal attendance subscription for enrolled student (daily + subject-wise)
+  const showingRepresentativePanel = portalMode === 'cr' && !!currentUser && isUserRepresentative(currentUser);
   const effectiveStudentRosterId = currentUser?.studentId || currentUser?.id || student.id || '';
   const effectiveStudentEmail = currentUser?.email || student.email || '';
   useEffect(() => {
-    if (!isStudentOrCR) return;
+    // CRLayout owns its own live attendance window and archive.
+    if (!isStudentOrCR || showingRepresentativePanel) return;
 
     const classId = effectiveStudentClassRaw;
     if (!classId) return;
@@ -2385,6 +2277,7 @@ function AppContent() {
     };
   }, [
     isStudentOrCR,
+    showingRepresentativePanel,
     effectiveStudentClassRaw,
     effectiveStudentSectionId,
     effectiveStudentRosterId,
@@ -3202,7 +3095,11 @@ function AppContent() {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await Promise.race([
+      disconnectPushOnLogout().catch(() => {}),
+      new Promise(resolve => setTimeout(resolve, 2000)),
+    ]);
     lastExplicitLoginRef.current = null;
     studentSessionTokenRef.current += 1;
     invalidateStudentContentSessionScope();
@@ -3529,7 +3426,7 @@ function AppContent() {
       publishedSchedule={publishedSchedule}
       assignments={assignments}
     >
-    <div className="min-h-screen w-full bg-[#F8F0E5] text-[#38271C] flex flex-col md:flex-row selection:bg-[#493222] selection:text-[#FFF9F1]">
+    <div className="student-shell min-h-screen w-full text-[#38271C] flex flex-col md:flex-row selection:bg-[#493222] selection:text-[#FFF9F1]">
       {/* Desktop Sidebar: visible on md: (768px) and wider */}
       <div className="hidden md:block shrink-0">
         <StudentDesktopSidebar
@@ -3586,36 +3483,8 @@ function AppContent() {
           lastSyncedAt={scheduleCachedAt || null}
         />
 
-        {/* One-Tap Phone & Browser Push Permission Banner (shown until permission granted) */}
-        <PushPermissionBanner
-          uid={studentAckUid}
-          email={currentUser?.email || student.email}
-          role={
-            isUserGR(currentUser) && !isUserCR(currentUser)
-              ? 'gr'
-              : isUserCR(currentUser)
-                ? 'cr'
-                : 'student'
-          }
-          roles={
-            currentUser?.roles ||
-            (isUserGR(currentUser) && !isUserCR(currentUser)
-              ? ['student', 'gr']
-              : isUserCR(currentUser)
-                ? ['student', 'cr']
-                : ['student'])
-          }
-          gender={normalizeStudentGender(currentUser?.gender, 'male')}
-          isCR={isUserCR(currentUser)}
-          isGR={isUserGR(currentUser)}
-          classId={activeEnrollment?.classId || currentUser?.classId || null}
-          sectionId={activeEnrollment?.sectionId || currentUser?.sectionId || null}
-          assignedClass={authoritativeAssignedClass || null}
-          className="mx-4 mt-3 md:mx-6 md:mt-4 lg:mx-8"
-        />
-
         {/* Main Content Area with Instant Non-Blocking Transitions */}
-        <main className="relative min-h-[calc(100vh-120px)] overflow-x-hidden p-4 pb-28 md:p-6 md:pb-10 lg:p-8 lg:pb-12 w-full flex-1">
+        <main className="relative min-h-[calc(100vh-120px)] mx-auto max-w-[1400px] min-w-0 p-4 pb-[calc(6rem+env(safe-area-inset-bottom))] md:p-6 md:pb-10 lg:p-8 lg:pb-12 w-full flex-1">
           <motion.div
             key={
               showAttendanceAssistant
@@ -3809,6 +3678,33 @@ function AppContent() {
               )}
             </Suspense>
           </motion.div>
+          {/* One-Tap Phone & Browser Push Permission Banner (shown until permission granted) */}
+          <PushPermissionBanner
+            uid={studentAckUid}
+            email={currentUser?.email || student.email}
+            role={
+              isUserGR(currentUser) && !isUserCR(currentUser)
+                ? 'gr'
+                : isUserCR(currentUser)
+                  ? 'cr'
+                  : 'student'
+            }
+            roles={
+              currentUser?.roles ||
+              (isUserGR(currentUser) && !isUserCR(currentUser)
+                ? ['student', 'gr']
+                : isUserCR(currentUser)
+                  ? ['student', 'cr']
+                  : ['student'])
+            }
+            gender={normalizeStudentGender(currentUser?.gender, 'male')}
+            isCR={isUserCR(currentUser)}
+            isGR={isUserGR(currentUser)}
+            classId={activeEnrollment?.classId || currentUser?.classId || null}
+            sectionId={activeEnrollment?.sectionId || currentUser?.sectionId || null}
+            assignedClass={authoritativeAssignedClass || null}
+            className="mt-6"
+          />
         </main>
       </div>
 
@@ -3853,22 +3749,34 @@ function AppContent() {
         />
 
         {/* Modals */}
-        <DocumentPreviewModal
-          document={previewDocument}
-          onClose={() => setPreviewDocument(null)}
-          studentUid={effectiveStudentUid}
-          isOffline={!isOnline}
-          onOfflineCacheChange={() => setOfflineCacheVersion((v) => v + 1)}
-        />
+        {previewDocument && (
+          <PortalChunkErrorBoundary>
+            <Suspense fallback={<ModalLoadingFallback label="Loading document..." />}>
+              <DocumentPreviewModal
+                document={previewDocument}
+                onClose={() => setPreviewDocument(null)}
+                studentUid={effectiveStudentUid}
+                isOffline={!isOnline}
+                onOfflineCacheChange={() => setOfflineCacheVersion((v) => v + 1)}
+              />
+            </Suspense>
+          </PortalChunkErrorBoundary>
+        )}
 
-        <AssignmentDetailModal
-          assignment={activeAssignment}
-          onClose={() => setActiveAssignment(null)}
-          studentUid={effectiveStudentUid}
-          isOffline={!isOnline}
-          onOfflineCacheChange={() => setOfflineCacheVersion((v) => v + 1)}
-          onSubmitWork={handleSubmitAssignmentWork}
-        />
+        {activeAssignment && (
+          <PortalChunkErrorBoundary>
+            <Suspense fallback={<ModalLoadingFallback label="Loading assignment..." />}>
+              <AssignmentDetailModal
+                assignment={activeAssignment}
+                onClose={() => setActiveAssignment(null)}
+                studentUid={effectiveStudentUid}
+                isOffline={!isOnline}
+                onOfflineCacheChange={() => setOfflineCacheVersion((v) => v + 1)}
+                onSubmitWork={handleSubmitAssignmentWork}
+              />
+            </Suspense>
+          </PortalChunkErrorBoundary>
+        )}
 
         {showCRAccessModal &&
           isUserRepresentative(currentUser) &&

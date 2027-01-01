@@ -437,6 +437,7 @@ test('Gender parsing accepts strictly male/female on registration and defaults l
 test('Admin Governance: enforces Male-only CR, Female-only GR, simultaneous section CR+GR, legacy-male backfill, and active-role gender lock', async () => {
   const h = await startHarness(
     {
+      admins: { uid_admin: { uid: 'uid_admin', role: 'master_admin', status: 'active' } },
       users: {
         uid_admin: {
           uid: 'uid_admin',

@@ -1,3 +1,4 @@
+import { buildTeacherPlanDocId } from './notificationPlanEngine';
 /**
  * Authoritative Server-Side Teacher Class Cancellation, Controlled Restoration,
  * Outbox-Backed Chunked Student Notification Fan-Out, and Smart Live Attendance
@@ -472,6 +473,7 @@ async function loadTeacherWorkspaceContext(params: {
   teacherUid: string;
   occurrenceDate: string;
   idToken: string;
+  weekDates?: string[];
   includeRecipients?: boolean;
 }): Promise<LoadedAcademicContext> {
   const { db, teacherUid, occurrenceDate, idToken, includeRecipients = true } = params;
@@ -492,14 +494,14 @@ async function loadTeacherWorkspaceContext(params: {
       idToken,
       200
     ),
-    queryDocsWithFallback(
+    params.weekDates ? queryDocsInChunks(db, 'classScheduleExceptions', 'occurrenceDate', params.weekDates, idToken, 3000) : queryDocsWithFallback(
       db,
       'classScheduleExceptions',
       [{ field: 'occurrenceDate', value: occurrenceDate }],
       idToken,
       300
     ),
-    queryDocsWithFallback(
+    params.weekDates ? queryDocsInChunks(db, 'scheduleOverrides', 'date', params.weekDates, idToken, 3000) : queryDocsWithFallback(
       db,
       'scheduleOverrides',
       [{ field: 'date', value: occurrenceDate }],
@@ -532,7 +534,7 @@ async function loadTeacherWorkspaceContext(params: {
   for (const exc of dateExceptions) {
     const typed = { ...(exc.data as ClassScheduleExceptionDoc), id: exc.id };
     exceptionsById.set(exc.id, typed);
-    if (typed.notificationOutboxId && (!typed.teacherUid || typed.teacherUid === teacherUid)) {
+    if (typed.occurrenceDate === occurrenceDate && typed.notificationOutboxId && (!typed.teacherUid || typed.teacherUid === teacherUid)) {
       neededOutboxIds.add(String(typed.notificationOutboxId).trim());
     }
   }
@@ -1003,6 +1005,8 @@ function aggregateTeacherScheduledClassesForDate(params: {
     ).trim();
 
     for (const scheduleRecord of ctx.publishedSchedules) {
+      const { startDate, endDate } = scheduleRecord.data;
+      if ((isIsoDate(startDate) && occurrenceDate < startDate) || (isIsoDate(endDate) && occurrenceDate > endDate)) continue;
       const scheduleData = scheduleRecord.data || {};
       const scheduleClassId = String(scheduleData.classId || '').trim();
       const scheduleMeta = {
@@ -1459,6 +1463,15 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
       const actor = await resolveCallerActor(db, caller);
       const nowMs = now();
       const karachi = getKarachiDateTime(new Date(nowMs));
+      if (req.query.next === '1') {
+        if (!actor.isActiveTeacher) throw new ApiError(403, 'TEACHER_ACCESS_REQUIRED', 'Active teacher required');
+        const plan = await db.getDoc('notificationDailyPlans', buildTeacherPlanDocId(actor.uid, karachi.dateString), caller.idToken);
+        const slots = plan?.teacherUid === actor.uid && plan.hasClasses && plan.status !== 'suppressed'
+          ? [plan.firstClass, ...(plan.laterClasses || []).map((c: any) => c.firstClass)] : [];
+        res.json({ success: true, slots: slots.filter(Boolean).map(({ subjectName, sectionLabel, startTime, room }) =>
+          ({ subjectName, sectionLabel, startTime, room })) });
+        return;
+      }
       const requestedDate = isIsoDate(req.query.date)
         ? String(req.query.date).trim()
         : karachi.dateString;
@@ -1469,7 +1482,9 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
           : actor.uid;
       const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
 
-      const todayCacheKey = `${targetTeacherUid}:${requestedDate}`;
+      const weekDates = req.query.week === '1' ? Array.from({ length: 7 }, (_, i) =>
+        new Date(Date.parse(requestedDate + 'T00:00:00Z') + i * 86400000).toISOString().slice(0, 10)) : undefined;
+      const todayCacheKey = targetTeacherUid + ':' + requestedDate + (weekDates ? ':week' : '');
       if (!forceRefresh) {
         const cached = todaysResponseCache.get(todayCacheKey);
         if (cached && nowMs - cached.cachedAtMs < TODAYS_RESPONSE_CACHE_TTL_MS) {
@@ -1485,6 +1500,7 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
         db,
         teacherUid: targetTeacherUid,
         occurrenceDate: requestedDate,
+        weekDates,
         idToken: caller.idToken,
         includeRecipients: false,
       });
@@ -1552,7 +1568,7 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
       }
 
       const historyExceptions = Array.from(ctx.exceptionsById.values())
-        .filter((e) => e.teacherUid === targetTeacherUid)
+        .filter((e) => e.teacherUid === targetTeacherUid && e.occurrenceDate === requestedDate)
         .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
 
       const responsePayload = {
@@ -1572,6 +1588,15 @@ export function createClassCancellationRouter(options: ClassCancellationHandlerO
           cancelled: classes.filter((c) => c.lifecycleStatus === 'cancelled').length,
           restored: classes.filter((c) => c.lifecycleStatus === 'restored').length,
         },
+        week: weekDates?.map(date => ({
+          date,
+          classes: (date === requestedDate ? classes : aggregateTeacherScheduledClassesForDate({
+            ctx, teacherUid: targetTeacherUid, teacherName: targetTeacherName,
+            teacherEmail: targetTeacherEmail, occurrenceDate: date, nowMs,
+            callerIsAdmin: actor.isAdmin, skipRecipientCount: true,
+          })).map(({ subjectId, subjectName, assignedClass, startTime, endTime, room, lifecycleStatus }) =>
+            ({ subjectId, subjectName, assignedClass, startTime, endTime, room, cancelled: lifecycleStatus === 'cancelled' })),
+        })),
         todayHistory: historyExceptions,
       };
 

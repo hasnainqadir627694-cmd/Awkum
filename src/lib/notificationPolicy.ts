@@ -25,8 +25,8 @@ import {
   evaluateAcademicCalendarDate,
 } from './academicCalendarPolicy';
 
-export const SCHEDULE_MORNING_SUMMARY_MINUTES_PKT = 7 * 60 + 30; // 07:30 AM PKT (450 mins)
-export const TEACHER_MORNING_SUMMARY_MINUTES_PKT = 7 * 60 + 30; // 07:30 AM PKT (450 mins — unified with students)
+export const SCHEDULE_MORNING_SUMMARY_MINUTES_PKT = 7 * 60; // 07:00 PKT
+export const TEACHER_MORNING_SUMMARY_MINUTES_PKT = 7 * 60; // 07:00 PKT
 export const PRE_CLASS_REMINDER_LEAD_MINUTES = 30;
 export const SCHEDULE_MORNING_CUTOFF_MINUTES_PKT = 21 * 60; // 09:00 PM PKT (do not fire morning summary late at night)
 export const CR_GR_NOTIFY_TEACHER_COOLDOWN_SECONDS = 5 * 60; // 5-minute server & UI cooldown per class/section/date
@@ -243,10 +243,10 @@ function isValidScheduledOccurrenceForAlerts(occ: ScheduledClassOccurrence): boo
 
 /**
  * Deterministically evaluates today's Asia/Karachi schedule reminders for a single section:
- * 1) 7:30 AM PKT Morning Summary (ONLY if >=1 valid non-cancelled class exists today)
+ * 1) 7:00 AM PKT Morning Summary (ONLY if >=1 valid non-cancelled class exists today)
  * 2) 30-Minute First-Class Reminder (ONLY for the section's first valid non-cancelled class today)
- * 3) Combined alert when both windows coincide (e.g., <= 08:00 AM first class at 07:30 AM PKT,
- *    or catch-up tick when the 07:30 AM morning alert was missed and both windows are active)
+ * 3) Combined alert when both windows coincide (e.g., 07:30 AM first class at 07:00 AM PKT,
+ *    or catch-up tick when the 07:00 AM morning alert was missed and both windows are active)
  *
  * Combines SOURCE A (CR-published schedule + date overrides) with SOURCE B (Admin Academic Calendar).
  */
@@ -391,7 +391,7 @@ export function evaluateSectionScheduleAlertWindows(params: {
   const firstStartMin = timeStringToMinutes(firstActiveClass.startTime);
   const triggerAtMin = Math.max(0, firstStartMin - PRE_CLASS_REMINDER_LEAD_MINUTES);
   const pre30WindowActive = karachiMinutes >= triggerAtMin && karachiMinutes < firstStartMin;
-  const pre30JobKey = `pre30_${classKey}_${dateString}_${firstActiveClass.entryId}`;
+  const pre30JobKey = `pre30_${classKey}_${dateString}_${firstActiveClass.entryId}_${timeStringToMinutes(firstActiveClass.startTime)}`;
   const pre30Payload = formatPreClass30MinNotification({
     subjectName: firstActiveClass.subjectName,
     subjectCode: firstActiveClass.subjectCode || firstActiveClass.code,
@@ -401,7 +401,7 @@ export function evaluateSectionScheduleAlertWindows(params: {
   });
 
   const combinedWindowActive = morningWindowActive && pre30WindowActive;
-  const combinedJobKey = `combined_${classKey}_${dateString}_${safePolicyIdSegment(firstActiveClass.entryId)}`;
+  const combinedJobKey = `combined_${classKey}_${dateString}_${safePolicyIdSegment(firstActiveClass.entryId)}_${timeStringToMinutes(firstActiveClass.startTime)}`;
   const combinedPayload = formatScheduleMorningAndPre30CombinedNotification({
     sectionLabel,
     activeCount: activeClasses.length,
@@ -581,11 +581,11 @@ function safePolicyIdSegment(val: string): string {
 /**
  * Deterministically evaluates today's Asia/Karachi (PKT) teaching alerts for a single teacher
  * across ALL assigned classes/sections:
- * 1) 7:30 AM PKT Morning Summary (ONLY on days with >= 1 valid non-cancelled class)
- * 2) 30-Minute Pre-Class Reminder ONLY before the teacher's FIRST valid non-cancelled class that day
+ * 1) 7:00 AM PKT Morning Summary (ONLY on days with >= 1 valid non-cancelled class)
+ * 2) 30-minute reminder before each active teaching slot
  *    (recalculates dynamically if the earliest class is cancelled)
- * 3) Combined alert when both 7:30 AM summary and first-class T-30m coincide (e.g., <= 08:00 AM class
- *    or catch-up tick after a missed 07:30 AM window)
+ * 3) Combined alert when both 7:00 AM summary and first-class T-30m coincide (e.g., <= 08:00 AM class
+ *    or catch-up tick after a missed 07:00 AM window)
  */
 export function evaluateTeacherScheduleAlertWindows(params: {
   teacherUid: string;
@@ -752,13 +752,12 @@ export function evaluateTeacherScheduleAlertWindows(params: {
 
   const safeUid = safePolicyIdSegment(teacherUid || teacherEmail || 'teacher');
   const classes: TeacherScheduledAlertOccurrence[] = matchedActive.map(
-    ({ occ, classKey, sectionLabel }, idx) => {
+    ({ occ, classKey, sectionLabel }) => {
       const startMinutes = timeStringToMinutes(occ.startTime);
       const pre30TriggerMinutes = Math.max(0, startMinutes - PRE_CLASS_REMINDER_LEAD_MINUTES);
-      const isFirstValidClass = idx === 0;
       const pre30WindowActive =
-        isFirstValidClass && karachiMinutes >= pre30TriggerMinutes && karachiMinutes < startMinutes;
-      const pre30JobKey = `teacher_pre30_${safeUid}_${classKey}_${dateString}_${safePolicyIdSegment(occ.entryId)}`;
+        karachiMinutes >= pre30TriggerMinutes && karachiMinutes < startMinutes;
+      const pre30JobKey = `teacher_pre30_${safeUid}_${classKey}_${dateString}_${safePolicyIdSegment(occ.entryId)}_${timeStringToMinutes(occ.startTime)}`;
       const pre30Payload = formatTeacherPreClass30MinNotification({
         subjectName: occ.subjectName,
         subjectCode: occ.subjectCode || occ.code,
@@ -799,10 +798,14 @@ export function evaluateTeacherScheduleAlertWindows(params: {
     firstRoom: firstActiveClass.occurrence.room,
   });
 
-  const pre30WindowActive = firstActiveClass.pre30WindowActive;
-  const duePre30Classes = pre30WindowActive ? [firstActiveClass] : [];
-  const combinedWindowActive = morningWindowActive && pre30WindowActive;
-  const combinedJobKey = `teacher_combined_${safeUid}_${dateString}_${safePolicyIdSegment(firstActiveClass.occurrence.entryId)}`;
+  const duePre30Classes = classes.filter(item => item.pre30WindowActive);
+  const pre30WindowActive = duePre30Classes.length > 0;
+  if (classes.length > 1) {
+    morningPayload.body += classes.slice(1).map(({ occurrence: o, sectionLabel }) =>
+      '\n' + o.startTime + ' · ' + o.subjectName + ' · ' + sectionLabel).join('');
+  }
+  const combinedWindowActive = morningWindowActive && firstActiveClass.pre30WindowActive;
+  const combinedJobKey = `teacher_combined_${safeUid}_${dateString}_${safePolicyIdSegment(firstActiveClass.occurrence.entryId)}_${timeStringToMinutes(firstActiveClass.occurrence.startTime)}`;
   const combinedPayload = formatTeacherMorningAndPre30CombinedNotification({
     activeCount: classes.length,
     firstSubjectName: firstActiveClass.occurrence.subjectName,

@@ -388,7 +388,7 @@ export const PanelAccessManagementView: React.FC<PanelAccessManagementViewProps>
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Panel Access Management</h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Strict Gmail-bound UID authorization, subject/class mapping, and immediate revocation for Teacher & CR Panels
+            Grant or revoke panel access and review class and subject permissions.
           </p>
         </div>
         <button

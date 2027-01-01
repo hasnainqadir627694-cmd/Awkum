@@ -24,7 +24,11 @@ npm run lint
 npm run build
 
 # 3. Automated Unit, Policy, Rules & Express API Test Suite
-npx tsx --test src/lib/__tests__/*.test.ts
+# Start the Firestore emulator on 127.0.0.1 port 8080 in another terminal.
+# With the Firebase CLI installed, run the following command.
+# firebase emulators:start --only firestore --project demo-awkum-classhub
+# Tests load firestore.rules and clear only the local demo project before seeding.
+npm test
 
 # 4. Full-Stack RBAC Lifecycle Integration Test
 node -e "

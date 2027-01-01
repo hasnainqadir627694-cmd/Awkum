@@ -146,7 +146,7 @@ export const CRDesktopSidebar: React.FC<CRDesktopSidebarProps> = ({
         aria-current={isActive ? 'page' : undefined}
         className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-left transition-all cursor-pointer group ${
           isActive
-            ? 'bg-[#493222] text-[#FFF9F1] font-bold shadow-xs'
+            ? 'bg-linear-to-r from-[#38271C] to-[#684533] text-[#FFF9F1] font-bold shadow-md shadow-[#493222]/15'
             : 'text-[#493222] hover:bg-[#F8F0E5] font-medium'
         }`}
       >
@@ -181,7 +181,7 @@ export const CRDesktopSidebar: React.FC<CRDesktopSidebarProps> = ({
   return (
     <aside
       aria-label={isGR ? 'GR Portal Desktop Navigation' : 'CR Desktop Navigation'}
-      className="w-60 lg:w-68 xl:w-72 shrink-0 bg-[#FFFDF9] border-r border-[#E6D8C7] flex flex-col h-screen sticky top-0 select-none z-30 shadow-2xs"
+      className="w-60 lg:w-68 xl:w-72 shrink-0 bg-[#FFFDF9] border-r border-[#E6D8C7] flex flex-col h-dvh sticky top-0 select-none z-30 shadow-2xs"
     >
       {/* Brand Header */}
       <div className="p-5 border-b border-[#E6D8C7] bg-[#F8F0E5]/70">

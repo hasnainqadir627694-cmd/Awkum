@@ -487,7 +487,7 @@ test('Cases 5 & 6: Zero `new Notification(` usage in src/ and single root-scoped
   );
   assert.deepEqual(
     registerFiles.map((f) => path.relative(ROOT, f)),
-    ['src/main.tsx'],
+    [path.join('src', 'main.tsx')],
     'Only src/main.tsx should register the single root-scoped /sw.js'
   );
   const mainSrc = fs.readFileSync(path.join(ROOT, 'src/main.tsx'), 'utf8');

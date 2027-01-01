@@ -1,3 +1,5 @@
+import { directoryRequest } from './accountDirectory';
+import { apiFetch as fetch } from './apiFetch';
 import {
   AdminUser,
   UserRole,
@@ -661,21 +663,15 @@ export async function getAllRegisteredUsersFromFirestore(): Promise<AdminUser[]>
     }
   }
 
-  // Also query backend search endpoint to ensure newly registered Firebase Auth users are fetched
+  // Only merge Auth-only identities. Firestore owns academic roles and status.
   try {
-    const res = await fetch('/api/admin/search-users?q=');
-    if (res.ok) {
-      const serverData = await res.json();
-      if (Array.isArray(serverData?.users)) {
-        serverData.users.forEach((su: any) => {
-          if (su && su.email && su.email.includes('@') && su.status !== 'deleted' && !su.deleted) {
-            firestoreUsers.push(normalizeUserRecord(su.id || su.uid, su));
-          }
-        });
-      }
+    const { users } = await directoryRequest('search-users');
+    const known = new Set(firestoreUsers.map(user => user.email.toLowerCase()));
+    for (const user of users || []) {
+      if (!known.has(user.email.toLowerCase())) firestoreUsers.push(normalizeUserRecord(user.uid, user));
     }
-  } catch (e) {
-    // Non-blocking server sync
+  } catch {
+    // The Firestore directory remains usable during an API outage.
   }
 
   const merged = mergeUsers(INITIAL_USERS, firestoreUsers);
@@ -1833,36 +1829,6 @@ export async function resolveUserRole(
     }
 
   // 3e. Check backend server search endpoint if still not resolved (skipped cleanly offline)
-  if (!matchedUser && cleanId.includes('@') && !isBrowserNavigatorOffline()) {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const fetchTimer = controller ? setTimeout(() => controller.abort(), 2500) : null;
-    try {
-      const serverRes = await fetch(`/api/admin/search-users?q=${encodeURIComponent(cleanId)}`, {
-        signal: controller?.signal,
-      });
-      if (serverRes.ok) {
-        const serverData = await serverRes.json();
-        const found = serverData?.users?.find((u: any) => {
-          const isDeleted = u.status === 'deleted' || u.deleted === true;
-          const matchesEmail = u.email?.toLowerCase() === cleanId;
-          const matchesUid = verifiedUid && u.uid === verifiedUid;
-          return !isDeleted && (matchesUid || (!verifiedUid && matchesEmail));
-        });
-        if (found) {
-          matchedUser = normalizeUserRecord(found.id || found.uid, found);
-        }
-      } else if (serverRes.status >= 500) {
-        networkErrorEncountered = true;
-      }
-    } catch (e) {
-      networkErrorEncountered = true;
-    } finally {
-      if (fetchTimer !== null) clearTimeout(fetchTimer);
-    }
-  }
-
-  // 3f. If user is authenticated in Firebase Auth (verifiedUid or auth.currentUser) but has no Firestore users doc yet:
-  // NEVER auto-provision an unknown or pending-teacher account as a Student!
   if (!matchedUser && (verifiedUid || auth?.currentUser)) {
     const liveAuth = auth?.currentUser;
     const effectiveUid = verifiedUid || liveAuth?.uid || '';
@@ -2346,9 +2312,8 @@ export async function searchUsersInFirestoreOrServer(queryStr: string): Promise<
 
   // 3. Query server endpoint to catch any Firebase Auth users
   try {
-    const res = await fetch(`/api/admin/search-users?q=${encodeURIComponent(cleanQ)}`);
-    if (res.ok) {
-      const data = await res.json();
+    const data = await directoryRequest('search-users?q=' + encodeURIComponent(cleanQ));
+    if (data.users) {
       if (Array.isArray(data?.users)) {
         data.users.forEach((rawUser: any) => {
           if (rawUser && rawUser.email) {
@@ -3155,7 +3120,7 @@ export async function fetchAuditLogs(
 ): Promise<AuditLogItem[]> {
   if (!db) return [];
 
-  const boundedLimit = Math.max(10, Math.min(250, Math.floor(maxLogs || 100)));
+  const boundedLimit = Math.max(1, Math.min(250, Math.floor(maxLogs || 100)));
   const cacheKey = `admin:auditLogs:${boundedLimit}`;
   if (options?.forceRefresh) {
     invalidateSharedCache('admin:auditLogs');
@@ -3293,6 +3258,7 @@ export async function grantCRAccess(
   const cleanAdmin = adminEmail.trim().toLowerCase();
   const cleanTarget = targetEmailOrId.trim().toLowerCase();
   const cleanClass = assignedClass.trim();
+  if (!cleanClass) return { success: false, error: 'Select a valid section first.' };
 
   // 1. Authorize Master Admin
   if (!isAuthorizedMasterAdminActor(adminEmail)) {
@@ -3346,12 +3312,6 @@ export async function grantCRAccess(
     crRevocationReason: undefined,
   };
 
-  // Update in memory pool & notify
-  registeredUsersPool = mergeUsers(registeredUsersPool, [updatedUser]);
-  notifyUserSubscribers(registeredUsersPool);
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('classhub_user_role_changed', { detail: updatedUser }));
-  }
 
   // 4. Persist to Cloud Firestore: crAssignments (binding verified UID + Gmail) & users
   const assignmentDocId = `cr_${cleanTarget.replace(/[@.]/g, '_')}`;
@@ -3371,11 +3331,15 @@ export async function grantCRAccess(
     updatedAt: serverTimestamp(),
   };
 
-  if (db) {
+  if (!db) return { success: false, error: 'Firestore unavailable.' };
+  {
     try {
-      await setDoc(doc(db, 'crAssignments', assignmentDocId), assignmentRecord);
+      const roleBatch = writeBatch(db);
+      roleBatch.set(doc(db, 'crAssignments', assignmentDocId), assignmentRecord);
       const userPayload = {
-        ...updatedUser,
+        email: updatedUser.email, name: updatedUser.name, uid: effectiveUid,
+        assignedClass: cleanClass, isCR: true, role: 'cr', roles: ['student', 'cr'],
+        crAssignedAt: grantedAt, crAssignedBy: adminEmail,
         crStatus: 'active',
         crAcknowledged: false,
         crRevokedAt: null,
@@ -3383,10 +3347,10 @@ export async function grantCRAccess(
         updatedAt: serverTimestamp(),
       };
       const userDocRef = doc(db, 'users', updatedUser.email.replace(/[@.]/g, '_'));
-      await setDoc(userDocRef, userPayload, { merge: true });
+      roleBatch.set(userDocRef, userPayload, { merge: true });
 
       if (effectiveUid && !effectiveUid.startsWith('uid_')) {
-        await setDoc(doc(db, 'users', effectiveUid), userPayload, { merge: true }).catch(() => {});
+        roleBatch.set(doc(db, 'users', effectiveUid), userPayload, { merge: true });
       }
 
       // Synchronize classes collection to reflect the new assigned CR
@@ -3396,7 +3360,7 @@ export async function grantCRAccess(
           const cData = cDoc.data();
           const cLabel = `${cData.class || ''} ${cData.section || ''}`.trim().toLowerCase();
           if (cLabel === cleanClass.toLowerCase() || cDoc.id.toLowerCase().includes(cleanClass.toLowerCase().replace(/\s+/g, '_'))) {
-            await setDoc(
+            roleBatch.set(
               cDoc.ref,
               {
                 assignedCR: updatedUser.name,
@@ -3407,24 +3371,20 @@ export async function grantCRAccess(
             );
           }
         }
-      } catch (clsErr) {
-        console.info('[Auth Service] Class update notice:', clsErr);
-      }
+      } catch (error) { throw error; }
 
       // Cleanup any lingering stale crAssignment documents for this user with status 'revoked'
       try {
         const staleSnap = await getDocs(query(collection(db, 'crAssignments'), where('email', '==', cleanTarget)));
         for (const sDoc of staleSnap.docs) {
           if (sDoc.id !== assignmentDocId) {
-            await setDoc(sDoc.ref, { status: 'active', assignedClass: cleanClass, grantedAt, revokedAt: null, revokedBy: null }, { merge: true }).catch(() => {});
+            roleBatch.set(sDoc.ref, { status: 'revoked', revokedAt: grantedAt, revokedBy: adminEmail }, { merge: true });
           }
         }
-      } catch (staleErr) {
-        console.info('[Auth Service] Stale CR cleanup notice:', staleErr);
-      }
+      } catch (error) { throw error; }
 
       // Save to roleAssignments history collection
-      await addDoc(collection(db, 'roleAssignments'), {
+      roleBatch.set(doc(collection(db, 'roleAssignments')), {
         userId: updatedUser.id,
         userUid: effectiveUid,
         userEmail: updatedUser.email,
@@ -3436,7 +3396,7 @@ export async function grantCRAccess(
       });
 
       // Save to immutable roleAuditLogs
-      await addDoc(collection(db, 'roleAuditLogs'), {
+      roleBatch.set(doc(collection(db, 'roleAuditLogs')), {
         action: 'CR_ROLE_GRANTED',
         userUid: effectiveUid,
         userEmail: cleanTarget,
@@ -3444,25 +3404,19 @@ export async function grantCRAccess(
         assignedClass: cleanClass,
         performedBy: adminEmail,
         timestamp: serverTimestamp(),
-      }).catch(() => {});
+      });
+      await roleBatch.commit();
     } catch (err: any) {
-      console.warn('[Auth Service] Firestore sync notice:', err?.message || err);
+      return { success: false, error: err?.message || 'Role update failed.' };
     }
   }
 
-  // 6. Call backend server authorization endpoint
-  fetch('/api/admin/grant-cr', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      adminEmail,
-      targetUid: effectiveUid,
-      targetEmail: cleanTarget,
-      targetName: updatedUser.name,
-      targetStudentId: updatedUser.studentId,
-      assignedClass: cleanClass,
-    }),
-  }).catch(() => {});
+  // Update in memory pool & notify
+  registeredUsersPool = mergeUsers(registeredUsersPool, [updatedUser]);
+  notifyUserSubscribers(registeredUsersPool);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('classhub_user_role_changed', { detail: updatedUser }));
+  }
 
   // Record audit log
   await recordAuditLog({
@@ -3515,24 +3469,13 @@ export async function revokeCRAccess(
     crRevocationReason: reason,
   };
 
-  registeredUsersPool = registeredUsersPool.map((u) =>
-    u.email.toLowerCase() === cleanTarget ? revertedUser : u
-  );
-  notifyUserSubscribers(registeredUsersPool);
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('classhub_user_role_changed', { detail: revertedUser }));
-    try {
-      localStorage.removeItem(`awkum_cr_acked_${cleanTarget}`);
-      if (targetUser.uid) {
-        localStorage.removeItem(`awkum_cr_ack_${targetUser.uid}`);
-      }
-    } catch {}
-  }
 
-  if (db) {
+  if (!db) return { success: false, error: 'Firestore unavailable.' };
+  {
     try {
+      const roleBatch = writeBatch(db);
       const assignmentDocId = `cr_${cleanTarget.replace(/[@.]/g, '_')}`;
-      await setDoc(
+      roleBatch.set(
         doc(db, 'crAssignments', assignmentDocId),
         {
           status: 'revoked',
@@ -3549,14 +3492,14 @@ export async function revokeCRAccess(
         const crCol = collection(db, 'crAssignments');
         const crDocs = await getDocs(query(crCol, where('email', '==', cleanTarget)));
         for (const cd of crDocs.docs) {
-          await setDoc(cd.ref, { status: 'revoked', revokedAt, revokedBy: adminEmail, revocationReason: reason, updatedAt: serverTimestamp() }, { merge: true });
+          roleBatch.set(cd.ref, { status: 'revoked', revokedAt, revokedBy: adminEmail, revocationReason: reason, updatedAt: serverTimestamp() }, { merge: true });
         }
-      } catch {}
+      } catch (error) { throw error; }
 
       const userDocRef = doc(db, 'users', cleanTarget.replace(/[@.]/g, '_'));
-      const slugDocSnap = await getDoc(userDocRef).catch(() => null);
+      const slugDocSnap = await getDoc(userDocRef);
       if (slugDocSnap?.exists() || !targetUser.uid || targetUser.uid.startsWith('uid_')) {
-        await setDoc(userDocRef, {
+        roleBatch.set(userDocRef, {
           email: cleanTarget,
           ...(targetUser.uid && !targetUser.uid.startsWith('uid_') ? { uid: targetUser.uid } : {}),
           role: 'student',
@@ -3571,7 +3514,7 @@ export async function revokeCRAccess(
       }
 
       if (targetUser.uid && !targetUser.uid.startsWith('uid_')) {
-        await setDoc(doc(db, 'users', targetUser.uid), {
+        roleBatch.set(doc(db, 'users', targetUser.uid), {
           role: 'student',
           roles: ['student'],
           isCR: false,
@@ -3580,19 +3523,19 @@ export async function revokeCRAccess(
           crRevokedBy: adminEmail,
           crRevocationReason: reason,
           updatedAt: serverTimestamp(),
-        }, { merge: true }).catch(() => {});
+        }, { merge: true });
       }
 
       // Clear from classes collection using targeted query
       try {
         const clsSnap = await getDocs(query(collection(db, 'classes'), where('assignedCREmail', '==', cleanTarget)));
         for (const cDoc of clsSnap.docs) {
-          await setDoc(cDoc.ref, { assignedCR: null, assignedCREmail: null, updatedAt: serverTimestamp() }, { merge: true });
+          roleBatch.set(cDoc.ref, { assignedCR: null, assignedCREmail: null, updatedAt: serverTimestamp() }, { merge: true });
         }
-      } catch {}
+      } catch (error) { throw error; }
 
       // Add to roleAssignments log
-      await addDoc(collection(db, 'roleAssignments'), {
+      roleBatch.set(doc(collection(db, 'roleAssignments')), {
         userId: targetUser.id,
         userUid: targetUser.uid || '',
         userEmail: cleanTarget,
@@ -3602,10 +3545,10 @@ export async function revokeCRAccess(
         revocationReason: reason,
         assignedBy: adminEmail,
         timestamp: serverTimestamp(),
-      }).catch(() => {});
+      });
 
       // Add to roleAuditLogs
-      await addDoc(collection(db, 'roleAuditLogs'), {
+      roleBatch.set(doc(collection(db, 'roleAuditLogs')), {
         action: 'CR_ROLE_REVOKED',
         userUid: targetUser.uid || '',
         userEmail: cleanTarget,
@@ -3614,23 +3557,26 @@ export async function revokeCRAccess(
         reason,
         performedBy: adminEmail,
         timestamp: serverTimestamp(),
-      }).catch(() => {});
-    } catch (err) {
-      console.info('[Auth Service] Revoke sync notice:', err);
+      });
+      await roleBatch.commit();
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Role update failed.' };
     }
   }
 
-  // Sync revocation across active sessions via server-side endpoint
-  fetch('/api/admin/revoke-cr', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      adminEmail,
-      targetUid: targetUser.uid,
-      targetEmail: cleanTarget,
-      reason,
-    }),
-  }).catch(() => {});
+  registeredUsersPool = registeredUsersPool.map((u) =>
+    u.email.toLowerCase() === cleanTarget ? revertedUser : u
+  );
+  notifyUserSubscribers(registeredUsersPool);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('classhub_user_role_changed', { detail: revertedUser }));
+    try {
+      localStorage.removeItem(`awkum_cr_acked_${cleanTarget}`);
+      if (targetUser.uid) {
+        localStorage.removeItem(`awkum_cr_ack_${targetUser.uid}`);
+      }
+    } catch {}
+  }
 
   await recordAuditLog({
     action: 'CR Privileges Revoked',
@@ -4746,12 +4692,6 @@ export async function grantTeacherAccess(
     teacherRevocationSubject: undefined,
   };
 
-  registeredUsersPool = mergeUsers(registeredUsersPool, [updatedUser]);
-
-  notifyUserSubscribers(registeredUsersPool);
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('classhub_user_role_changed', { detail: updatedUser }));
-  }
 
   const assignmentDocId = `teacher_${cleanTarget.replace(/[@.]/g, '_')}`;
   const assignmentRecord = {
@@ -4770,9 +4710,11 @@ export async function grantTeacherAccess(
     revocationReason: null,
   };
 
-  if (db) {
+  if (!db) return { success: false, error: 'Firestore unavailable.' };
+  {
     try {
-      await setDoc(doc(db, 'teacherAssignments', assignmentDocId), assignmentRecord);
+      const roleBatch = writeBatch(db);
+      roleBatch.set(doc(db, 'teacherAssignments', assignmentDocId), assignmentRecord);
       const userGrantPayload = {
         uid: effectiveUid,
         role: 'teacher',
@@ -4792,10 +4734,10 @@ export async function grantTeacherAccess(
         teacherRevocationSubject: null,
         updatedAt: serverTimestamp(),
       };
-      await setDoc(doc(db, 'users', cleanTarget.replace(/[@.]/g, '_')), userGrantPayload, { merge: true });
+      roleBatch.set(doc(db, 'users', cleanTarget.replace(/[@.]/g, '_')), userGrantPayload, { merge: true });
       if (effectiveUid && !effectiveUid.startsWith('uid_')) {
-        await setDoc(doc(db, 'users', effectiveUid), userGrantPayload, { merge: true }).catch(() => {});
-        await setDoc(
+        roleBatch.set(doc(db, 'users', effectiveUid), userGrantPayload, { merge: true });
+        roleBatch.set(
           doc(db, 'teacherProfiles', effectiveUid),
           {
             uid: effectiveUid,
@@ -4807,9 +4749,9 @@ export async function grantTeacherAccess(
             updatedAt: grantedAt,
           },
           { merge: true }
-        ).catch(() => {});
+        );
       }
-      await addDoc(collection(db, 'roleAssignments'), {
+      roleBatch.set(doc(collection(db, 'roleAssignments')), {
         userId: updatedUser.id,
         userEmail: updatedUser.email,
         userName: updatedUser.name,
@@ -4818,9 +4760,17 @@ export async function grantTeacherAccess(
         assignedBy: adminEmail,
         timestamp: serverTimestamp(),
       });
-    } catch (err) {
-      console.info('[Auth Service] Teacher grant sync notice:', err);
+      await roleBatch.commit();
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Role update failed.' };
     }
+  }
+
+  registeredUsersPool = mergeUsers(registeredUsersPool, [updatedUser]);
+
+  notifyUserSubscribers(registeredUsersPool);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('classhub_user_role_changed', { detail: updatedUser }));
   }
 
   await recordAuditLog({
@@ -4874,18 +4824,13 @@ export async function revokeTeacherAccess(
     assignedClasses: [],
   };
 
-  registeredUsersPool = registeredUsersPool.map((u) =>
-    u.email.toLowerCase() === cleanTarget ? revertedUser : u
-  );
-  notifyUserSubscribers(registeredUsersPool);
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('classhub_user_role_changed', { detail: revertedUser }));
-  }
 
-  if (db) {
+  if (!db) return { success: false, error: 'Firestore unavailable.' };
+  {
     try {
+      const roleBatch = writeBatch(db);
       const assignmentDocId = `teacher_${cleanTarget.replace(/[@.]/g, '_')}`;
-      await setDoc(
+      roleBatch.set(
         doc(db, 'teacherAssignments', assignmentDocId),
         {
           status: 'revoked',
@@ -4911,14 +4856,14 @@ export async function revokeTeacherAccess(
           for (const tDoc of snap.docs) {
             if (seenT.has(tDoc.id)) continue;
             seenT.add(tDoc.id);
-            await setDoc(
+            roleBatch.set(
               tDoc.ref,
               { status: 'revoked', revokedAt, revokedBy: adminEmail, revocationReason: reason, assignedSubjects: [] },
               { merge: true }
             );
           }
         }
-      } catch (e) {}
+      } catch (e) { throw e; }
 
       // Revoke active subjectTeacherAssignments for this teacher via targeted queries
       try {
@@ -4934,14 +4879,14 @@ export async function revokeTeacherAccess(
           for (const staDoc of snap.docs) {
             if (seenSta.has(staDoc.id)) continue;
             seenSta.add(staDoc.id);
-            await setDoc(
+            roleBatch.set(
               staDoc.ref,
               { status: 'revoked', revokedAt, revokedBy: adminEmail, revocationReason: reason },
               { merge: true }
             );
           }
         }
-      } catch (e) {}
+      } catch (e) { throw e; }
 
       // Revoke invitations reserved or claimed by this teacher via targeted queries
       try {
@@ -4958,10 +4903,10 @@ export async function revokeTeacherAccess(
           for (const invDoc of snap.docs) {
             if (seenInv.has(invDoc.id)) continue;
             seenInv.add(invDoc.id);
-            await setDoc(invDoc.ref, { status: 'revoked', revokedAt, revokedBy: adminEmail }, { merge: true });
+            roleBatch.set(invDoc.ref, { status: 'revoked', revokedAt, revokedBy: adminEmail }, { merge: true });
           }
         }
-      } catch (e) {}
+      } catch (e) { throw e; }
 
       // Update all variations of this user document in users collection
       const userRevokeWrite = {
@@ -4978,10 +4923,10 @@ export async function revokeTeacherAccess(
         assignedClasses: [],
         updatedAt: serverTimestamp(),
       };
-      await setDoc(doc(db, 'users', cleanTarget.replace(/[@.]/g, '_')), userRevokeWrite, { merge: true });
+      roleBatch.set(doc(db, 'users', cleanTarget.replace(/[@.]/g, '_')), userRevokeWrite, { merge: true });
       if (targetUser.uid && !targetUser.uid.startsWith('uid_')) {
-        await setDoc(doc(db, 'users', targetUser.uid), userRevokeWrite, { merge: true }).catch(() => {});
-        await setDoc(
+        roleBatch.set(doc(db, 'users', targetUser.uid), userRevokeWrite, { merge: true });
+        roleBatch.set(
           doc(db, 'teacherProfiles', targetUser.uid),
           {
             uid: targetUser.uid,
@@ -4990,25 +4935,35 @@ export async function revokeTeacherAccess(
             updatedAt: revokedAt,
           },
           { merge: true }
-        ).catch(() => {});
+        );
       }
       try {
         const uSnap = await getDocs(query(collection(db, 'users'), where('email', '==', cleanTarget)));
         for (const uDoc of uSnap.docs) {
-          await setDoc(uDoc.ref, userRevokeWrite, { merge: true });
+          roleBatch.set(uDoc.ref, userRevokeWrite, { merge: true });
         }
-      } catch (e) {}
+      } catch (e) { throw e; }
 
+      await roleBatch.commit();
       // Vacate and unassign all subjects associated with this revoked teacher
-      await vacateSubjectsForTeacher({
+      const vacancy = await vacateSubjectsForTeacher({
         teacherEmail: cleanTarget,
         teacherUid: targetUser.uid,
         adminEmail,
         reason,
-      }).catch((e) => console.info('[Auth Service] Vacate subjects notice:', e));
-    } catch (err) {
-      console.info('[Auth Service] Revoke teacher sync notice:', err);
+      });
+      if (!vacancy.success) throw new Error(vacancy.error || 'Subject cleanup failed.');
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Role update failed.' };
     }
+  }
+
+  registeredUsersPool = registeredUsersPool.map((u) =>
+    u.email.toLowerCase() === cleanTarget ? revertedUser : u
+  );
+  notifyUserSubscribers(registeredUsersPool);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('classhub_user_role_changed', { detail: revertedUser }));
   }
 
   await recordAuditLog({
@@ -5040,7 +4995,7 @@ export async function deleteUserAccountCompletely(
 ): Promise<{ success: boolean; error?: string }> {
   const cleanAdmin = (adminEmail || '').trim().toLowerCase();
   const cleanTargetEmail = (targetUser?.email || '').trim().toLowerCase();
-  const cleanTargetUid = (targetUser?.uid || '').trim();
+  let cleanTargetUid = (targetUser?.uid || '').trim();
 
   if (!isAuthorizedMasterAdminActor(adminEmail)) {
     return { success: false, error: 'Unauthorized: Only Master Administrator can delete user accounts.' };
@@ -5056,21 +5011,17 @@ export async function deleteUserAccountCompletely(
 
   const nowIso = new Date().toISOString();
 
-  // 1. Call Backend Server to delete from Firebase Authentication and in-memory caches
+  if (!db) return { success: false, error: 'Firestore unavailable.' };
   try {
-    await fetch('/api/admin/delete-auth-user', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        adminEmail: cleanAdmin,
-        targetUid: cleanTargetUid,
-        targetEmail: cleanTargetEmail,
-        reason,
-      }),
+    const deleted = await directoryRequest('delete-auth-user', {
+      targetUid: cleanTargetUid, targetEmail: cleanTargetEmail, reason,
     });
-  } catch (serverErr) {
-    console.info('[Auth Service] Backend delete notice:', serverErr);
+    if (!deleted.uid) throw new Error('Account deletion was not confirmed.');
+    cleanTargetUid = deleted.uid;
+  } catch (error: any) {
+    return { success: false, error: error.message };
   }
+  const incomplete = new Set<string>();
 
   // 2. Revoke any active roles in crAssignments via targeted queries
   if (db) {
@@ -5101,6 +5052,7 @@ export async function deleteUserAccountCompletely(
         }
       }
     } catch (crErr) {
+      incomplete.add('crErr');
       console.info('[Auth Service] CR revocation notice:', crErr);
     }
   }
@@ -5134,19 +5086,22 @@ export async function deleteUserAccountCompletely(
         }
       }
     } catch (teacherErr) {
+      incomplete.add('teacherErr');
       console.info('[Auth Service] Teacher assignment revocation notice:', teacherErr);
     }
   }
 
   // 4. Vacate all subjects assigned to this teacher (PRESERVING documents, assignments, submissions, attendance)
   try {
-    await vacateSubjectsForTeacher({
+    const vacancy = await vacateSubjectsForTeacher({
       teacherUid: cleanTargetUid,
       teacherEmail: cleanTargetEmail,
       adminEmail: cleanAdmin,
       reason: `Account Deleted Completely: ${reason}`,
     });
+    if (!vacancy.success) incomplete.add('subjects');
   } catch (subjErr) {
+    incomplete.add('subjErr');
     console.info('[Auth Service] Vacate subjects notice:', subjErr);
   }
 
@@ -5198,6 +5153,7 @@ export async function deleteUserAccountCompletely(
         }
       }
     } catch (invErr) {
+      incomplete.add('invErr');
       console.info('[Auth Service] Invitation cleanup notice:', invErr);
     }
   }
@@ -5239,13 +5195,17 @@ export async function deleteUserAccountCompletely(
             });
           }
         } catch (docErr) {
+          incomplete.add('docErr');
           console.info(`[Auth Service] Notice purging doc ${docId}:`, docErr);
         }
       }
     } catch (archiveErr) {
+      incomplete.add('archiveErr');
       console.info('[Auth Service] Archive/purge notice:', archiveErr);
     }
   }
+
+  if (incomplete.size) return { success: false, error: 'Auth account deleted, but some Firestore records need cleanup. Check the registry before retrying.' };
 
   // 7. Remove from local memory pool and notify subscribers
   registeredUsersPool = registeredUsersPool.filter(
@@ -5269,9 +5229,12 @@ export async function deleteUserAccountCompletely(
         { merge: true }
       );
     } catch (statsErr) {
+      incomplete.add('statsErr');
       console.info('[Auth Service] Stats update notice:', statsErr);
     }
   }
+
+  if (incomplete.size) return { success: false, error: 'Account deleted. Refresh the registry to repair aggregate statistics.' };
 
   // 9. Dispatch custom events for reactive UI updates
   if (typeof window !== 'undefined') {
@@ -5305,37 +5268,30 @@ export async function reconcileAllAccountsWithAuth(
     return { success: false, reconciledCount: 0, vacatedSubjectsCount: 0, message: 'Unauthorized: Master Admin only.' };
   }
 
-  // 1. Call server reconcile endpoint
-  try {
-    await fetch('/api/admin/reconcile-auth', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ adminEmail: cleanAdmin }),
-    });
-  } catch (e) {}
-
+  if (!db) return { success: false, reconciledCount: 0, vacatedSubjectsCount: 0, message: 'Firestore unavailable.' };
   let reconciledCount = 0;
   let vacatedSubjectsCount = 0;
 
   if (db) {
     try {
-      // 2. Fetch all user docs in Firestore
+      const { users } = await directoryRequest('reconcile-auth', {});
+      if (!Array.isArray(users)) throw new Error('Incomplete Auth directory.');
+      const activeUids = new Set(users.map(user => user.uid));
+      const activeEmails = new Set(users.map(user => user.email.toLowerCase()));
       const usersSnap = await getDocs(collection(db, 'users'));
-      const activeUids = new Set<string>();
-      const activeEmails = new Set<string>();
-
+      const freshUsers: AdminUser[] = [];
       for (const d of usersSnap.docs) {
         const data = d.data();
-        if (data.status === 'deleted' || data.deleted === true) {
-          reconciledCount++;
-          continue;
+        if (data.status === 'deleted' || data.deleted || data.accountStatus === 'deleted') continue;
+        const user = normalizeUserRecord(d.id, data);
+        if (user.email) {
+          freshUsers.push(user);
+          activeEmails.add(user.email.toLowerCase());
         }
-        const email = (data.email || (d.id.includes('@') ? d.id : '')).trim().toLowerCase();
-        const uid = (data.uid || (!d.id.includes('@') && !d.id.includes('_') ? d.id : '')).trim();
-        if (email) activeEmails.add(email);
-        if (uid) activeUids.add(uid);
+        if (data.uid) activeUids.add(data.uid);
+        activeUids.add(d.id);
       }
-
+      reconciledCount = users.length;
       // 3. Check all subjects: if assigned to an orphaned or missing teacher, vacate!
       const subjectsSnap = await getDocs(collection(db, 'subjects'));
       for (const sDoc of subjectsSnap.docs) {
@@ -5348,7 +5304,7 @@ export async function reconcileAllAccountsWithAuth(
           const uidExists = tUid ? activeUids.has(tUid) : false;
           const emailExists = tEmail ? activeEmails.has(tEmail) : false;
 
-          if (!uidExists && !emailExists) {
+          if (tUid && tEmail && !uidExists && !emailExists) {
             // Orphaned teacher on subject! Vacate both private subject and sanitized public projection atomically!
             const vacateBatch = writeBatch(db);
             vacateBatch.set(
@@ -5381,8 +5337,9 @@ export async function reconcileAllAccountsWithAuth(
       }
 
       // 4. Reload fresh users and compute accurate aggregate stats
-      const freshUsers = await getAllRegisteredUsersFromFirestore();
-      const updatedStats = computeLocalStats(freshUsers);
+      registeredUsersPool = mergeUsers(INITIAL_USERS, freshUsers);
+      notifyUserSubscribers(registeredUsersPool);
+      const updatedStats = computeLocalStats(registeredUsersPool);
       await setDoc(
         doc(db, 'aggregates', 'userStats'),
         {

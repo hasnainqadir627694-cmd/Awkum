@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './apiFetch';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import { recordAuditLog } from './authService';

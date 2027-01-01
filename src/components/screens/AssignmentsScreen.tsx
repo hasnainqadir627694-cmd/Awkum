@@ -1,3 +1,4 @@
+import { StudentHeading } from '../common/StudentHeading';
 import React, { useState } from 'react';
 import {
   Clock,
@@ -134,17 +135,10 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
   };
 
   return (
-    <div className="space-y-4 pb-20 lg:pb-8">
+    <div className="space-y-4 lg:pb-8">
       {/* Title & Overview */}
-      <div className="flex items-center justify-between pt-1">
-        <div>
-          <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#38271C]">
-            Assignments &amp; Tasks
-          </h2>
-          <p className="text-xs font-medium text-[#806A56] mt-0.5">
-            Course problem sets, homework, voice guidelines, and submissions
-          </p>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+        <StudentHeading page="Assignments" title="Assignments &amp; Tasks" />
       </div>
 
       {/* Controlled Manual Refresh Control & Sync Status */}

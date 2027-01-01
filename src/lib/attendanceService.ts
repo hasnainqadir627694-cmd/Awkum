@@ -12,6 +12,8 @@ import {
   orderBy,
   getDocs,
   onSnapshot,
+  or,
+  type QuerySnapshot,
   serverTimestamp,
 } from 'firebase/firestore';
 import { isSnapshotFromCache, recordListenerStart, recordOneShotRead } from './clientFirestoreMetrics';
@@ -1217,6 +1219,7 @@ export function subscribeToClassAttendance(
   options?: {
     sectionId?: string;
     liveWindowDays?: number;
+    recentOnly?: boolean;
     pauseOnHidden?: boolean;
     gracePeriodMs?: number;
   }
@@ -1228,7 +1231,8 @@ export function subscribeToClassAttendance(
       ? Math.min(30, Math.round(options.liveWindowDays))
       : ATTENDANCE_LIVE_WINDOW_DAYS;
   const cutoffDate = getRollingAttendanceCutoffDateStr(effectiveLiveDays);
-  const initialArchive = readPersistedAttendanceArchive(cleanClass);
+  const recentOnly = options?.recentOnly === true;
+  const initialArchive = recentOnly ? null : readPersistedAttendanceArchive(cleanClass);
 
   // Initial callback with memory + persisted archive cache
   const memorySessions = Array.from(sessionsStore.values()).filter(
@@ -1243,8 +1247,9 @@ export function subscribeToClassAttendance(
     return () => {};
   }
 
-  const channelKey =
-    effectiveLiveDays !== ATTENDANCE_LIVE_WINDOW_DAYS
+  const channelKey = recentOnly
+    ? `attendanceSessions:class:${cleanClass.toLowerCase()}:recent:${effectiveLiveDays}`
+    : effectiveLiveDays !== ATTENDANCE_LIVE_WINDOW_DAYS
       ? `attendanceSessions:class:${cleanClass.toLowerCase()}:d${effectiveLiveDays}`
       : `attendanceSessions:class:${cleanClass.toLowerCase()}`;
 
@@ -1268,7 +1273,7 @@ export function subscribeToClassAttendance(
         const merged = mergeAttendanceSessionWindows(currentArchive, currentLive);
         // Roll any aged-out live sessions (< cutoffDate) into the persisted archive locally without extra reads
         const agedLive = currentLive.filter((s) => s.date && s.date < cutoffDate);
-        if (agedLive.length > 0) {
+        if (!recentOnly && agedLive.length > 0) {
           const nextArchive = mergeAttendanceSessionWindows(currentArchive, agedLive).filter(
             (s) => s.date && s.date < cutoffDate
           );
@@ -1281,7 +1286,7 @@ export function subscribeToClassAttendance(
 
       const syncArchive = async (targetRevMs: number) => {
         const loaded = await fetchClassAttendanceArchiveOnce(cleanClass, cutoffDate, targetRevMs);
-        if (disposed) return;
+        if (disposed || targetRevMs < latestKnownRevisionMs) return;
         currentArchive = loaded;
         if (targetRevMs > latestKnownRevisionMs) {
           latestKnownRevisionMs = targetRevMs;
@@ -1365,19 +1370,30 @@ export function subscribeToClassAttendance(
           );
         };
 
-        void syncArchive(latestKnownRevisionMs);
-
-        unsubSync = subscribeToSectionContentSync(
-          { sectionId: cleanSectionId || undefined, classId: cleanClass },
-          (syncDoc) => {
-            if (disposed || !syncDoc) return;
-            const revMs = resolveSyncTimestampForChannel(syncDoc, 'attendanceHistory');
-            if (revMs > latestKnownRevisionMs) {
-              latestKnownRevisionMs = revMs;
-              void syncArchive(revMs);
+        // Let the section revision arrive before starting a cold archive read.
+        // Fall back if the sync document is offline, missing or inaccessible.
+        let archiveTimer: ReturnType<typeof setTimeout> | undefined;
+        if (!recentOnly) {
+          let requestedRevision = -1;
+          const requestArchive = () => {
+            clearTimeout(archiveTimer);
+            if (disposed || requestedRevision >= latestKnownRevisionMs) return;
+            requestedRevision = latestKnownRevisionMs;
+            void syncArchive(requestedRevision);
+          };
+          archiveTimer = setTimeout(requestArchive, 500);
+          unsubSync = subscribeToSectionContentSync(
+            { sectionId: cleanSectionId || undefined, classId: cleanClass },
+            (syncDoc) => {
+              if (disposed || !syncDoc) return;
+              const revMs = resolveSyncTimestampForChannel(syncDoc, 'attendanceHistory');
+              if (revMs > latestKnownRevisionMs) {
+                latestKnownRevisionMs = revMs;
+                requestArchive();
+              }
             }
-          }
-        );
+          );
+        }
 
         if (auth && !auth.currentUser) {
           void waitForFirebaseAuthReady(auth).then(() => {
@@ -1389,6 +1405,7 @@ export function subscribeToClassAttendance(
 
         return () => {
           disposed = true;
+          clearTimeout(archiveTimer);
           unsubAuthRetry?.();
           unsub?.();
           unsubSync?.();
@@ -1445,6 +1462,7 @@ export function subscribeToClassAttendance(
             sessionsStore.set(item.id, item);
           });
         }
+        if (recentOnly) return liveResults;
         const archived = await fetchClassAttendanceArchiveOnce(cleanClass, cutoffDate);
         return mergeAttendanceSessionWindows(archived, liveResults);
       },
@@ -1912,6 +1930,16 @@ export function subscribeToRealClassStudents(
       onUpdate(studentList);
     };
 
+    // Enrollment snapshots can arrive before the users query (or its server update).
+    let hydrationTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleHydration = () => {
+      clearTimeout(hydrationTimer);
+      if (!hasUsersSnapshot || cancelled || !latestEnrollments.length) return;
+      hydrationTimer = setTimeout(() => {
+        if (!cancelled) void hydrateMissingEnrolledUsers(latestEnrollments);
+      }, 350);
+    };
+
     const hydrateMissingEnrolledUsers = async (enrollments: StudentEnrollment[]) => {
       const knownUserKeys = new Set<string>();
       for (const u of latestUsers) {
@@ -1996,6 +2024,43 @@ export function subscribeToRealClassStudents(
     const useDualClassFallback = !isTeacherScoped || !scopedSectionId;
     const effectiveFallbackClass = useDualClassFallback ? fallbackAssignedClass : '';
 
+    // Both roster fields often point to the same documents. Preserve the two
+    // original 250-row limits if the union fills up or legacy rules reject OR.
+    const listenRoster = (
+      name: 'users' | 'studentEnrollments',
+      receive: (snapshot: QuerySnapshot, scope: 'section' | 'class' | 'both') => void,
+      onError: () => void
+    ) => {
+      const ref = collection(db!, name);
+      const section = where('sectionId', '==', scopedSectionId);
+      const legacy = where('assignedClass', '==', effectiveFallbackClass);
+      let stopped = false;
+      let split = false;
+      let union: (() => void) | undefined;
+      const stops: Array<() => void> = [];
+      const separate = () => {
+        if (stopped || split) return;
+        split = true;
+        union?.();
+        if (scopedSectionId) stops.push(onSnapshot(query(ref, section, limit(250)),
+          snap => receive(snap, 'section'), onError));
+        if (effectiveFallbackClass) stops.push(onSnapshot(query(ref, legacy, limit(250)),
+          snap => receive(snap, 'class'), onError));
+      };
+      if (scopedSectionId && effectiveFallbackClass) {
+        union = onSnapshot(query(ref, or(section, legacy), limit(250)), snap => {
+          if (stopped || split) return;
+          if (snap.size >= 250) separate();
+          else receive(snap, 'both');
+        }, separate);
+      } else separate();
+      return () => {
+        stopped = true;
+        if (!split) union?.();
+        stops.forEach(stop => stop());
+      };
+    };
+
     const usersChannelKey =
       scopedSectionId && effectiveFallbackClass
         ? `roster:users:sec_cls:${scopedSectionId}:${effectiveFallbackClass.toLowerCase()}`
@@ -2050,56 +2115,27 @@ export function subscribeToRealClassStudents(
           emit(Array.from(merged.values()));
         };
 
-        const unsubSec = scopedSectionId
-          ? onSnapshot(
-              query(collection(db, 'users'), where('sectionId', '==', scopedSectionId), limit(250)),
-              (snapshot) => {
-                tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
-                bySecParsed.clear();
-                snapshot.forEach((d) => {
-                  const p = parseRosterUserDoc(d);
-                  if (p) bySecParsed.set(p.uid || p.id, p);
-                });
-                emitMerged();
-              },
-              (err) => {
-                console.info('[Attendance Service] Real students section listener notice:', err.message);
-                emitMerged();
-              }
-            )
-          : null;
-
-        const unsubClass = effectiveFallbackClass
-          ? onSnapshot(
-              query(collection(db, 'users'), where('assignedClass', '==', effectiveFallbackClass), limit(250)),
-              (snapshot) => {
-                tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
-                byClassParsed.clear();
-                snapshot.forEach((d) => {
-                  const p = parseRosterUserDoc(d);
-                  if (p) byClassParsed.set(p.uid || p.id, p);
-                });
-                emitMerged();
-              },
-              (err) => {
-                console.info('[Attendance Service] Real students class listener notice:', err.message);
-                emitMerged();
-              }
-            )
-          : null;
-
+        const stop = listenRoster('users', (snapshot, scope) => {
+          tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+          if (scope !== 'class') bySecParsed.clear();
+          if (scope !== 'section') byClassParsed.clear();
+          snapshot.forEach(d => {
+            const item = parseRosterUserDoc(d);
+            if (!item) return;
+            const isSection = scope === 'section' || (scope === 'both' && d.get('sectionId') === scopedSectionId);
+            (isSection ? bySecParsed : byClassParsed).set(item.uid || item.id, item);
+          });
+          emitMerged();
+        }, emitMerged);
         return () => {
-          if (unsubSec) unsubSec();
-          if (unsubClass) unsubClass();
+          stop();
           tracker.recordEnd();
         };
       },
       (parsed) => {
         latestUsers = parsed;
         hasUsersSnapshot = true;
-        if (latestEnrollments.length > 0) {
-          void hydrateMissingEnrolledUsers(latestEnrollments);
-        }
+        scheduleHydration();
         recomputeRoster();
       },
       {
@@ -2182,55 +2218,26 @@ export function subscribeToRealClassStudents(
               };
             };
 
-            const unsubSecEnr = scopedSectionId
-              ? onSnapshot(
-                  query(collection(db, 'studentEnrollments'), where('sectionId', '==', scopedSectionId), limit(250)),
-                  (snapshot) => {
-                    tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
-                    bySecEnrollments.clear();
-                    snapshot.forEach((d) => {
-                      const enr = parseEnrollmentDoc(d);
-                      if (enr) bySecEnrollments.set(enr.studentUid || enr.id, enr);
-                    });
-                    emitMergedEnrollments();
-                  },
-                  () => {
-                    emitMergedEnrollments();
-                  }
-                )
-              : null;
-
-            const unsubClassEnr = effectiveFallbackClass
-              ? onSnapshot(
-                  query(
-                    collection(db, 'studentEnrollments'),
-                    where('assignedClass', '==', effectiveFallbackClass),
-                    limit(250)
-                  ),
-                  (snapshot) => {
-                    tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
-                    byClassEnrollments.clear();
-                    snapshot.forEach((d) => {
-                      const enr = parseEnrollmentDoc(d);
-                      if (enr) byClassEnrollments.set(enr.studentUid || enr.id, enr);
-                    });
-                    emitMergedEnrollments();
-                  },
-                  () => {
-                    emitMergedEnrollments();
-                  }
-                )
-              : null;
-
+            const stop = listenRoster('studentEnrollments', (snapshot, scope) => {
+              tracker.recordSnapshot(snapshot.size, isSnapshotFromCache(snapshot));
+              if (scope !== 'class') bySecEnrollments.clear();
+              if (scope !== 'section') byClassEnrollments.clear();
+              snapshot.forEach(d => {
+                const item = parseEnrollmentDoc(d);
+                if (!item) return;
+                const isSection = scope === 'section' || (scope === 'both' && d.get('sectionId') === scopedSectionId);
+                (isSection ? bySecEnrollments : byClassEnrollments).set(item.studentUid || item.id, item);
+              });
+              emitMergedEnrollments();
+            }, emitMergedEnrollments);
             return () => {
-              if (unsubSecEnr) unsubSecEnr();
-              if (unsubClassEnr) unsubClassEnr();
+              stop();
               tracker.recordEnd();
             };
           },
           (list) => {
             latestEnrollments = list;
-            void hydrateMissingEnrolledUsers(list);
+            scheduleHydration();
             recomputeRoster();
           },
           {
@@ -2292,6 +2299,7 @@ export function subscribeToRealClassStudents(
 
     return () => {
       cancelled = true;
+      clearTimeout(hydrationTimer);
       unsubUsers();
       unsubEnrollments();
     };

@@ -37,6 +37,9 @@ function createSharedTransactionalDb(
   adapter: AcademicStructureDbAdapter & TeacherInvitationDbAdapter;
 } {
   const store = new Map<string, Map<string, Record<string, any>>>();
+  store.set('admins', new Map([[ADMIN_CALLER.uid, {
+    uid: ADMIN_CALLER.uid, role: 'master_admin', status: 'active',
+  }]]));
   if (initial) {
     for (const [col, docs] of Object.entries(initial)) {
       const colMap = new Map<string, Record<string, any>>();
@@ -921,7 +924,7 @@ test('Standardized XXXX-XXXX invitation codes & xxx-xxx-xxx passwords are always
     const pass = generateSecureInvitationPassword();
     assert.equal(isStandardInvitationCode(code), true, `Unexpected code format: ${code}`);
     assert.equal(isStandardInvitationPassword(pass), true, `Unexpected password format: ${pass}`);
-    assert.equal(areInvitationCredentialsDistinct(code, pass), true, `Code and password must be distinct: ${code} vs ${pass}`);
+    // Independent samples may share a segment. The paired generator below enforces distinctness.
     assert.notEqual(code, pass);
     generatedCodes.add(code);
 

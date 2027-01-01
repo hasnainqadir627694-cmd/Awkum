@@ -960,7 +960,7 @@ test('Phase 4 Case 15: First valid class at 09:00 AM triggers T-30m reminder at 
   }
 });
 
-test('Phase 4 Case 16: Second and third classes (10:30 AM, 12:00 PM) do NOT trigger T-30m reminders for students or teachers', async () => {
+test('Phase 4 Case 16: Second and third classes (10:30 AM, 12:00 PM) trigger T-30m reminders only for teachers', async () => {
   let now = pktMs(MON, '07:30');
   const srv = await startTestServer({ nowMs: () => now });
   try {
@@ -980,7 +980,7 @@ test('Phase 4 Case 16: Second and third classes (10:30 AM, 12:00 PM) do NOT trig
     });
     const b2 = await r2.json();
     assert.equal(b2.pre30AlertsTriggered, 0);
-    assert.equal(b2.teacherPre30AlertsTriggered, 0);
+    assert.equal(b2.teacherPre30AlertsTriggered, 1);
 
     now = pktMs(MON, '11:30'); // T-30m for 3rd class (12:00)
     const r3 = await fetch(`${srv.baseUrl}/api/notifications/scheduler/tick`, {
@@ -990,8 +990,8 @@ test('Phase 4 Case 16: Second and third classes (10:30 AM, 12:00 PM) do NOT trig
     });
     const b3 = await r3.json();
     assert.equal(b3.pre30AlertsTriggered, 0);
-    assert.equal(b3.teacherPre30AlertsTriggered, 0);
-    assert.equal(srv.sentPushes.length, 0);
+    assert.equal(b3.teacherPre30AlertsTriggered, 1);
+    assert.equal(srv.sentPushes.length, 2);
   } finally {
     await srv.close();
   }

@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './apiFetch';
 import type { RecurringSchedule, ScheduleOverrideItem } from './scheduleEngine';
 import type { ProfileImageMetadata } from '../data/adminData';
 import type { AssignmentItem } from '../data/portalData';

@@ -71,7 +71,7 @@ export const TeacherDesktopSidebar: React.FC<TeacherDesktopSidebarProps> = ({
     badge?: number;
   }> = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'today-classes', label: "Today's Classes", icon: CalendarDays },
+    { id: 'today-classes', label: "My Schedule", icon: CalendarDays },
     { id: 'students', label: 'Students Roster', icon: Users, badge: rosterCount },
     { id: 'documents', label: 'Documents Library', icon: FileText, badge: documentsCount },
     { id: 'assignments', label: 'Tasks & Grading', icon: ClipboardList, badge: assignmentsCount },

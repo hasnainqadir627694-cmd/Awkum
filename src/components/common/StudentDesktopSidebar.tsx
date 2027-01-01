@@ -118,7 +118,7 @@ export const StudentDesktopSidebar: React.FC<StudentDesktopSidebarProps> = ({
       : 'Student';
 
   return (
-    <aside className="w-60 lg:w-68 xl:w-72 shrink-0 bg-[#FFFDF9] border-r border-[#E6D8C7] flex flex-col h-screen sticky top-0 select-none z-30 shadow-2xs">
+    <aside className="w-60 lg:w-68 xl:w-72 shrink-0 bg-[#FFFDF9] border-r border-[#E6D8C7] flex flex-col h-dvh sticky top-0 select-none z-30 shadow-2xs">
       {/* Brand Header */}
       <div className="p-5 border-b border-[#E6D8C7] bg-[#F8F0E5]/70">
         <div className="flex items-center gap-3">
@@ -169,7 +169,7 @@ export const StudentDesktopSidebar: React.FC<StudentDesktopSidebarProps> = ({
             </span>
             <div className="flex items-center gap-1.5 mt-1">
               <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded-md bg-[#FFFDF9] border border-[#E6D8C7] text-[#493222]">
-                {student.program || 'BSCS'} · {student.section || '3A'}
+                {[student.program, student.section].filter(Boolean).join(' · ')}
               </span>
               {hasRepAccess && (
                 <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded-md bg-[#493222] text-[#FFF9F1]">
@@ -225,11 +225,12 @@ export const StudentDesktopSidebar: React.FC<StudentDesktopSidebarProps> = ({
           return (
             <button
               key={item.id}
+              aria-current={isActive ? 'page' : undefined}
               type="button"
               onClick={() => onChangeTab(item.id)}
               className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-left transition-all cursor-pointer group ${
                 isActive
-                  ? 'bg-[#493222] text-[#FFF9F1] font-bold shadow-xs'
+                  ? 'bg-linear-to-r from-[#38271C] to-[#684533] text-[#FFF9F1] font-bold shadow-md shadow-[#493222]/15'
                   : 'text-[#493222] hover:bg-[#F8F0E5] font-medium'
               }`}
             >
@@ -327,7 +328,7 @@ export const StudentDesktopSidebar: React.FC<StudentDesktopSidebarProps> = ({
             onClick={onOpenProfile}
             className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-left transition-all cursor-pointer group ${
               showProfile
-                ? 'bg-[#493222] text-[#FFF9F1] font-bold shadow-xs'
+                ? 'bg-linear-to-r from-[#38271C] to-[#684533] text-[#FFF9F1] font-bold shadow-md shadow-[#493222]/15'
                 : 'text-[#493222] hover:bg-[#F8F0E5] font-medium'
             }`}
           >
@@ -361,7 +362,7 @@ export const StudentDesktopSidebar: React.FC<StudentDesktopSidebarProps> = ({
               onClick={onOpenAboutDeveloper}
               className={`w-full min-h-[44px] flex items-center justify-between px-3 py-2.5 rounded-xl text-left transition-all cursor-pointer group ${
                 showAboutDeveloper
-                  ? 'bg-[#493222] text-[#FFF9F1] font-bold shadow-xs'
+                  ? 'bg-linear-to-r from-[#38271C] to-[#684533] text-[#FFF9F1] font-bold shadow-md shadow-[#493222]/15'
                   : 'text-[#493222] hover:bg-[#F8F0E5] font-medium'
               }`}
             >

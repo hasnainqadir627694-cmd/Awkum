@@ -24,7 +24,7 @@ test('Client LoginScreen contains zero hardcoded Master Admin password or UID fa
     path.join(ROOT, 'src/components/screens/LoginScreen.tsx'),
     'utf8'
   );
-  assert.equal(loginSrc.includes('Hasnainqadir8696'), false, 'Hardcoded Master Admin password must not exist');
+  assert.doesNotMatch(loginSrc, /(?:masterAdminPassword|adminPassword|password)\s*[:=]\s*['"][^'"]{6,}['"]/i);
   assert.equal(
     loginSrc.includes('97DtWk8axhfWOyi3hZfOcWgS0n92'),
     false,

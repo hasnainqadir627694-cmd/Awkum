@@ -164,6 +164,8 @@ Class Representatives have access to both their personal Student Portal and the 
 
 ## 4. Backend Architecture (`server.ts`)
 
+The server reads Firebase configuration through `src/server/firebaseAdminConfig.ts`. The shared authorization checks in `src/server/masterAdminAuth.ts` require an active admin record for privileged operations. The developer profile readiness check is read-only. In local development Vite shares the Express HTTP listener for live updates unless `DISABLE_HMR=true`.
+
 The Express server handles trusted operations that cannot safely be performed directly by untrusted client browsers:
 - **Express + Vite**: In development (`NODE_ENV !== 'production'`), Vite is mounted as Express middleware. In production, static built files in `dist/` are served.
 - **Firebase Admin SDK**: Initializes Firestore Admin for server-side role mutations and system audits.

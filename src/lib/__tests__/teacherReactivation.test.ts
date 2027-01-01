@@ -438,7 +438,7 @@ test('shouldApplyReactivationFocus selects reactivated assignment once per times
 test('POST /api/admin/reactivate-subject-assignment enforces active-teacher conflict guard (409) until manual revoke, then allows reactivating any revoked teacher', async () => {
   const { store, adapter } = createTransactionalMemoryDb({
     admins: {
-      admin_master: { email: MASTER_ADMIN_EMAIL, status: 'active', role: 'master_admin' },
+      uid_admin: { uid: 'uid_admin', email: MASTER_ADMIN_EMAIL, status: 'active', role: 'master_admin' },
     },
     subjects: {
       subj_cs101: {
@@ -711,7 +711,7 @@ test('POST /api/admin/reactivate-subject-assignment enforces active-teacher conf
 test('Multi-subject revoked teacher: reactivating ONE subject restores ONLY that subject and unlocks Teacher Portal while other revoked subjects remain revoked', async () => {
   const { store, adapter } = createTransactionalMemoryDb({
     admins: {
-      admin_master: { email: MASTER_ADMIN_EMAIL, status: 'active', role: 'master_admin' },
+      uid_admin: { uid: 'uid_admin', email: MASTER_ADMIN_EMAIL, status: 'active', role: 'master_admin' },
     },
     subjects: {
       subj_1: {
@@ -824,7 +824,7 @@ test('Multi-subject revoked teacher: reactivating ONE subject restores ONLY that
 test('Legacy history-only revoked teacher can be reactivated safely and suspended accounts are rejected (409)', async () => {
   const { store, adapter } = createTransactionalMemoryDb({
     admins: {
-      admin_master: { email: MASTER_ADMIN_EMAIL, status: 'active', role: 'master_admin' },
+      uid_admin: { uid: 'uid_admin', email: MASTER_ADMIN_EMAIL, status: 'active', role: 'master_admin' },
     },
     subjects: {
       subj_legacy: {

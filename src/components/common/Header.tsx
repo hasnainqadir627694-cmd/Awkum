@@ -1,3 +1,4 @@
+import { ThemeToggle } from '../common/ThemeToggle';
 import React from 'react';
 import { Menu, Shield } from 'lucide-react';
 import { AwkumEmblem } from './AwkumLogo';
@@ -59,7 +60,7 @@ export const Header: React.FC<HeaderProps> = ({
             className="flex items-center gap-2 cursor-pointer group"
           >
             <AwkumEmblem size={34} className="group-hover:scale-105 transition-transform" />
-            <div className="flex flex-col leading-tight">
+            <div className={hasRepAccess ? "hidden min-[410px]:flex flex-col leading-tight" : "flex flex-col leading-tight"}>
               <span className="font-serif font-bold text-sm tracking-wide text-[#38271C]">
                 AWKUM
               </span>
@@ -94,6 +95,7 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* Right: Profile Avatar */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <ThemeToggle />
           <button
             onClick={onOpenProfile}
             className="relative flex items-center gap-2 pl-1 pr-1.5 py-1 rounded-full hover:bg-[#F3E9DD] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#493222]"
@@ -140,6 +142,7 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* Right: Student Profile Quick Button */}
         <div className="flex items-center gap-3 shrink-0">
+          <ThemeToggle />
           <button
             onClick={onOpenProfile}
             className="flex items-center gap-2.5 p-1.5 pr-3 rounded-xl border border-[#E6D8C7] bg-[#FFFDF9] hover:bg-[#F3E9DD] transition-colors cursor-pointer"

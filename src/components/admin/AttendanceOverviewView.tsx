@@ -1,3 +1,4 @@
+import { AdminTableScroll } from './AdminTableScroll';
 import React, { useState, useEffect, useCallback } from 'react';
 import { Calendar, AlertTriangle, RefreshCw } from 'lucide-react';
 import {
@@ -192,9 +193,9 @@ export const AttendanceOverviewView: React.FC<AttendanceOverviewViewProps> = ({ 
       {/* 1. Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Institutional Attendance Overview</h1>
+          <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Attendance overview</h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Real daily whole-class attendance records merged from authorized Class Representatives (CR · Boys) &amp; Girl Representatives (GR · Girls)
+            Compare daily attendance by section, including CR and GR records.
           </p>
         </div>
 
@@ -271,7 +272,7 @@ export const AttendanceOverviewView: React.FC<AttendanceOverviewViewProps> = ({ 
 
       {/* 3. Section-Wise Combined + Boys/Girls Breakdown Table */}
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl overflow-hidden shadow-2xs">
-        <div className="overflow-x-auto">
+        <AdminTableScroll label="Attendance by section">
           <table className="w-full text-left text-xs">
             <thead className="bg-[#F8F0E5]/80 text-[#806A56] uppercase text-[10px] tracking-wider font-bold border-b border-[#E6D8C7]">
               <tr>
@@ -391,7 +392,7 @@ export const AttendanceOverviewView: React.FC<AttendanceOverviewViewProps> = ({ 
               )}
             </tbody>
           </table>
-        </div>
+        </AdminTableScroll>
       </div>
     </div>
   );

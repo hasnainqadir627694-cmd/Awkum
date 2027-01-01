@@ -17,11 +17,11 @@ import {
 import { AttendanceSession } from '../../lib/attendanceService';
 import { ScheduleItem } from '../../data/portalData';
 import { RepresentativeRoleType, StudentGender, normalizeStudentGender } from '../../data/adminData';
-import { downloadAttendancePDF } from '../../lib/pdfReportService';
 import { LiveClassStartsInTag } from '../common/LiveClassCountdown';
 import { shareAttendanceOnWhatsApp } from '../../lib/attendanceImageService';
 
 interface CRDashboardViewProps {
+  liveReview: React.ReactNode;
   assignedClass: string;
   classNameLabel?: string;
   sectionNameLabel?: string;
@@ -39,6 +39,7 @@ interface CRDashboardViewProps {
 }
 
 export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
+  liveReview,
   assignedClass,
   classNameLabel,
   sectionNameLabel,
@@ -59,6 +60,23 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
   const repShort = isGR ? 'GR' : 'CR';
   const groupLabel = isGR ? 'Girls' : 'Boys';
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
+
+  const [pdfPending, setPdfPending] = useState(false);
+  const [pdfError, setPdfError] = useState(false);
+
+  const downloadReport = async (session: AttendanceSession) => {
+    if (pdfPending) return;
+    setPdfPending(true);
+    setPdfError(false);
+    try {
+      const { downloadAttendancePDF } = await import('../../lib/pdfReportService');
+      downloadAttendancePDF(session, { representativeMode, genderScope: resolvedGenderScope });
+    } catch {
+      setPdfError(true);
+    } finally {
+      setPdfPending(false);
+    }
+  };
 
   const getScopedTrackSummary = (sess: AttendanceSession) => {
     const track = resolvedGenderScope === 'female' ? sess.femaleTrack : sess.maleTrack;
@@ -120,61 +138,41 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
   };
 
   return (
-    <div className="space-y-5 pb-20 md:pb-4">
-      {/* 1. Header Banner */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-        <div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="px-2.5 py-0.5 bg-[#493222] text-[#FFF9F1] text-[10px] font-bold rounded-md uppercase tracking-wider">
-              {isGR ? 'GR Portal' : 'CR Workspace'}
-            </span>
-            <span className="px-2.5 py-0.5 bg-[#EAF2E9] text-[#4E694C] text-[10px] font-bold rounded-md border border-[#C5DEC3]">
-              {crScopeBadge}
-            </span>
-            <span className="px-2.5 py-0.5 bg-[#F8F0E5] text-[#493222] text-[10px] font-bold rounded-md border border-[#D8C7B4]">
-              {groupLabel} Track
-            </span>
-          </div>
-          <h1 className="text-xl font-bold text-[#38271C] mt-1 tracking-tight">
-            {isGR ? 'GR Portal Dashboard' : 'Class Representative Dashboard'}
-          </h1>
-          <p className="text-xs text-[#806A56]">
-            {classNameLabel && cleanSec
-              ? `Managing ${groupLabel} attendance for ${classNameLabel}, Section ${cleanSec} · Official reports & alerts`
-              : `${groupLabel}-scoped attendance marking, PDF reports & class coordination`}
-          </p>
+    <div className="space-y-5 md:pb-4">
+      {pdfError && (
+        <div role="alert" className="fixed bottom-24 inset-x-4 z-50 mx-auto max-w-sm rounded-xl bg-[#493222] p-3 text-sm text-white">
+          Could not download the PDF. Please try again.
+          <button type="button" className="ml-2 underline" onClick={() => setPdfError(false)}>Dismiss</button>
         </div>
-
-        {/* Live sync pill */}
-        <div className="flex items-center gap-1.5 px-3 py-1 bg-white border border-[#E6D8C7] rounded-full text-xs font-semibold text-[#668064] self-start sm:self-auto">
-          <span className="w-2 h-2 rounded-full bg-[#668064] animate-pulse" />
-          <span>Timetable Synchronized</span>
+      )}
+      <section className="student-welcome">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#F3D4AA] font-semibold">
+          <span>{isGR ? 'GR Portal' : 'CR Workspace'}</span>
+          <span aria-hidden="true">·</span>
+          {new Date().toLocaleDateString('en-GB', { timeZone: 'Asia/Karachi', weekday: 'long', day: 'numeric', month: 'long' })}
         </div>
-      </div>
+        <h1 aria-label={isGR ? 'GR Portal Dashboard' : 'Class Representative Dashboard'}
+          className="my-2 text-2xl sm:text-3xl font-bold tracking-tight break-words">{crScopeBadge}</h1>
+        <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+          <span className="rounded-full bg-white/10 border border-white/25 px-3 py-1">{groupLabel} attendance</span>
+          <span>{totalEnrolled} enrolled</span>
+        </div>
+      </section>
 
-      {/* 2. Today's Subject Classes & Attendance Activity */}
-      <div className="space-y-2.5">
-        <div className="flex items-center justify-between px-1">
-          <div className="flex items-center gap-2">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-[#806A56]">
-              Today's Subject Classes & Attendance
-            </span>
-            <span className="px-2 py-0.5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-full text-[10px] font-bold text-[#493222]">
-              {todaySubjectSessions.length} {todaySubjectSessions.length === 1 ? 'Class' : 'Classes'}
-            </span>
-          </div>
-          <span className="text-xs text-[#806A56] font-medium">
-            {new Date().toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })}
-          </span>
+      <section className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-base font-bold tracking-tight">Today’s classes</h2>
+          <button type="button" onClick={() => onNavigateTab('schedule')}
+            className="inline-flex items-center gap-1 min-h-10 text-xs font-semibold text-[#714931] cursor-pointer">
+            Weekly schedule <ChevronRight size={15} />
+          </button>
         </div>
 
         {todaySubjectSessions.length === 0 ? (
-          <div className="p-6 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl text-center space-y-1.5">
-            <Calendar className="w-8 h-8 mx-auto text-[#806A56]/50" />
+          <div className="p-4 bg-white border border-[#E9E2D9] rounded-2xl flex items-center gap-3">
+            <Calendar className="size-9 p-2 bg-[#F6EEE4] rounded-xl text-[#765338] shrink-0" />
             <h3 className="font-bold text-xs text-[#38271C]">No classes scheduled for today</h3>
-            <p className="text-[11px] text-[#806A56]">
-              Check the Weekly Schedule tab to inspect the full timetable or add timetable entries.
-            </p>
+
           </div>
         ) : (
           <div className="space-y-3">
@@ -287,7 +285,8 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
                           </button>
                           <button
                             type="button"
-                            onClick={() => downloadAttendancePDF(sess, { representativeMode, genderScope: resolvedGenderScope })}
+                            disabled={pdfPending}
+                            onClick={() => void downloadReport(sess)}
                             className="px-3 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-2xs transition-colors flex items-center gap-1.5 cursor-pointer active:scale-95"
                             title="Download Official Subject Attendance PDF"
                           >
@@ -318,18 +317,20 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
           </div>
           </div>
         )}
-      </div>
+      </section>
 
-      {/* 3. Four Main Quick Actions Grid */}
+      {liveReview}
+
+      {/* 3. Quick actions */}
       <div>
-        <span className="text-[11px] font-bold uppercase tracking-wider text-[#806A56] block mb-2 px-1">
-          Quick Actions
+        <span className="text-base font-bold tracking-tight block mb-3">
+          Quick actions
         </span>
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-4 gap-2.5 md:gap-3">
+        <div className="rep-actions grid grid-cols-2 sm:grid-cols-4 md:grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-3">
           {/* Action 1: Mark Attendance */}
           <button
             onClick={() => onNavigateTab('attendance')}
-            className="p-3.5 bg-[#FFF9F1] hover:bg-white border border-[#E6D8C7] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
+            className="p-3.5 student-card bg-white hover:bg-white border border-[#E9E2D9] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
           >
             <div className="w-9 h-9 rounded-xl bg-[#EFE3D3] text-[#493222] flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
               <CalendarCheck className="w-4 h-4" />
@@ -341,7 +342,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
           {/* Action 2: Weekly Schedule */}
           <button
             onClick={() => onNavigateTab('schedule')}
-            className="p-3.5 bg-[#FFF9F1] hover:bg-white border border-[#E6D8C7] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
+            className="p-3.5 student-card bg-white hover:bg-white border border-[#E9E2D9] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
           >
             <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-900 flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
               <Calendar className="w-4 h-4 text-amber-800" />
@@ -353,7 +354,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
           {/* Action 3: Class Students */}
           <button
             onClick={() => onNavigateTab('students')}
-            className="p-3.5 bg-[#FFF9F1] hover:bg-white border border-[#E6D8C7] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
+            className="p-3.5 student-card bg-white hover:bg-white border border-[#E9E2D9] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
           >
             <div className="w-9 h-9 rounded-xl bg-[#EAF2E9] text-[#668064] flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
               <Users className="w-4 h-4" />
@@ -365,7 +366,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
           {/* Action 4: Notify Teacher */}
           <button
             onClick={() => onNavigateTab('notify')}
-            className="p-3.5 bg-[#FFF9F1] hover:bg-white border border-[#E6D8C7] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
+            className="p-3.5 student-card bg-white hover:bg-white border border-[#E9E2D9] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
           >
             <div className="w-9 h-9 rounded-xl bg-[#F0F5FA] text-[#3A7BD5] flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
               <BellRing className="w-4 h-4" />
@@ -377,7 +378,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
           {/* Action 5: Attendance History */}
           <button
             onClick={() => onNavigateTab('history')}
-            className="p-3.5 bg-[#FFF9F1] hover:bg-white border border-[#E6D8C7] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
+            className="p-3.5 student-card bg-white hover:bg-white border border-[#E9E2D9] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
           >
             <div className="w-9 h-9 rounded-xl bg-[#F8F0E5] text-[#806A56] flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
               <History className="w-4 h-4" />
@@ -389,7 +390,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
           {/* Action 6: Weekly Report */}
           <button
             onClick={() => onNavigateTab('weekly')}
-            className="p-3.5 bg-[#FFF9F1] hover:bg-white border border-[#E6D8C7] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
+            className="p-3.5 student-card bg-white hover:bg-white border border-[#E9E2D9] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
           >
             <div className="w-9 h-9 rounded-xl bg-[#EAF2E9] text-[#668064] flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
               <Calendar className="w-4 h-4" />
@@ -401,7 +402,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
           {/* Action 7: Monthly Report */}
           <button
             onClick={() => onNavigateTab('monthly')}
-            className="p-3.5 bg-[#FFF9F1] hover:bg-white border border-[#E6D8C7] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
+            className="p-3.5 student-card bg-white hover:bg-white border border-[#E9E2D9] rounded-2xl shadow-2xs text-left transition-all group cursor-pointer active:scale-98"
           >
             <div className="w-9 h-9 rounded-xl bg-[#F0F5FA] text-[#2B6CB0] flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
               <FileSpreadsheet className="w-4 h-4" />
@@ -429,7 +430,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
       {/* 4 & 5. Upcoming Class + Recent Attendance Activity (side-by-side on desktop) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {nextClass && (
-          <div className="lg:col-span-5 p-4 sm:p-5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs space-y-3">
+          <div className="lg:col-span-5 p-4 sm:p-5 student-card bg-white border border-[#E9E2D9] rounded-2xl shadow-2xs space-y-3">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[10px] font-bold text-[#806A56] uppercase tracking-wider flex items-center gap-1.5">
                 <Clock className="w-3.5 h-3.5" /> Next Scheduled Class Today
@@ -471,7 +472,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
         <div
           className={`${
             nextClass ? 'lg:col-span-7' : 'lg:col-span-12'
-          } p-4 sm:p-5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl shadow-2xs space-y-3`}
+          } p-4 sm:p-5 student-card bg-white border border-[#E9E2D9] rounded-2xl shadow-2xs space-y-3`}
         >
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-bold text-[#806A56] uppercase tracking-wider">
@@ -501,8 +502,8 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
               return (
               <div key={s.id} className="p-3 flex items-center justify-between hover:bg-[#F8F0E5] transition-colors">
                 <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 rounded-lg bg-[#EFE3D3] text-[#493222] flex items-center justify-center font-bold text-xs">
-                    {s.dayOfWeek}
+                  <div title={s.dayOfWeek} className="w-9 h-8 shrink-0 rounded-lg bg-[#EFE3D3] text-[#493222] flex items-center justify-center font-bold text-xs">
+                    {s.dayOfWeek.slice(0, 3)}
                   </div>
                   <div>
                     <div className="flex items-center gap-2">
@@ -521,10 +522,10 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
 
                 <button
                   type="button"
-                  disabled={!scoped.finalized}
+                  disabled={!scoped.finalized || pdfPending}
                   onClick={() => {
                     if (!scoped.finalized) return;
-                    downloadAttendancePDF(s, { representativeMode, genderScope: resolvedGenderScope });
+                    void downloadReport(s);
                   }}
                   className={`p-1.5 rounded-lg transition-colors ${
                     scoped.finalized

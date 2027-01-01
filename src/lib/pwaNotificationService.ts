@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './apiFetch';
 /**
  * PWA Device Notification & Web Push Manager for AWKUM ClassHub
  *
@@ -2373,6 +2374,26 @@ export async function sendSelfTestPushNotification(): Promise<SelfTestPushResult
   }
 }
 
+// End just this browser's subscription. Other devices keep their preferences.
+export async function disconnectPushOnLogout(): Promise<void> {
+  if (typeof navigator === 'undefined' || !navigator.serviceWorker) return;
+  const user = auth?.currentUser;
+  const registration = await navigator.serviceWorker.getRegistration();
+  const subscription = await registration?.pushManager?.getSubscription();
+  if (!subscription || auth?.currentUser !== user) return;
+  const endpoint = subscription.endpoint;
+  const token = user?.getIdToken().catch(() => null);
+  await subscription.unsubscribe();
+  const value = await token;
+  if (value) {
+    void fetchWithTimeout('/api/push/unsubscribe', {
+      method: 'POST', keepalive: true,
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + value },
+      body: JSON.stringify({ endpoint }),
+    }, 5000).catch(() => {});
+  }
+}
+
 export async function disablePwaDeviceNotifications(
   uid: string | undefined,
   currentPrefs: PwaNotificationPreferences
@@ -2773,8 +2794,9 @@ export async function triggerUnifiedNotificationBroadcast(payload: {
 
 /**
  * Mirrors a published section schedule onto the server notification config store
- * so the 7:30 AM PKT morning summary and 30m first-class reminder run automatically.
+ * so the 7:00 AM PKT morning summary and 30m first-class reminder run automatically.
  */
+const pendingScheduleSync = new Map<string, Promise<void>>();
 export async function triggerSectionScheduleSync(schedule: {
   id?: string;
   classId: string;
@@ -2783,20 +2805,36 @@ export async function triggerSectionScheduleSync(schedule: {
   endDate?: string;
   items: any[];
   status?: string;
-}): Promise<void> {
-  try {
-    const token = await getCallerIdToken();
-    if (!token || !schedule?.classId) return;
-    await fetch('/api/notifications/sync-schedule', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ schedule }),
-    });
-  } catch {
-    // Non-blocking best-effort sync
+} | { classId: string; exceptionDate: string }): Promise<void> {
+  if (!schedule.classId || typeof window === 'undefined') return;
+  const uid = auth?.currentUser?.uid;
+  const key = uid + '/' + schedule.classId;
+  const body = JSON.stringify('exceptionDate' in schedule
+    ? { schedule: { classId: schedule.classId }, exceptionDate: schedule.exceptionDate }
+    : { schedule });
+  // Serialize per section so an older retry cannot overwrite a newer publish.
+  const task = (pendingScheduleSync.get(key) || Promise.resolve()).then(async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (uid !== auth?.currentUser?.uid) return;
+      try {
+        const token = await getCallerIdToken(attempt > 0);
+        if (!token) break;
+        const response = await fetchWithTimeout('/api/notifications/sync-schedule', {
+          method: 'POST', body,
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        }, 20000);
+        if (response.ok && (await response.json()).success === true) return;
+        if ([400, 403, 404].includes(response.status)) break;
+      } catch { /* A cold start or network failure can be retried. */ }
+      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 1500 * (attempt + 1)));
+    }
+    if (uid === auth?.currentUser?.uid) window.dispatchEvent(
+      new CustomEvent('awkum:schedule-sync-failed', { detail: schedule.classId })
+    );
+  });
+  pendingScheduleSync.set(key, task);
+  try { await task; } finally {
+    if (pendingScheduleSync.get(key) === task) pendingScheduleSync.delete(key);
   }
 }
 
@@ -3154,3 +3192,16 @@ export async function runAdminSchedulerSimulation(params?: {
   }
 }
 
+
+export async function checkTeachingConflicts(schedule: unknown): Promise<{ conflicts: string[]; guards: {id: string; version: string | null}[] } | null> {
+  try {
+    const token = await getCallerIdToken(false);
+    if (!token) return null;
+    const response = await fetchWithTimeout('/api/notifications/sync-schedule', {
+      method: 'POST', body: JSON.stringify({ schedule, checkConflicts: true }),
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+    }, 6000);
+    const result = response.ok ? await response.json() : null;
+    return Array.isArray(result?.conflicts) && (result.conflicts.length || Array.isArray(result.guards)) ? result : null;
+  } catch { return null; }
+}

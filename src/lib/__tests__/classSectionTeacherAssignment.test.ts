@@ -26,6 +26,9 @@ function createSharedTransactionalDb(
   adapter: AcademicStructureDbAdapter & TeacherInvitationDbAdapter;
 } {
   const store = new Map<string, Map<string, Record<string, any>>>();
+  store.set('admins', new Map([[ADMIN_CALLER.uid, {
+    uid: ADMIN_CALLER.uid, role: 'master_admin', status: 'active',
+  }]]));
   if (initial) {
     for (const [col, docs] of Object.entries(initial)) {
       const colMap = new Map<string, Record<string, any>>();

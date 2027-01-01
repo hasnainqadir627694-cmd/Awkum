@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { buildDynamicManifestPayload } from '../../server/pwaBrandingHandler';
 import { requestPersistentOfflineStorage } from '../offlineCacheService';
 
 const ROOT = process.cwd();
@@ -182,10 +181,6 @@ test('Desktop & Laptop PWA manifest supports arbitrary window orientation and de
   assert.ok(staticManifest.display_override.includes('standalone'));
   assert.ok(staticManifest.display_override.includes('minimal-ui'));
 
-  const dynamicManifest = buildDynamicManifestPayload(null) as Record<string, any>;
-  assert.equal(dynamicManifest.orientation, 'any');
-  assert.equal(dynamicManifest.display, 'standalone');
-  assert.equal(dynamicManifest.icons.length, 4);
 });
 
 test('Service worker cold PRECACHE_FULL_APP fetches /index.html, lazy desktop portal chunks, manifest, and dynamic icons for offline launch', async () => {
@@ -240,7 +235,7 @@ test('Service worker cold PRECACHE_FULL_APP fetches /index.html, lazy desktop po
   });
 
   const precacheReplies = await sandbox.dispatchMessage({ type: 'PRECACHE_FULL_APP' });
-  const cacheBucket = sandbox.cacheStorage.get('awkum-classhub-cache-v10');
+  const cacheBucket = sandbox.cacheStorage.get('awkum-classhub-cache-v11');
   assert.ok(cacheBucket, 'Expected versioned app shell cache bucket');
   assert.ok(cacheBucket.has('/index.html'));
   assert.ok(cacheBucket.has('/assets/TeacherLayout-xyz.js'));
@@ -353,4 +348,15 @@ test('Desktop install hook, modal, auth continuity, and multi-portal offline ban
   assert.ok(adminLayoutSrc.includes('<OfflineBanner'));
   assert.ok(adminLayoutSrc.includes('useOnlineStatus'));
   assert.ok(adminLayoutSrc.includes("Offline (Cached)"));
+});
+
+test('Local preview refreshes a stale React shell and retains the latest offline fallback', async () => {
+  const page = { body: '<html>old shell</html>', contentType: 'text/html' };
+  const sandbox = createSwDesktopSandbox({ onlineRoutes: { '/index.html': page } });
+  const navigate = () => sandbox.dispatchFetch('http://localhost:5187/home', { mode: 'navigate' });
+  assert.match(await (await navigate()).text(), /old shell/);
+  page.body = '<html>updated shell</html>';
+  assert.match(await (await navigate()).text(), /updated shell/);
+  sandbox.setOffline(true);
+  assert.match(await (await navigate()).text(), /updated shell/);
 });

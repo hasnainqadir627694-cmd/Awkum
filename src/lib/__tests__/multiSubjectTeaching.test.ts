@@ -671,7 +671,7 @@ test('Scenarios C, D, I, J: Section isolation scoping, switcher state resolution
   assert.equal(layoutText.includes('activeAssignments.length > 1'), true);
   assert.equal(layoutText.includes('Currently Managing'), true);
   assert.equal(layoutText.includes('Switch Subject'), true);
-  assert.equal((layoutText.match(/Add Another Subject/g) || []).length, 1);
+  assert.equal((layoutText.match(/<span>Add Another Subject<\/span>/g) || []).length, 1);
   assert.equal(layoutText.includes('No Active Teaching Assignments'), true);
   assert.equal(
     layoutText.includes("Your access to all assigned teaching subjects has been revoked. Please contact your institution&apos;s administration."),
@@ -1118,7 +1118,7 @@ test('Regression: Subject creation & invitation generation handle corrupted _met
   assert.equal(subjectServiceText.includes('invitationError?: string'), true);
 
   const serverText = fs.readFileSync(path.join(root, 'server.ts'), 'utf8');
-  assert.equal(serverText.includes('? { arrayValue: { values: encodedValues } }\n      : { arrayValue: {} };'), true);
+  assert.equal(serverText.replace(/\r\n/g, '\n').includes('? { arrayValue: { values: encodedValues } }\n      : { arrayValue: {} };'), true);
 });
 
 test('Regression: Claiming 2nd subject preserves existing teacher profile photo, legacy user fields, teacherAssignments panelType, and satisfies firestore.rules', async () => {

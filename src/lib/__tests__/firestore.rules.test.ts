@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert';
 import {
@@ -13,11 +14,12 @@ test.before(async () => {
   testEnv = await initializeTestEnvironment({
     projectId: 'demo-awkum-classhub',
     firestore: {
-      host: 'localhost',
-      port: 8080,
+      host: '127.0.0.1',
+      port: Number(process.env.TEST_FIRESTORE_PORT || 8080),
+      rules: readFileSync('firestore.rules', 'utf8'),
     },
   });
-  await new Promise((resolve) => setTimeout(resolve, 1500));
+  await testEnv.clearFirestore();
 
   // Seed authoritative prerequisite records with security rules disabled
   await testEnv.withSecurityRulesDisabled(async (context) => {
@@ -627,9 +629,16 @@ test('5. Master Admin Authoritative Status Matrix Tests', async () => {
     email_verified: true,
   }).firestore();
 
+  for (const path of ['config/branding', 'config/loginPhoto', 'branding/settings', 'pages/branding_settings']) {
+    await assertFails(testEnv.unauthenticatedContext().firestore().doc(path).get());
+    await assertFails(activeAdminDb.doc(path).get());
+    await assertFails(activeAdminDb.doc(path).set({ logoUrl: 'blocked' }));
+  }
+  await assertFails(activeAdminDb.collection('config').get());
+
   // Assertion 33: Active authoritative admins/{uid} permits administrative write (ALLOW)
   await assertSucceeds(
-    activeAdminDb.doc('config/branding').set({
+    activeAdminDb.doc('config/portalSettings').set({
       appName: 'AWKUM ClassHub',
       updatedAt: new Date().toISOString(),
     })
@@ -637,7 +646,7 @@ test('5. Master Admin Authoritative Status Matrix Tests', async () => {
 
   // Assertion 34: Inactive/suspended admin is denied administrative write (DENY)
   await assertFails(
-    suspendedAdminDb.doc('config/branding').set({
+    suspendedAdminDb.doc('config/portalSettings').set({
       appName: 'Hacked Branding',
       updatedAt: new Date().toISOString(),
     })
@@ -645,7 +654,7 @@ test('5. Master Admin Authoritative Status Matrix Tests', async () => {
 
   // Assertion 35: Revoked admin is denied administrative write (DENY)
   await assertFails(
-    revokedAdminDb.doc('config/branding').set({
+    revokedAdminDb.doc('config/portalSettings').set({
       appName: 'Hacked Branding',
       updatedAt: new Date().toISOString(),
     })
@@ -653,7 +662,7 @@ test('5. Master Admin Authoritative Status Matrix Tests', async () => {
 
   // Assertion 36: Missing admin record is denied administrative write (DENY)
   await assertFails(
-    missingAdminDb.doc('config/branding').set({
+    missingAdminDb.doc('config/portalSettings').set({
       appName: 'Hacked Branding',
       updatedAt: new Date().toISOString(),
     })
@@ -661,7 +670,7 @@ test('5. Master Admin Authoritative Status Matrix Tests', async () => {
 
   // Assertion 37: Unverified email is denied administrative write (DENY)
   await assertFails(
-    unverifiedAdminDb.doc('config/branding').set({
+    unverifiedAdminDb.doc('config/portalSettings').set({
       appName: 'Hacked Branding',
       updatedAt: new Date().toISOString(),
     })
@@ -675,14 +684,14 @@ test('5. Master Admin Authoritative Status Matrix Tests', async () => {
         email_verified: true,
       })
       .firestore()
-      .doc('config/branding')
+      .doc('config/portalSettings')
       .set({
         appName: 'AWKUM ClassHub Verified',
         updatedAt: new Date().toISOString(),
       })
   );
   await assertFails(
-    bootstrapAdminDb.doc('config/branding').set({
+    bootstrapAdminDb.doc('config/portalSettings').set({
       appName: 'Should Fail Closed Without Bootstrap Recovery',
       updatedAt: new Date().toISOString(),
     })
@@ -985,7 +994,7 @@ test('10. Bootstrap Master Admin Lifecycle & Revocation Parity Tests', async () 
 
   // Assertion 66: Missing appConfig/bootstrap fails CLOSED (DENY), then explicit recovery_enabled with future expiry permits initial setup (ALLOW)
   await assertFails(
-    coldStartBootstrapDb.doc('config/branding').set({
+    coldStartBootstrapDb.doc('config/portalSettings').set({
       appName: 'Should Fail Closed When Bootstrap Doc Missing',
       updatedAt: new Date().toISOString(),
     })
@@ -998,7 +1007,7 @@ test('10. Bootstrap Master Admin Lifecycle & Revocation Parity Tests', async () 
     });
   });
   await assertSucceeds(
-    coldStartBootstrapDb.doc('config/branding').set({
+    coldStartBootstrapDb.doc('config/portalSettings').set({
       appName: 'AWKUM ClassHub Recovery Window',
       updatedAt: new Date().toISOString(),
     })
@@ -1006,7 +1015,7 @@ test('10. Bootstrap Master Admin Lifecycle & Revocation Parity Tests', async () 
 
   // Assertion 67: Active authoritative admins/{uid} record permits administrative write (ALLOW)
   await assertSucceeds(
-    activeBootstrapDb.doc('config/branding').set({
+    activeBootstrapDb.doc('config/portalSettings').set({
       appName: 'AWKUM ClassHub Active Bootstrap',
       updatedAt: new Date().toISOString(),
     })
@@ -1014,7 +1023,7 @@ test('10. Bootstrap Master Admin Lifecycle & Revocation Parity Tests', async () 
 
   // Assertion 68: REVOKED admins/{uid} record strictly DENIES administrative write (DENY)
   await assertFails(
-    revokedBootstrapDb.doc('config/branding').set({
+    revokedBootstrapDb.doc('config/portalSettings').set({
       appName: 'Hacked Branding Revoked',
       updatedAt: new Date().toISOString(),
     })
@@ -1022,7 +1031,7 @@ test('10. Bootstrap Master Admin Lifecycle & Revocation Parity Tests', async () 
 
   // Assertion 69: SUSPENDED admins/{uid} record strictly DENIES administrative write (DENY)
   await assertFails(
-    suspendedBootstrapDb.doc('config/branding').set({
+    suspendedBootstrapDb.doc('config/portalSettings').set({
       appName: 'Hacked Branding Suspended',
       updatedAt: new Date().toISOString(),
     })
@@ -1030,7 +1039,7 @@ test('10. Bootstrap Master Admin Lifecycle & Revocation Parity Tests', async () 
 
   // Assertion 70: UNVERIFIED email strictly DENIES administrative write (DENY)
   await assertFails(
-    unverifiedBootstrapDb.doc('config/branding').set({
+    unverifiedBootstrapDb.doc('config/portalSettings').set({
       appName: 'Hacked Branding Unverified',
       updatedAt: new Date().toISOString(),
     })
@@ -1108,7 +1117,7 @@ test('11. Master Admin Bootstrap Strict Security Matrix & Lifecycle Edge Cases',
 
   // Assertion 71: Missing status field strictly DENIES privilege (DENY)
   await assertFails(
-    missingStatusAdmin.doc('config/branding').set({
+    missingStatusAdmin.doc('config/portalSettings').set({
       appName: 'Hacked Missing Status',
       updatedAt: new Date().toISOString(),
     })
@@ -1116,7 +1125,7 @@ test('11. Master Admin Bootstrap Strict Security Matrix & Lifecycle Edge Cases',
 
   // Assertion 72: Missing role field strictly DENIES privilege (DENY)
   await assertFails(
-    missingRoleAdmin.doc('config/branding').set({
+    missingRoleAdmin.doc('config/portalSettings').set({
       appName: 'Hacked Missing Role',
       updatedAt: new Date().toISOString(),
     })
@@ -1124,7 +1133,7 @@ test('11. Master Admin Bootstrap Strict Security Matrix & Lifecycle Edge Cases',
 
   // Assertion 73: Invalid role ('student') strictly DENIES privilege (DENY)
   await assertFails(
-    invalidRoleAdmin.doc('config/branding').set({
+    invalidRoleAdmin.doc('config/portalSettings').set({
       appName: 'Hacked Invalid Role',
       updatedAt: new Date().toISOString(),
     })
@@ -1132,7 +1141,7 @@ test('11. Master Admin Bootstrap Strict Security Matrix & Lifecycle Edge Cases',
 
   // Assertion 74: Suspended admin document strictly DENIES privilege (DENY)
   await assertFails(
-    suspendedAdmin.doc('config/branding').set({
+    suspendedAdmin.doc('config/portalSettings').set({
       appName: 'Hacked Suspended Admin',
       updatedAt: new Date().toISOString(),
     })
@@ -1140,7 +1149,7 @@ test('11. Master Admin Bootstrap Strict Security Matrix & Lifecycle Edge Cases',
 
   // Assertion 75: Revoked admin document strictly DENIES privilege (DENY)
   await assertFails(
-    revokedAdmin.doc('config/branding').set({
+    revokedAdmin.doc('config/portalSettings').set({
       appName: 'Hacked Revoked Admin',
       updatedAt: new Date().toISOString(),
     })
@@ -1151,7 +1160,7 @@ test('11. Master Admin Bootstrap Strict Security Matrix & Lifecycle Edge Cases',
     await context.firestore().doc('admins/admin_missing_status').delete();
   });
   await assertFails(
-    missingStatusAdmin.doc('config/branding').set({
+    missingStatusAdmin.doc('config/portalSettings').set({
       appName: 'Hacked Deleted Record with Bootstrap Disabled',
       updatedAt: new Date().toISOString(),
     })
@@ -1281,7 +1290,7 @@ test('13. Bootstrap Fail-Closed, Expiry & Self-Creation Prevention Tests', async
     });
   });
   await assertFails(
-    recoveryCandidateDb.doc('config/branding').set({ appName: 'Blocked Missing Bootstrap' })
+    recoveryCandidateDb.doc('config/portalSettings').set({ appName: 'Blocked Missing Bootstrap' })
   );
 
   // 2. Cold-start/unprivileged client CANNOT read, create, or update appConfig/bootstrap (even when missing)
@@ -1301,7 +1310,7 @@ test('13. Bootstrap Fail-Closed, Expiry & Self-Creation Prevention Tests', async
     });
   });
   await assertFails(
-    recoveryCandidateDb.doc('config/branding').set({ appName: 'Blocked Disabled Bootstrap' })
+    recoveryCandidateDb.doc('config/portalSettings').set({ appName: 'Blocked Disabled Bootstrap' })
   );
 
   // 4. Explicit recovery_enabled with PAST expiry DENIES bootstrap
@@ -1312,7 +1321,7 @@ test('13. Bootstrap Fail-Closed, Expiry & Self-Creation Prevention Tests', async
     });
   });
   await assertFails(
-    recoveryCandidateDb.doc('config/branding').set({ appName: 'Blocked Expired Bootstrap' })
+    recoveryCandidateDb.doc('config/portalSettings').set({ appName: 'Blocked Expired Bootstrap' })
   );
 
   // 5. Explicit recovery_enabled with FUTURE expiry ALLOWS verified bootstrap master admin, but DENIES unverified token
@@ -1323,10 +1332,10 @@ test('13. Bootstrap Fail-Closed, Expiry & Self-Creation Prevention Tests', async
     });
   });
   await assertSucceeds(
-    recoveryCandidateDb.doc('config/branding').set({ appName: 'Allowed Recovery Window' })
+    recoveryCandidateDb.doc('config/portalSettings').set({ appName: 'Allowed Recovery Window' })
   );
   await assertFails(
-    unverifiedBootstrapDb.doc('config/branding').set({ appName: 'Blocked Unverified Recovery' })
+    unverifiedBootstrapDb.doc('config/portalSettings').set({ appName: 'Blocked Unverified Recovery' })
   );
 
   // 6. Active authoritative admins/{uid} works AFTER bootstrap is disabled/completed
@@ -1337,7 +1346,7 @@ test('13. Bootstrap Fail-Closed, Expiry & Self-Creation Prevention Tests', async
     })
   );
   await assertSucceeds(
-    authoritativeAdminDb.doc('config/branding').set({ appName: 'Active Authoritative After Disabled' })
+    authoritativeAdminDb.doc('config/portalSettings').set({ appName: 'Active Authoritative After Disabled' })
   );
 
   // 7. Deleting admins/{uid} NEVER automatically re-enables bootstrap when bootstrap is disabled or missing
@@ -1345,13 +1354,13 @@ test('13. Bootstrap Fail-Closed, Expiry & Self-Creation Prevention Tests', async
     await context.firestore().doc('admins/bootstrap_deleted_admin').delete();
   });
   await assertFails(
-    deletedAdminCandidateDb.doc('config/branding').set({ appName: 'Blocked After Admin Deleted Disabled' })
+    deletedAdminCandidateDb.doc('config/portalSettings').set({ appName: 'Blocked After Admin Deleted Disabled' })
   );
   await testEnv.withSecurityRulesDisabled(async (context) => {
     await context.firestore().doc('appConfig/bootstrap').delete();
   });
   await assertFails(
-    deletedAdminCandidateDb.doc('config/branding').set({ appName: 'Blocked After Admin Deleted Missing' })
+    deletedAdminCandidateDb.doc('config/portalSettings').set({ appName: 'Blocked After Admin Deleted Missing' })
   );
 });
 
@@ -1602,7 +1611,7 @@ test('15. Release Readiness — First-Time Provisioning, Public Projection Priva
     })
   );
   await assertSucceeds(
-    newBootstrapAdminDb.doc('config/branding').set({ appName: 'Authoritative After Provisioning' })
+    newBootstrapAdminDb.doc('config/portalSettings').set({ appName: 'Authoritative After Provisioning' })
   );
 
   // Revoking admins/bootstrap_new_admin immediately denies privileged access even though bootstrap was previously completed
@@ -1615,7 +1624,7 @@ test('15. Release Readiness — First-Time Provisioning, Public Projection Priva
     });
   });
   await assertFails(
-    newBootstrapAdminDb.doc('config/branding').set({ appName: 'Blocked After Admin Revoked' })
+    newBootstrapAdminDb.doc('config/portalSettings').set({ appName: 'Blocked After Admin Revoked' })
   );
 
   // 15D. Cached old-client query matrix vs updated public-collection queries

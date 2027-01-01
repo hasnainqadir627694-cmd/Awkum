@@ -527,7 +527,7 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
             Academic Calendar & Closures
           </h1>
           <p className="text-xs text-[#806A56] max-w-2xl">
-            Manage official semester dates, university holidays, semester breaks, and institutional or section-level closures. Weekly class timetables remain owned by Class Representatives in the CR Panel.
+            Set term dates, breaks and closures for the university or individual sections. Weekly class timetables remain owned by Class Representatives in the CR Panel.
           </p>
         </div>
 

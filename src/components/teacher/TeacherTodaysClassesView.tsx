@@ -1,3 +1,4 @@
+import { getKarachiDateTime, timeStringToMinutes } from '../../lib/scheduleEngine';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   CalendarDays,
@@ -38,6 +39,7 @@ import {
 
 interface TeacherTodaysClassesViewProps {
   currentUser: AdminUser;
+  onAttendance: (id: string, label: string) => boolean;
   onBackToDashboard: () => void;
 }
 
@@ -69,8 +71,10 @@ const STATUS_BADGE_MAP: Record<
 
 export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> = ({
   currentUser,
-  onBackToDashboard,
+  onBackToDashboard, onAttendance,
 }) => {
+  const [dayIndex, selectDay] = useState(0);
+  const [attendanceError, setAttendanceError] = useState(false);
   const [data, setData] = useState<TeacherTodaysClassesResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -146,6 +150,17 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
   useEffect(() => {
     void loadTodaysClasses(false);
   }, [loadTodaysClasses]);
+
+  useEffect(() => {
+    if (!data?.serverDate) return;
+    const timer = setInterval(() => {
+      if (getKarachiDateTime().date !== data.serverDate) {
+        selectDay(0);
+        void loadTodaysClasses(true);
+      }
+    }, 60000);
+    return () => clearInterval(timer);
+  }, [data?.serverDate, loadTodaysClasses]);
 
   // Real-time refresh whenever one of the teacher's classScheduleExceptions changes remotely
   useEffect(() => {
@@ -358,8 +373,12 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
   const todayHistory: ClassScheduleExceptionDoc[] = data?.todayHistory || [];
   const formattedDate = data?.requestedDate ? formatHumanDateFromIso(data.requestedDate) : '';
 
+  const days = data?.week || [];
+  const day = days[dayIndex];
+  const minutes = days.flatMap(d => d.classes).reduce((n,c) => n + (c.cancelled ? 0 :
+    Math.max(0, timeStringToMinutes(c.endTime) - timeStringToMinutes(c.startTime))), 0);
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 min-w-0">
       {/* Header Section */}
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-4">
         <div className="flex items-start justify-between gap-3">
@@ -378,7 +397,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
               </div>
               <div className="min-w-0">
                 <h1 className="text-lg sm:text-xl font-bold text-[#38271C] leading-tight">
-                  Today&apos;s Classes
+                  My Schedule
                 </h1>
                 <p className="text-xs text-[#806A56] font-medium mt-0.5 tabular-nums">
                   {formattedDate
@@ -394,7 +413,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
             onClick={() => void loadTodaysClasses(true, true)}
             disabled={isRefreshing || isLoading}
             className="min-h-[40px] px-3 py-2 bg-[#FFFDF9] border border-[#D8C7B4] hover:border-[#493222] text-[#38271C] text-xs font-bold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
-            aria-label="Refresh Today's Classes"
+            aria-label="Refresh My Schedule"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
             <span className="hidden sm:inline">Refresh</span>
@@ -407,6 +426,37 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
           recurring weekly timetable unchanged.
         </p>
 
+        {day && <section className="space-y-3 min-w-0">
+          <div className="flex flex-wrap justify-between gap-2 text-sm font-semibold">
+            <span>Next 7 days</span><span>{Math.floor(minutes / 60)}h {minutes % 60}m teaching</span>
+          </div>
+          <div className="grid grid-cols-7 gap-1">
+            {days.map(({ date, classes }, i) => <button key={date} aria-pressed={dayIndex === i}
+              onClick={() => { selectDay(i); setAttendanceError(false); }}
+              className={'rounded-xl py-2 min-w-0 text-[11px] sm:text-sm ' + (dayIndex === i ? 'bg-[#493222] text-white' : 'border border-[#D8C7B4]')}>
+              {new Date(date).toLocaleDateString('en', { weekday: 'short', timeZone: 'UTC' })}
+              <strong className="block text-base">{date.slice(-2)}</strong>
+              <span>{classes.filter(c => !c.cancelled).length}</span>
+            </button>)}
+          </div>
+          {!day.classes.length && <p className="text-sm py-3">No classes scheduled.</p>}
+          {day.classes.map((c,i) => {
+            const prior = day.classes.slice(0,i).filter(p => !p.cancelled);
+            const gap = timeStringToMinutes(c.startTime) - Math.max(...prior.map(p => timeStringToMinutes(p.endTime)));
+            return <div key={i}>
+              {!c.cancelled && prior.length > 0 && gap !== 0 && <p className="text-xs font-semibold mb-2">{gap < 0 ? 'Schedule conflict · overlapping classes' : gap + ' min free'}</p>}
+              <div className="rounded-xl border border-[#D8C7B4] p-3 sm:flex items-center gap-4 break-words">
+                <span className="font-semibold text-sm tabular-nums">{c.startTime} – {c.endTime}</span>
+                <div className="flex-1 min-w-0"><strong className="block">{c.subjectName}</strong>
+                  <span className="text-sm">{c.assignedClass} · {c.room || 'Room TBA'}</span></div>
+                {c.cancelled ? <strong>Cancelled</strong> : dayIndex === 0 && <button className="min-h-11 text-sm font-bold underline"
+                  onClick={() => setAttendanceError(!onAttendance(c.subjectId,c.assignedClass))}>View attendance</button>}
+              </div>
+            </div>;
+          })}
+          {attendanceError && <p role="alert">Select this section from your dashboard to view attendance.</p>}
+          <h2 className="font-bold pt-3">Today’s class management</h2>
+        </section>}
         {/* Compact Real-Data Summary Strip */}
         {data && (
           <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-1">
@@ -525,7 +575,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
         >
           <AlertCircle className="w-7 h-7 text-[#C84B31] mx-auto" />
           <div className="space-y-1">
-            <h2 className="text-sm font-bold text-[#38271C]">Could Not Load Today&apos;s Classes</h2>
+            <h2 className="text-sm font-bold text-[#38271C]">Could Not Load My Schedule</h2>
             <p className="text-xs text-[#6E5B49] max-w-md mx-auto">{loadError}</p>
           </div>
           <button

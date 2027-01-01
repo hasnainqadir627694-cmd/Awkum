@@ -27,13 +27,11 @@ import {
   AttendanceWorkspaceResponse,
   AttendanceWorkspaceRow,
   CRAttendanceReviewResponse,
-  LiveAttendanceContextResponse,
   ResolvedTeacherShareTarget,
   SmartAttendanceApiError,
   confirmCRAttendance,
   fetchAttendanceWorkspace,
   fetchCRAttendanceReview,
-  fetchLiveAttendanceContext,
   prepareAttendanceShare,
   recordAttendanceShareStatus,
   resolveScheduledTeacherShareTarget,
@@ -59,7 +57,6 @@ interface CRSmartAttendanceReviewCardProps {
 const SMART_ATTENDANCE_CACHE_TTL_MS = 5 * 60 * 1000;
 interface SmartAttendanceCardCacheEntry {
   fetchedAt: number;
-  ctx: LiveAttendanceContextResponse;
   rev: CRAttendanceReviewResponse;
   ws: AttendanceWorkspaceResponse;
 }
@@ -79,7 +76,6 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
   const resolvedGenderScope: StudentGender = genderScope || (isGR ? 'female' : 'male');
   const repShort = isGR ? 'GR' : 'CR';
   const groupLabel = isGR ? 'Girls' : 'Boys';
-  const [liveContext, setLiveContext] = useState<LiveAttendanceContextResponse | null>(null);
   const [reviewData, setReviewData] = useState<CRAttendanceReviewResponse | null>(null);
   const [workspace, setWorkspace] = useState<AttendanceWorkspaceResponse | null>(null);
   const [isExpanded, setIsExpanded] = useState(false);
@@ -102,12 +98,11 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
 
-  const cacheKey = `${assignedClass}::${sectionId || ''}::${attendanceDate}::${resolvedGenderScope}`;
+  const cacheKey = `${currentUser.uid || currentUser.id || currentUser.email}::${assignedClass}::${sectionId || ''}::${attendanceDate}::${resolvedGenderScope}`;
 
   const applyBundle = useCallback(
     (bundle: SmartAttendanceCardCacheEntry) => {
-      const { ctx, rev, ws } = bundle;
-      setLiveContext(ctx);
+      const { rev, ws } = bundle;
       setReviewData(rev);
       setWorkspace(ws);
       setDraftStatuses({});
@@ -157,14 +152,12 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
       setIsLoading(true);
       setBannerError(null);
       try {
-        const [ctx, rev, ws] = await Promise.all([
-          fetchLiveAttendanceContext({ date: attendanceDate, classId: assignedClass, sectionId }),
-          fetchCRAttendanceReview({ date: attendanceDate, classId: assignedClass }),
+        const [rev, ws] = await Promise.all([
+          fetchCRAttendanceReview({ projection: 'today-task', date: attendanceDate, classId: assignedClass }),
           fetchAttendanceWorkspace({ date: attendanceDate, classId: assignedClass, sectionId }),
         ]);
         const nextEntry: SmartAttendanceCardCacheEntry = {
           fetchedAt: Date.now(),
-          ctx,
           rev,
           ws,
         };
@@ -194,8 +187,8 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
     resolveScheduledTeacherShareTarget({
       attendanceRecordId: workspace.attendanceRecordId,
       scheduledSessionId:
-        liveContext?.timetable.liveSession?.scheduledSessionId ||
-        liveContext?.timetable.previousPendingSession?.scheduledSessionId ||
+        workspace?.timetable.liveSession?.scheduledSessionId ||
+        workspace?.timetable.previousPendingSession?.scheduledSessionId ||
         null,
     })
       .then((t) => {
@@ -210,8 +203,8 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
   }, [
     isExpanded,
     workspace?.attendanceRecordId,
-    liveContext?.timetable.liveSession?.scheduledSessionId,
-    liveContext?.timetable.previousPendingSession?.scheduledSessionId,
+    workspace?.timetable.liveSession?.scheduledSessionId,
+    workspace?.timetable.previousPendingSession?.scheduledSessionId,
     shareTarget,
   ]);
 
@@ -287,8 +280,8 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
         attendanceDate,
         classId: assignedClass,
         scheduledSessionId:
-          liveContext?.timetable.liveSession?.scheduledSessionId ||
-          liveContext?.timetable.previousPendingSession?.scheduledSessionId ||
+          workspace?.timetable.liveSession?.scheduledSessionId ||
+          workspace?.timetable.previousPendingSession?.scheduledSessionId ||
           null,
         entries: unsavedEntries,
       });
@@ -361,7 +354,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
     setBannerSuccess(null);
     try {
       const activeSession =
-        liveContext?.timetable.liveSession || liveContext?.timetable.previousPendingSession;
+        workspace?.timetable.liveSession || workspace?.timetable.previousPendingSession;
       const target = await resolveScheduledTeacherShareTarget({
         attendanceRecordId: workspace.attendanceRecordId,
         scheduledSessionId: activeSession?.scheduledSessionId || null,
@@ -463,7 +456,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
 
   if (!assignedClass) return null;
 
-  const timetable = liveContext?.timetable;
+  const timetable = workspace?.timetable;
   const activeTask =
     reviewData?.activeTodayTask &&
     isAttendanceAssistantTaskEffectivelyActive(reviewData.activeTodayTask)
@@ -480,18 +473,18 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
   const activeSession = timetable?.liveSession || timetable?.previousPendingSession || null;
 
   return (
-    <section className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl overflow-hidden shadow-xs">
+    <section className="student-card bg-white border border-[#E9E2D9] rounded-2xl overflow-hidden shadow-xs">
       {/* Header */}
-      <div className="px-4 py-3.5 bg-[#F8F0E5] border-b border-[#E6D8C7] flex flex-wrap items-center justify-between gap-2">
+      <div className="px-4 py-3.5 bg-[#FFFDF9] border-b border-[#E6D8C7] flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-9 h-9 rounded-xl bg-[#493222] text-[#FFF9F1] flex items-center justify-center shrink-0">
             <ClipboardCheck className="w-4.5 h-4.5" />
           </div>
           <div className="min-w-0">
-            <h3 className="text-sm font-bold text-[#38271C] truncate">
-              Smart Live {groupLabel} Attendance &amp; Delegation
+            <h3 className="text-sm font-bold text-[#38271C]">
+              Live {groupLabel.toLowerCase()} attendance
             </h3>
-            <p className="text-[11px] text-[#806A56] truncate">
+            <p className="text-xs text-[#705843]">
               {assignedClass} · {groupLabel} ({repShort}) · {formatDisplayDateFromIso(attendanceDate)}
               {timetable ? ` · PKT ${formatTime24To12(timetable.karachiTime)}` : ''}
             </p>
@@ -502,7 +495,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
           <button
             type="button"
             onClick={onOpenAssignAssistant}
-            className="min-h-[38px] px-3 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            className="min-h-11 px-3 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
           >
             <UserCheck className="w-3.5 h-3.5" />
             <span>{activeTask ? 'Manage Assistant' : 'Assign Assistant'}</span>
@@ -511,7 +504,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
             type="button"
             onClick={() => void loadAll(true)}
             disabled={isLoading}
-            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl border border-[#E6D8C7] bg-[#FFF9F1] hover:bg-[#EFE3D3] text-[#493222] cursor-pointer"
+            className="min-w-11 min-h-11 flex items-center justify-center rounded-xl border border-[#E6D8C7] bg-[#FFF9F1] hover:bg-[#EFE3D3] text-[#493222] cursor-pointer"
             title="Refresh live attendance status"
             aria-label="Refresh smart attendance"
           >
@@ -799,7 +792,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
           role="dialog"
           aria-modal="true"
         >
-          <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl max-w-md w-full shadow-2xl overflow-hidden">
+          <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl max-w-md w-full shadow-2xl overflow-hidden">
             <div className="px-5 py-4 bg-[#493222] text-[#FFF9F1] flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <AlertTriangle className="w-5 h-5 text-amber-300" />

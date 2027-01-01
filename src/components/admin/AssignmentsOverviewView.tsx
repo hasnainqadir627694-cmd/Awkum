@@ -1,3 +1,4 @@
+import { AdminTableScroll } from './AdminTableScroll';
 import React, { useState, useEffect, useCallback } from 'react';
 import { Search, MoreVertical, FileText, RefreshCw } from 'lucide-react';
 import { auth, db } from '../../lib/firebase';
@@ -195,7 +196,7 @@ export const AssignmentsOverviewView: React.FC = () => {
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Assignments Overview</h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Monitor assignments and submission rates across all academic subjects and sections
+            Track deadlines and submissions by subject and section.
           </p>
         </div>
 
@@ -281,7 +282,7 @@ export const AssignmentsOverviewView: React.FC = () => {
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <AdminTableScroll label="Assignments">
             <table className="w-full text-left text-xs">
               <thead className="bg-[#F8F0E5]/80 text-[#806A56] uppercase text-[10px] tracking-wider font-bold border-b border-[#E6D8C7]">
                 <tr>
@@ -333,7 +334,7 @@ export const AssignmentsOverviewView: React.FC = () => {
                 ))}
               </tbody>
             </table>
-          </div>
+          </AdminTableScroll>
         )}
       </div>
     </div>
