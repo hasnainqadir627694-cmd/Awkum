@@ -70,10 +70,10 @@ export const TeacherDesktopSidebar: React.FC<TeacherDesktopSidebarProps> = ({
     icon: React.ComponentType<{ className?: string }>;
     badge?: number;
   }> = [
-    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'today-classes', label: "My Schedule", icon: CalendarDays },
-    { id: 'students', label: 'Students Roster', icon: Users, badge: rosterCount },
-    { id: 'documents', label: 'Documents Library', icon: FileText, badge: documentsCount },
+    { id: 'dashboard', label: 'Home', icon: LayoutDashboard },
+    { id: 'today-classes', label: "Schedule", icon: CalendarDays },
+    { id: 'students', label: 'Students', icon: Users, badge: rosterCount },
+    { id: 'documents', label: 'Files', icon: FileText, badge: documentsCount },
     { id: 'assignments', label: 'Tasks & Grading', icon: ClipboardList, badge: assignmentsCount },
   ];
 

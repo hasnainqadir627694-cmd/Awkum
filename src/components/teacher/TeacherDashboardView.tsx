@@ -1,13 +1,10 @@
 import { fetchTeacherSlots, type TeacherSlot } from '../../lib/classCancellationService';
 import React from 'react';
 import {
-  Users,
-  ClipboardList,
   Plus,
   Upload,
   ChevronRight,
   FileText,
-  Clock,
   BellRing,
   BookOpen,
   CalendarDays,
@@ -144,45 +141,40 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
   const hasMultipleSubjects = totalSubjectsCount > 1;
 
   return (
-    <div className="space-y-5">
-      <div className="space-y-4">
-        <header className="flex items-center justify-between gap-3">
-          <div className="min-w-0 break-words">
-            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#38271C]">
-              Welcome back{teacher.name && `, ${teacher.name}`}
-            </h1>
-            <p className="text-xs text-[#755F4B] mt-1">
-              {teacher.department && `${teacher.department} · `}AWKUM Mardan
-            </p>
-          </div>
-          <button type="button" onClick={() => onNavigateTab('today-classes')}
-            className="min-h-11 px-3 bg-white border border-[#D8C7B4] hover:bg-[#EFE3D3] text-[#38271C] text-xs font-bold rounded-xl flex items-center justify-center gap-2 shrink-0 cursor-pointer">
-            <CalendarDays size={16} /> My Schedule
-          </button>
-        </header>
-        {upcoming && <button onClick={() => onNavigateTab('today-classes')} className="w-full rounded-2xl bg-white border border-[#D8C7B4] p-4 text-left break-words">
-          <span className="text-xs font-semibold">Next class in {timeStringToMinutes(upcoming.startTime) - clock.totalMinutes} min · {upcoming.startTime} PKT</span>
-          <strong className="block">{upcoming.subjectName}</strong>
-          <span className="text-sm">{upcoming.sectionLabel} {upcoming.room && ' · ' + upcoming.room}</span>
-        </button>}
 
-        <section className="relative isolate overflow-hidden rounded-3xl bg-linear-to-br from-[#38271C] to-[#714932] p-5 sm:p-6 text-white">
-          <BookOpen aria-hidden="true" strokeWidth={1} className="absolute -right-5 -bottom-10 size-44 -rotate-12 text-white/10 -z-10" />
-          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#FFE1B3]">
-            <BookOpen size={16} />
-            {selectedSubject.code || 'Current course'}
-            <span className="rounded-full bg-white/10 px-3 py-1 text-white">
-              {formatTeacherClassSectionBadge(selectedAssignment || selectedSubject)}
-            </span>
-          </div>
-          <h2 className="mt-3 text-2xl sm:text-3xl font-bold capitalize break-words">{selectedSubject.name}</h2>
-          <p className="mt-1 text-sm text-[#F7E7D7]">
-            {[selectedAssignment?.academicSession || selectedSubject.academicSession,
-              selectedSubject.creditHours != null ? `${selectedSubject.creditHours} credit hours` : null
-            ].filter(Boolean).join(' · ')}
-          </p>
-        </section>
-
+    <div className="space-y-4">
+      <section className="student-welcome">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#FFE1B3]">
+          <span>Welcome back{teacher.name && `, ${teacher.name}`}</span>
+          <span>{formatTeacherClassSectionBadge(selectedAssignment || selectedSubject)}</span>
+        </div>
+        <h1 className="mt-3 text-2xl sm:text-3xl font-bold capitalize leading-tight break-words">{selectedSubject.name}</h1>
+        <p className="mt-1 text-xs text-[#F7E7D7]">
+          {[selectedSubject.code, selectedAssignment?.academicSession || selectedSubject.academicSession,
+            selectedSubject.creditHours != null ? `${selectedSubject.creditHours} credit hours` : null
+          ].filter(Boolean).join(' · ')}
+        </p>
+        <dl className="mt-4 pt-3 border-t border-white/20 grid grid-cols-3 text-center">
+          {([['Students', totalEnrolledStudents], ['Tasks', assignments.length], ['Files', subjectDocsCount]] as const).map(([label, count]) => (
+            <div key={label} className="flex flex-col-reverse not-first:border-l border-white/20">
+              <dt className="text-xs">{label}</dt>
+              <dd className="text-xl font-bold tabular-nums">{count}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+      {upcoming && (
+        <button type="button" onClick={() => onNavigateTab('today-classes')}
+          className="flex w-full items-center gap-3 rounded-2xl bg-white border border-[#E6D8C7] p-4 text-left cursor-pointer hover:border-[#806A56]">
+          <CalendarDays className="shrink-0 size-10 p-2 rounded-xl bg-[#EFE3D3] text-[#493222]" />
+          <span className="flex-1 min-w-0 break-words">
+            <span className="text-xs font-semibold text-[#705843]">Next class · {upcoming.startTime} PKT · in {timeStringToMinutes(upcoming.startTime) - clock.totalMinutes} min</span>
+            <strong className="block my-0.5">{upcoming.subjectName}</strong>
+            <span className="text-xs text-[#705843]">{upcoming.sectionLabel}{upcoming.room && ' · ' + upcoming.room}</span>
+          </span>
+          <ChevronRight size={16} className="shrink-0" />
+        </button>
+      )}
         {/* Real-time CR Incoming Arrival Reminder */}
         {incomingAlerts.length > 0 && (
           <div className="p-4 bg-[#FFF3CD] border border-[#F7E19C] rounded-2xl flex items-start gap-3 text-xs text-[#856404]">
@@ -199,7 +191,7 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
               <p className="mt-1 text-xs text-[#38271C] font-medium leading-relaxed">
                 {incomingAlerts[0].message}
               </p>
-              <div className="flex items-center gap-3 mt-2 text-[11px] font-semibold text-[#806A56]">
+              <div className="flex flex-wrap items-center gap-3 mt-2 text-[11px] font-semibold text-[#806A56]">
                 <span>Class: {incomingAlerts[0].classId}</span>
                 <span>· Room: {incomingAlerts[0].room}</span>
                 <span>· Scheduled: {incomingAlerts[0].scheduledTime}</span>
@@ -207,26 +199,6 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
             </div>
           </div>
         )}
-      </div>
-
-      <div className="grid grid-cols-3 gap-2 sm:gap-4">
-        {([
-          { tab: 'students', label: 'Students', count: totalEnrolledStudents, Icon: Users, color: 'bg-[#E4EFE6] text-[#39624B]' },
-          { tab: 'assignments', label: 'Assignments', count: assignments.length, Icon: ClipboardList, color: 'bg-[#F9E9CF] text-[#90551D]' },
-          { tab: 'documents', label: 'Documents', count: subjectDocsCount, Icon: FileText, color: 'bg-[#E5ECF7] text-[#385D86]' },
-        ] as const).map(({ tab, label, count, Icon, color }) => (
-          <button key={tab} type="button" onClick={() => onNavigateTab(tab)}
-            className="group min-w-0 rounded-2xl border border-[#E6D8C7] bg-white p-2.5 sm:p-4 text-left hover:border-[#97785C] transition-colors cursor-pointer">
-            <span className="flex items-center justify-between">
-              <span className={`rounded-xl p-2 ${color}`}><Icon size={18} /></span>
-              <ChevronRight size={16} className="text-[#967C65] group-hover:text-[#38271C]" />
-            </span>
-            <strong className="block mt-2 text-2xl text-[#38271C] tabular-nums">{count}</strong>
-            <span className="block text-[11px] sm:text-sm font-medium text-[#705843] break-words">{label}</span>
-          </button>
-        ))}
-      </div>
-
       {/* 3. Quick Action Buttons Bar */}
       <div className="grid grid-cols-2 gap-2.5">
         <button
@@ -249,7 +221,18 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
       </div>
 
       {/* 3.5 Section Daily Attendance Summary (Combined CR + GR Breakdown) */}
-      <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-4">
+
+      <details id="teacher-attendance" className="group scroll-mt-40 bg-white border border-[#E6D8C7] rounded-2xl p-4">
+        <summary className="flex items-center list-none gap-3 cursor-pointer min-h-11">
+          <CalendarCheck size={19} className="shrink-0 text-[#705843]" />
+          <span className="flex-1 min-w-0">
+            <strong className="block text-sm">Section attendance</strong>
+            <span className="text-xs text-[#705843]">{attendanceDate === clock.date ? 'Today' : attendanceDate} · {combinedAttendance.statusLabel}</span>
+          </span>
+          {combinedAttendance.hasAnyTrackFinalized && <strong className="text-sm">{combinedAttendance.combinedPercentage}%</strong>}
+          <ChevronRight size={16} className="group-open:rotate-90" />
+        </summary>
+        <div className="space-y-4 mt-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-[#EFE3D3] text-[#493222] flex items-center justify-center shrink-0">
@@ -257,10 +240,10 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
             </div>
             <div>
               <h2 className="text-sm font-bold text-[#38271C]">
-                <span id="teacher-attendance">Section attendance</span>
+                Daily reports
               </h2>
               <p className="text-[11px] text-[#806A56]">
-                {formatTeacherClassSectionBadge(selectedAssignment || selectedSubject)} · Daily CR and GR reports
+                {formatTeacherClassSectionBadge(selectedAssignment || selectedSubject)}
               </p>
             </div>
           </div>
@@ -398,21 +381,16 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
           </div>
         </div>
       </div>
-
+      </details>
       {/* 4 & 5. Teaching Subjects + Active Assignments Queue */}
       <div className={`grid grid-cols-1 ${hasMultipleSubjects ? 'lg:grid-cols-12' : ''} gap-5 items-start`}>
       {/* 4. Compact "My Teaching Subjects" Section (only visible when managing 2+ subjects) */}
       {hasMultipleSubjects && (
-        <div className="lg:col-span-6 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <BookOpen className="w-4 h-4 text-[#493222]" />
-              <h2 className="text-sm font-bold text-[#38271C]">
-                My subjects ({totalSubjectsCount})
-              </h2>
-            </div>
-          </div>
-
+        <details className="group lg:col-span-6 bg-white border border-[#E6D8C7] rounded-2xl p-4 space-y-3">
+          <summary className="flex items-center gap-3 list-none cursor-pointer min-h-11 text-sm font-bold">
+            <BookOpen size={18} /> My subjects ({totalSubjectsCount})
+            <ChevronRight size={16} className="ml-auto group-open:rotate-90" />
+          </summary>
           <div className="space-y-2">
             {teachingList.length > 0
               ? teachingList.map((asgItem) => {
@@ -428,7 +406,7 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-bold text-xs sm:text-sm text-[#38271C] truncate">
+                          <span className="font-bold text-xs sm:text-sm text-[#38271C] break-words">
                             {asgItem.subjectCode ? `${asgItem.subjectCode} — ` : ''}
                             {asgItem.subjectName}
                           </span>
@@ -491,7 +469,7 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onSelectSubject(subj)}
-                        className="min-h-[38px] px-3.5 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shrink-0 cursor-pointer"
+                        className="min-h-[38px] px-3 min-h-11 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shrink-0 cursor-pointer"
                       >
                         {isCurrent ? 'Managing' : 'Open Subject'}
                       </button>
@@ -499,33 +477,28 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
                   );
                 })}
           </div>
-        </div>
+        </details>
       )}
 
       {/* 5. Upcoming / Active Assignments Queue */}
-      <div className={`${hasMultipleSubjects ? 'lg:col-span-6' : ''} bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs space-y-3`}>
+      <div className={`${hasMultipleSubjects ? 'lg:col-span-6' : ''} bg-white border border-[#E6D8C7] rounded-2xl p-4 space-y-3`}>
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <FileText className="w-4 h-4 text-[#493222]" />
-            <h2 className="text-sm font-bold text-[#38271C]">Active assignments ({activeAssignments.length})</h2>
+            <h2 className="text-sm font-bold text-[#38271C]">Active tasks ({activeAssignments.length})</h2>
           </div>
           <button
             type="button"
             onClick={() => onNavigateTab('assignments')}
             className="text-xs font-bold text-[#493222] hover:underline flex items-center gap-1 cursor-pointer"
           >
-            <span>View All ({assignments.length})</span>
+            <span>View all</span>
             <ChevronRight className="w-3.5 h-3.5" />
           </button>
         </div>
 
         {activeAssignments.length === 0 ? (
-          <div className="p-6 bg-white border border-[#E6D8C7] rounded-2xl text-center space-y-2">
-            <Clock className="w-8 h-8 text-[#806A56] mx-auto opacity-50" />
-            <span className="font-bold text-xs text-[#38271C] block">
-              No active assignments
-            </span>
-          </div>
+          <p className="text-xs text-[#705843]">No active tasks</p>
         ) : (
           <div className="space-y-2.5">
             {activeAssignments.slice(0, 3).map((asg) => (
@@ -534,7 +507,7 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
                 className="p-3.5 bg-white border border-[#E6D8C7] hover:border-[#D8C7B4] rounded-2xl flex items-center justify-between gap-3 transition-colors"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 mb-1">
+                  <div className="flex flex-wrap items-center gap-2 mb-1">
                     <span className="px-2 py-0.5 bg-[#EAF2E9] text-[#668064] text-[10px] font-bold rounded-full">
                       {asg.status.toUpperCase()}
                     </span>
@@ -542,18 +515,15 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
                       Due: {asg.dueDate}
                     </span>
                   </div>
-                  <h3 className="font-bold text-xs sm:text-sm text-[#38271C] truncate">
+                  <h3 className="font-bold text-xs sm:text-sm text-[#38271C] break-words">
                     {asg.title}
                   </h3>
-                  <p className="text-[11px] text-[#806A56] line-clamp-1 mt-0.5">
-                    {asg.description || 'Subject assignment for enrolled students.'}
-                  </p>
                 </div>
 
                 <button
                   type="button"
                   onClick={() => onSelectAssignmentForSubmissions(asg)}
-                  className="px-3.5 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl transition-all shrink-0 cursor-pointer"
+                  className="px-3 min-h-11 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl transition-all shrink-0 cursor-pointer"
                 >
                   Submissions
                 </button>

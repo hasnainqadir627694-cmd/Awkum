@@ -651,7 +651,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
                 <AwkumEmblem size={32} />
                 <div className="flex flex-col leading-tight">
                   <span className="font-serif font-bold text-sm tracking-wide text-[#38271C]">
-                    AWKUM ClassHub
+                    AWKUM<span className="hidden min-[380px]:inline"> ClassHub</span>
                   </span>
                   <span className="text-[10px] font-semibold text-[#806A56]">
                     Teacher Portal · {isAllSubjectsRevoked ? 'Subject Access Status' : 'Faculty Verification'}
@@ -982,16 +982,11 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
               {/* Navigation Links */}
               <div className="space-y-1">
                 <span className="px-3 text-[10px] font-bold uppercase tracking-wider text-[#806A56] block pb-1">
-                  Subject Workspace
+                  Account
                 </span>
 
                 {(
                   [
-                    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-                    { id: 'today-classes', label: "My Schedule", icon: CalendarDays },
-                    { id: 'students', label: 'Students Roster', icon: Users },
-                    { id: 'documents', label: 'Documents Library', icon: FileText },
-                    { id: 'assignments', label: 'Tasks & Grading', icon: ClipboardList },
                     { id: 'profile', label: 'Faculty Profile', icon: User },
                     { id: 'about-developer', label: 'About Developer', icon: Code2 },
                   ] as Array<{ id: TeacherTabType; label: string; icon: any }>
@@ -1120,12 +1115,12 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
                   AWKUM ClassHub
                 </span>
                 <span className="text-[10px] font-semibold text-[#806A56] truncate">
-                  Teacher Portal · {currentUser.name || 'Faculty'}
+                  Teacher Portal
                 </span>
               </div>
             </div>
 
-            {/* Right: Teacher Profile Avatar & Sign Out */}
+            {/* Right: Teacher Profile Avatar */}
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
 <ThemeToggle />
 
@@ -1174,22 +1169,14 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
                 </div>
               </button>
 
-              <button
-                type="button"
-                onClick={onLogout}
-                className="min-w-[40px] min-h-[40px] flex items-center justify-center text-[#806A56] hover:text-[#C84B31] hover:bg-[#FDE8E4] rounded-xl transition-colors cursor-pointer"
-                title="Sign Out"
-                aria-label="Sign Out"
-              >
-                <LogOut className="w-4 h-4" />
-              </button>
+
             </div>
           </div>
 
           {/* Persistent "Currently Managing" Class & Section Bar (mobile + desktop switcher) */}
           <div
             ref={switcherRef}
-            className="relative px-4 md:px-6 py-2 bg-[#EFE3D3]/65 md:bg-[#FFFDF9] border-t md:border-t-0 border-[#E6D8C7] flex items-center justify-between gap-3"
+            className={`relative px-4 md:px-6 py-2 bg-[#EFE3D3]/65 md:bg-[#FFFDF9] border-t md:border-t-0 border-[#E6D8C7] items-center justify-between gap-3 ${activeTab === 'dashboard' && activeAssignments.length === 1 ? 'hidden md:flex' : 'flex'}`}
           >
             {/* Desktop Left Breadcrumb + Active Subject Context */}
             <div className="hidden md:flex items-center gap-3 min-w-0">
@@ -1222,7 +1209,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
               <Layers className="w-3.5 h-3.5 text-[#493222] shrink-0" />
               <div className="min-w-0 leading-tight">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-[#806A56] block">
-                  Currently Managing
+                  Subject
                 </span>
                 <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
                   <span className="text-xs font-extrabold text-[#38271C] truncate max-w-[200px] sm:max-w-[280px]">
@@ -1252,7 +1239,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
                     aria-haspopup="listbox"
                     className="min-h-[38px] px-3 py-1.5 bg-[#FFFDF9] border border-[#D8C7B4] hover:border-[#493222] text-[#38271C] text-xs font-bold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 shadow-2xs"
                   >
-                    <span>Switch Subject</span>
+                    <span>Switch<span className="hidden md:inline"> Subject</span></span>
                     <ChevronDown
                       className={`w-3.5 h-3.5 transition-transform ${
                         isSwitcherOpen ? 'rotate-180' : ''
@@ -1362,19 +1349,10 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
           message="Showing cached subjects, student roster, documents, assignments & attendance."
         />
 
-        <PushPermissionBanner
-          uid={teacherActorUid}
-          email={currentUser.email}
-          role="teacher"
-          roles={currentUser.roles || ['teacher']}
-          classId={selectedAssignment?.classId || null}
-          sectionId={selectedAssignment?.sectionId || null}
-          assignedClass={selectedAssignment?.assignedClass || null}
-          className="mx-4 mt-3 md:mx-6 md:mt-4 lg:mx-8"
-        />
+
 
         {/* Main Content View Container */}
-        <main className="p-4 pb-24 md:p-6 md:pb-10 lg:p-8 lg:pb-12 flex-1 w-full">
+        <main className="p-4 pb-[calc(6rem+env(safe-area-inset-bottom))] md:p-6 md:pb-10 lg:p-8 lg:pb-12 flex-1 w-full">
           <div className="w-full max-w-7xl mx-auto">
           {activeTab === 'dashboard' && (
             <TeacherDashboardView
@@ -1428,7 +1406,11 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
                     if (!assignment) return false;
                     switchSubject(assignment.id);
                     navigateTo('dashboard');
-                    setTimeout(() => document.getElementById('teacher-attendance')?.scrollIntoView(), 150);
+                    setTimeout(() => {
+                      const panel = document.getElementById('teacher-attendance');
+                      if (panel instanceof HTMLDetailsElement) panel.open = true;
+                      panel?.scrollIntoView();
+                    }, 150);
                     return true;
                   }}
                   onBackToDashboard={() => navigateTo('dashboard')}
@@ -1514,87 +1496,38 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
               )}
             </Suspense>
           )}
+        <PushPermissionBanner
+          uid={teacherActorUid}
+          email={currentUser.email}
+          role="teacher"
+          roles={currentUser.roles || ['teacher']}
+          classId={selectedAssignment?.classId || null}
+          sectionId={selectedAssignment?.sectionId || null}
+          assignedClass={selectedAssignment?.assignedClass || null}
+          className="mt-4"
+        />
           </div>
         </main>
       </div>
 
-      {/* Docked Mobile Bottom Navigation Bar (mobile only) */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#FFFDF9]/95 backdrop-blur-md border-t border-[#E6D8C7] py-2 px-3 shadow-lg">
-        <div className="flex items-center justify-around">
-          <button
-            type="button"
-            onClick={() => navigateTo('dashboard')}
-            className={`flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-all cursor-pointer ${
-              activeTab === 'dashboard' ? 'text-[#493222] font-bold' : 'text-[#806A56]'
-            }`}
-          >
-            <LayoutDashboard
-              className={`w-5 h-5 ${
-                activeTab === 'dashboard' ? 'stroke-[2.2]' : 'stroke-[1.8]'
-              }`}
-            />
-            <span className="text-[10px]">Dashboard</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => navigateTo('students')}
-            className={`flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-all cursor-pointer ${
-              activeTab === 'students' ? 'text-[#493222] font-bold' : 'text-[#806A56]'
-            }`}
-          >
-            <Users
-              className={`w-5 h-5 ${activeTab === 'students' ? 'stroke-[2.2]' : 'stroke-[1.8]'}`}
-            />
-            <span className="text-[10px]">Students</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => navigateTo('documents')}
-            className={`flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-all cursor-pointer ${
-              activeTab === 'documents' ? 'text-[#493222] font-bold' : 'text-[#806A56]'
-            }`}
-          >
-            <FileText
-              className={`w-5 h-5 ${
-                activeTab === 'documents' ? 'stroke-[2.2]' : 'stroke-[1.8]'
-              }`}
-            />
-            <span className="text-[10px]">Documents</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => navigateTo('assignments')}
-            className={`flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-all cursor-pointer ${
-              activeTab === 'assignments' || activeTab === 'submissions'
-                ? 'text-[#493222] font-bold'
-                : 'text-[#806A56]'
-            }`}
-          >
-            <ClipboardList
-              className={`w-5 h-5 ${
-                activeTab === 'assignments' || activeTab === 'submissions'
-                  ? 'stroke-[2.2]'
-                  : 'stroke-[1.8]'
-              }`}
-            />
-            <span className="text-[10px]">Tasks</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => navigateTo('profile')}
-            className={`flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-all cursor-pointer ${
-              activeTab === 'profile' ? 'text-[#493222] font-bold' : 'text-[#806A56]'
-            }`}
-          >
-            <User
-              className={`w-5 h-5 ${activeTab === 'profile' ? 'stroke-[2.2]' : 'stroke-[1.8]'}`}
-            />
-            <span className="text-[10px]">Profile</span>
-          </button>
+      <nav aria-label="Teacher navigation" className="md:hidden fixed inset-x-0 bottom-0 z-40 bg-[#FFFDF9]/95 backdrop-blur-md border-t border-[#E6D8C7] pt-1 pb-[calc(.375rem+env(safe-area-inset-bottom))] shadow-lg">
+        <div className="grid grid-cols-5 max-w-xl mx-auto">
+          {([
+            ['dashboard', 'Home', LayoutDashboard],
+            ['today-classes', 'Schedule', CalendarDays],
+            ['assignments', 'Tasks', ClipboardList],
+            ['students', 'Students', Users],
+            ['documents', 'Files', FileText],
+          ] as const).map(([tab, label, Icon]) => {
+            const selected = activeTab === tab || (tab === 'assignments' && activeTab === 'submissions');
+            return (
+              <button key={tab} type="button" aria-current={selected ? 'page' : undefined} onClick={() => navigateTo(tab)}
+                className={`flex flex-col items-center justify-center gap-1 min-h-14 text-[11px] cursor-pointer touch-manipulation ${selected ? 'font-bold text-[#38271C]' : 'font-medium text-[#705843]'}`}>
+                <span className={`rounded-full px-3 py-1 ${selected ? 'bg-[#493222] text-white' : ''}`}><Icon size={19} /></span>
+                {label}
+              </button>
+            );
+          })}
         </div>
       </nav>
 
