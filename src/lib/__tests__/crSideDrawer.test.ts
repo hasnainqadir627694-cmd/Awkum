@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  CR_PRIMARY_TABS,
   CR_DRAWER_OPERATIONS_TABS,
   CR_DRAWER_REPORTS_TABS,
   CR_DRAWER_ACCOUNT_TABS,
@@ -14,8 +15,9 @@ function readSource(relPath: string): string {
   return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
 }
 
-test('CRSideDrawer covers all ten CRTabType views cleanly with zero duplicates and omits Coordination Hub', () => {
+test('Mobile navigation covers all ten CRTabType views cleanly with zero duplicates and omits Coordination Hub', () => {
   const combined = [
+    ...CR_PRIMARY_TABS,
     ...CR_DRAWER_OPERATIONS_TABS,
     ...CR_DRAWER_REPORTS_TABS,
     ...CR_DRAWER_ACCOUNT_TABS,
@@ -83,28 +85,19 @@ test('CRSideDrawer implements Student-style rich profile drawer, accessibility, 
   assert.equal(drawerSrc.includes('onLogout'), false);
 });
 
-test('CRLayout integrates hamburger trigger, keeps Student Portal pill clean, and wires live CR data', () => {
+test('CRLayout integrates More, keeps Student Portal in the drawer, and wires live CR data', () => {
   const layoutSrc = readSource('src/components/cr/CRLayout.tsx');
 
-  // Hamburger trigger in top header
-  assert.match(layoutSrc, /aria-label=\{`Open \$\{repShortLabel\} navigation menu`\}/);
-  assert.match(layoutSrc, /aria-expanded=\{isDrawerOpen\}/);
-  assert.match(layoutSrc, /aria-controls="cr-navigation-drawer"/);
-  assert.match(layoutSrc, /min-w-\[44px\] min-h-\[44px\]/);
-
-  // Header keeps Student Portal pill & CR/GR Profile Avatar, and removes old Coordination pill from header
-  const headerBlock = layoutSrc.slice(
-    layoutSrc.indexOf('<header'),
-    layoutSrc.indexOf('</header>')
-  );
-  assert.ok(headerBlock.includes('STUDENT PORTAL'));
-  assert.ok(headerBlock.includes('onReturnToStudentPortal'));
-  assert.ok(headerBlock.includes('View ${repShortLabel} Profile'));
-  assert.equal(
-    headerBlock.includes('Open Class Coordination Hub'),
-    false,
-    'Coordination pill must be moved out of the CR top header into the hamburger drawer'
-  );
+  assert.match(layoutSrc, /grid-cols-5/);
+  assert.match(layoutSrc, /aria-expanded=\{more \? isDrawerOpen : undefined\}/);
+  assert.match(layoutSrc, /aria-controls=\{more \? "cr-navigation-drawer"/);
+  const mobile = layoutSrc.slice(layoutSrc.indexOf('Bottom Sticky Mobile'), layoutSrc.indexOf('<CRSideDrawer'));
+  assert.deepEqual(Array.from(mobile.matchAll(/\['([a-z]+)', '/g), m => m[1]), [...CR_PRIMARY_TABS, 'more']);
+  const drawer = readSource('src/components/cr/CRSideDrawer.tsx');
+  for (const id of CR_PRIMARY_TABS) assert.ok(!drawer.includes(`id: '${id}'`));
+  for (const id of [...CR_DRAWER_OPERATIONS_TABS, ...CR_DRAWER_REPORTS_TABS, ...CR_DRAWER_ACCOUNT_TABS])
+    assert.ok(drawer.includes(`id: '${id}'`));
+  assert.match(mobile, /setIsDrawerOpen\(true\)/);
 
   // Main work area reserves bottom clearance for fixed mobile nav
   assert.match(layoutSrc, /<main className="p-4 pb-24 [^"]*flex-1[^"]*">/);

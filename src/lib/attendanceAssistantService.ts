@@ -169,13 +169,21 @@ async function attendanceRequest<T>(
   });
 
   const text = await res.text();
-  let json: any = {};
+  let json: any;
   if (text) {
     try {
       json = JSON.parse(text);
     } catch {
-      json = { error: text };
+      // A static host can return its HTML shell with status 200.
     }
+  }
+
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    throw new SmartAttendanceApiError(
+      'Attendance is unavailable. Try refreshing shortly.',
+      res.ok ? 502 : res.status,
+      'INVALID_ATTENDANCE_RESPONSE'
+    );
   }
 
   if (!res.ok) {
@@ -313,7 +321,17 @@ export async function fetchAttendanceWorkspace(params?: {
   if (params?.classId) qs.set('classId', params.classId);
   if (params?.sectionId) qs.set('sectionId', params.sectionId);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return attendanceRequest<AttendanceWorkspaceResponse>(`/workspace${suffix}`);
+  const workspace = await attendanceRequest<AttendanceWorkspaceResponse>(`/workspace${suffix}`);
+  if (!workspace.timetable || typeof workspace.timetable !== 'object' ||
+      !workspace.dailyRecord || typeof workspace.dailyRecord !== 'object' ||
+      !Array.isArray(workspace.rows) || !Array.isArray(workspace.shareHistory)) {
+    throw new SmartAttendanceApiError(
+      'Attendance details are incomplete. Refresh to retry.',
+      502,
+      'INVALID_ATTENDANCE_WORKSPACE'
+    );
+  }
+  return workspace;
 }
 
 export async function saveAttendanceDraft(payload: {

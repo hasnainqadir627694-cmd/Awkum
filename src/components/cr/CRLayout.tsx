@@ -5,10 +5,8 @@ import {
   CalendarCheck,
   Calendar,
   Users,
-  History,
-  BellRing,
+  Ellipsis,
   ArrowLeft,
-  Menu,
   RefreshCw,
 } from 'lucide-react';
 import {
@@ -36,7 +34,7 @@ import { PushPermissionBanner } from '../common/PushPermissionBanner';
 import { UserAvatar } from '../common/UserAvatar';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 import { CRDashboardView } from './CRDashboardView';
-import { CRSideDrawer } from './CRSideDrawer';
+import { CR_PRIMARY_TABS, CRSideDrawer } from './CRSideDrawer';
 import { CRDesktopSidebar } from './CRDesktopSidebar';
 import { CRSmartAttendanceReviewCard } from './CRSmartAttendanceReviewCard';
 import {
@@ -425,21 +423,9 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
         <header className="sticky top-0 z-30 bg-[#FFFDF9]/95 backdrop-blur-md border-b border-[#E6D8C7] px-3 sm:px-4 md:px-6 py-2 md:py-2.5 transition-all">
           {/* Mobile Header (< 768px) */}
           <div className="flex items-center justify-between gap-2 md:hidden">
-            {/* Left: Hamburger Trigger + CR Portal Brand */}
-            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
-              <button
-                type="button"
-                onClick={() => setIsDrawerOpen(true)}
-                aria-label={`Open ${repShortLabel} navigation menu`}
-                aria-expanded={isDrawerOpen}
-                aria-controls="cr-navigation-drawer"
-                className="min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl text-[#493222] hover:bg-[#F3E9DD] active:scale-95 transition-all cursor-pointer touch-manipulation shrink-0"
-              >
-                <Menu className="w-5 h-5" />
-              </button>
-
+            <div className="flex items-center gap-2 min-w-0">
               <AwkumEmblem size={30} className="shrink-0" />
-              <div className="hidden min-[410px]:flex flex-col leading-tight min-w-0">
+              <div className="flex flex-col leading-tight min-w-0">
                 <span className="font-serif font-bold text-sm tracking-wide text-[#38271C] truncate">
                   AWKUM
                 </span>
@@ -456,7 +442,7 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
               </div>
             </div>
 
-            {/* Right: Refresh + Student Portal Switch Pill + Representative Profile Avatar */}
+            {/* Right: Refresh + Representative Profile Avatar */}
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <ThemeToggle />
               <button
@@ -470,15 +456,7 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
                 <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingAttendance ? 'animate-spin' : ''}`} />
               </button>
 
-              <button
-                type="button"
-                onClick={onReturnToStudentPortal}
-                className="min-h-[38px] flex items-center gap-1.5 px-3 py-1.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-full text-xs font-bold transition-all shadow-md hover:shadow-lg cursor-pointer active:scale-95 group border border-[#38271C] touch-manipulation"
-                aria-label="STUDENT PORTAL" title="Return to Student Portal"
-              >
-                <ArrowLeft className="w-3.5 h-3.5 text-amber-300 group-hover:-translate-x-0.5 transition-transform shrink-0" />
-                <span className="tracking-wide uppercase font-extrabold text-[10px] sm:text-xs">STUDENT<span className="hidden min-[430px]:inline"> PORTAL</span></span>
-              </button>
+
 
               <button
                 type="button"
@@ -625,7 +603,8 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
                 assignedClass={assignedClass}
                 classNameLabel={currentUser.className}
                 sectionNameLabel={currentUser.sectionName}
-                todaySession={todaySession}
+                firstName={currentUser.name.trim().split(/\s+/)[0]}
+                todaySchedule={todaySchedule}
                 todaySubjectSessions={todaySubjectSessions}
                 totalEnrolled={roster.length}
                 recentSessions={allSessions}
@@ -639,7 +618,6 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
                   setSelectedSubjectSession(sess);
                 }}
                 onNotifyTeacherClick={handleOpenNotifyTeacher}
-                onOpenAssignAssistant={() => setIsAssignAssistantOpen(true)}
               />
             </div>
           )}
@@ -793,33 +771,36 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
         aria-label={isGR ? 'GR Portal Bottom Navigation' : 'CR Bottom Navigation'}
         className="md:hidden fixed inset-x-0 bottom-0 z-40 bg-[#FFFDF9]/95 backdrop-blur-md border-t border-[#E6D8C7] pt-1.5 pb-[calc(.375rem+env(safe-area-inset-bottom))] shadow-[0_-4px_20px_#38271C0D]"
       >
-        <div className="grid grid-cols-6 max-w-xl mx-auto">
+        <div className="grid grid-cols-5 max-w-xl mx-auto">
           {([
-            ['dashboard', 'Dashboard', 'Home', LayoutDashboard],
-            ['attendance', 'Attendance', 'Mark', CalendarCheck],
-            ['schedule', 'Schedule', 'Plan', Calendar],
-            ['students', 'Students', 'Roster', Users],
-            ['history', 'History', 'History', History],
-            ['notify', 'Alerts', 'Alerts', BellRing],
-          ] as const).map(([id, label, shortLabel, Icon]) => {
-            const selected = activeTab === id;
+            ['dashboard', 'Home', LayoutDashboard],
+            ['attendance', 'Attendance', CalendarCheck],
+            ['schedule', 'Schedule', Calendar],
+            ['students', 'Students', Users],
+            ['more', 'More', Ellipsis],
+          ] as const).map(([id, label, Icon]) => {
+            const more = id === 'more';
+            const selected = more
+              ? isDrawerOpen || !CR_PRIMARY_TABS.includes(activeTab)
+              : !isDrawerOpen && activeTab === id;
             return (
               <button key={id} type="button" aria-label={label}
                 aria-current={selected ? 'page' : undefined}
-                onClick={() => handleNavigateTab(id)}
+                aria-expanded={more ? isDrawerOpen : undefined}
+                aria-controls={more ? "cr-navigation-drawer" : undefined}
+                onClick={() => more ? setIsDrawerOpen(true) : handleNavigateTab(id)}
                 className={`flex flex-col items-center justify-center gap-1 min-h-14 text-[11px] tracking-tight cursor-pointer touch-manipulation ${selected ? 'font-bold text-[#38271C]' : 'font-medium text-[#705843]'}`}>
                 <span className={`rounded-full px-3 py-1 transition-colors ${selected ? 'bg-[#493222] text-white' : ''}`}>
                   <Icon size={19} strokeWidth={selected ? 2.2 : 1.8} />
                 </span>
-                <span className="min-[480px]:hidden">{shortLabel}</span>
-                <span className="hidden min-[480px]:inline">{label}</span>
+                <span className="text-[10px] min-[370px]:text-[11px]">{label}</span>
               </button>
             );
           })}
         </div>
       </nav>
 
-      {/* Representative Slide-Out Hamburger Navigation Drawer */}
+      {/* More menu */}
       <CRSideDrawer
         isOpen={isDrawerOpen}
         onClose={() => setIsDrawerOpen(false)}
@@ -829,7 +810,6 @@ export const CRLayout: React.FC<CRLayoutProps> = ({
         assignedClass={assignedClass}
         rosterCount={roster.length}
         sessionsCount={allSessions.length}
-        isTodayAttendanceFinalized={isTrackFinalized(todaySession)}
         representativeMode={repMode}
         onReturnToStudentPortal={onReturnToStudentPortal}
         onOpenAssignAssistant={() => setIsAssignAssistantOpen(true)}

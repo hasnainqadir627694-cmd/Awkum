@@ -63,10 +63,26 @@ function publicSeo(appUrl?: string): Plugin {
   };
 }
 
+// Standalone Vite has no Express routes. Keep the embedded Express server local.
+const previewApi: Plugin = {
+  name: 'standalone-preview-api',
+  apply: 'serve',
+  config(config) {
+    if (config.server?.middlewareMode) return;
+    return {
+      server: {
+        proxy: {
+          '/api/': { target: 'https://awkumclass.ai.studio', changeOrigin: true },
+        },
+      },
+    };
+  },
+};
+
 export default defineConfig(({ mode }) => {
   const { APP_URL } = loadEnv(mode, __dirname, 'APP_URL');
   return {
-    plugins: [publicSeo(APP_URL), react(), tailwindcss(), emitAppPrecacheManifestPlugin()],
+    plugins: [previewApi, publicSeo(APP_URL), react(), tailwindcss(), emitAppPrecacheManifestPlugin()],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

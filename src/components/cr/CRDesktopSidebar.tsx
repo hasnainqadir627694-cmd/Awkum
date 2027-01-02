@@ -71,12 +71,12 @@ export const CRDesktopSidebar: React.FC<CRDesktopSidebarProps> = ({
   const operationsItems: SidebarNavItem[] = [
     {
       id: 'dashboard',
-      label: 'Dashboard Overview',
+      label: 'Home',
       icon: LayoutDashboard,
     },
     {
       id: 'attendance',
-      label: 'Mark Attendance',
+      label: 'Attendance',
       icon: CalendarCheck,
       badge: assignedClass
         ? isTodayAttendanceFinalized
@@ -86,12 +86,12 @@ export const CRDesktopSidebar: React.FC<CRDesktopSidebarProps> = ({
     },
     {
       id: 'schedule',
-      label: 'Weekly Schedule',
+      label: 'Schedule',
       icon: Calendar,
     },
     {
       id: 'students',
-      label: `${groupLabel} Roster`,
+      label: `${groupLabel} · Students`,
       icon: Users,
       badge: rosterCount > 0 ? { text: String(rosterCount), tone: 'neutral' } : undefined,
     },
@@ -124,7 +124,7 @@ export const CRDesktopSidebar: React.FC<CRDesktopSidebarProps> = ({
   const accountItems: SidebarNavItem[] = [
     {
       id: 'profile',
-      label: `${repShort} Profile & Governance`,
+      label: `${repShort} Profile`,
       icon: User,
     },
     {
@@ -286,7 +286,7 @@ export const CRDesktopSidebar: React.FC<CRDesktopSidebarProps> = ({
       >
         <div>
           <span className="px-3 text-[10px] font-extrabold uppercase tracking-wider text-[#806A56] block mb-1">
-            {repShort} Operations
+            Workspace
           </span>
           <div className="space-y-0.5">
             {operationsItems.map(renderNavItem)}
@@ -315,7 +315,7 @@ export const CRDesktopSidebar: React.FC<CRDesktopSidebarProps> = ({
 
         <div>
           <span className="px-3 text-[10px] font-extrabold uppercase tracking-wider text-[#806A56] block mb-1">
-            Account &amp; Governance
+            Account
           </span>
           <div className="space-y-0.5">
             {accountItems.map(renderNavItem)}

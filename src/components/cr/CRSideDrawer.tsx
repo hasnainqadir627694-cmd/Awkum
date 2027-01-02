@@ -1,9 +1,5 @@
 import React, { useEffect } from 'react';
 import {
-  LayoutDashboard,
-  CalendarCheck,
-  Calendar,
-  Users,
   History,
   BarChart3,
   FileSpreadsheet,
@@ -32,7 +28,6 @@ export interface CRSideDrawerProps {
   assignedClass: string;
   rosterCount: number;
   sessionsCount: number;
-  isTodayAttendanceFinalized: boolean;
   representativeMode?: RepresentativeRoleType;
   onReturnToStudentPortal: () => void;
   onOpenAssignAssistant?: () => void;
@@ -49,11 +44,14 @@ interface DrawerNavItem {
   };
 }
 
-export const CR_DRAWER_OPERATIONS_TABS: readonly CRTabType[] = [
+export const CR_PRIMARY_TABS: readonly CRTabType[] = [
   'dashboard',
   'attendance',
   'schedule',
   'students',
+];
+
+export const CR_DRAWER_OPERATIONS_TABS: readonly CRTabType[] = [
   'history',
 ];
 
@@ -74,7 +72,7 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
   assignedClass,
   rosterCount,
   sessionsCount,
-  isTodayAttendanceFinalized,
+
   representativeMode,
   onReturnToStudentPortal,
   onOpenAssignAssistant,
@@ -118,32 +116,6 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
 
   const operationsItems: DrawerNavItem[] = [
     {
-      id: 'dashboard',
-      label: 'Dashboard Overview',
-      icon: LayoutDashboard,
-    },
-    {
-      id: 'attendance',
-      label: 'Mark Attendance',
-      icon: CalendarCheck,
-      badge: assignedClass
-        ? isTodayAttendanceFinalized
-          ? { text: 'Done', tone: 'sage' }
-          : { text: 'Pending', tone: 'neutral' }
-        : undefined,
-    },
-    {
-      id: 'schedule',
-      label: 'Weekly Schedule',
-      icon: Calendar,
-    },
-    {
-      id: 'students',
-      label: `${groupLabel} Roster`,
-      icon: Users,
-      badge: rosterCount > 0 ? { text: String(rosterCount), tone: 'neutral' } : undefined,
-    },
-    {
       id: 'history',
       label: 'Attendance History',
       icon: History,
@@ -164,7 +136,7 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
     },
     {
       id: 'notify',
-      label: 'Notify Subject Teacher',
+      label: 'Notify Teacher',
       icon: BellRing,
     },
   ];
@@ -172,7 +144,7 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
   const accountItems: DrawerNavItem[] = [
     {
       id: 'profile',
-      label: `${repShort} Profile & Governance`,
+      label: `${repShort} Profile`,
       icon: User,
     },
     {
@@ -274,7 +246,7 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
                     mass: 0.8,
                   }
             }
-            className="relative w-84 max-w-[85vw] bg-[#FFF9F1] border-r border-[#E6D8C7] flex flex-col h-full z-10 shadow-2xl"
+            className="relative w-84 max-w-[92vw] bg-[#FFF9F1] border-r border-[#E6D8C7] flex flex-col h-full z-10 shadow-2xl"
           >
             {/* Close Button */}
             <motion.button
@@ -293,7 +265,7 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
                 type="button"
                 onClick={() => handleNavClick('profile')}
                 className="w-full flex items-center gap-3 text-left rounded-xl -m-1.5 p-1.5 hover:bg-[#EFE3D3]/60 transition-colors cursor-pointer touch-manipulation"
-                aria-label={`Open ${repShort} Profile and Governance`}
+                aria-label={`Open ${repShort} Profile`}
               >
                 <div className="relative shrink-0">
                   <UserAvatar
@@ -329,7 +301,7 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
                   </span>
                   <div className="flex items-center gap-1.5 mt-1 min-w-0">
                     <span className="text-[11px] text-[#668064] font-semibold truncate">
-                      {assignedClass || 'No section assigned'}
+                      {assignedClass || 'No section assigned'}{rosterCount > 0 ? ' · ' + rosterCount + ' ' + groupLabel : ''}
                     </span>
                     <span className="px-1.5 py-0.5 bg-[#493222] text-[#FFF9F1] text-[9px] font-bold rounded-sm shrink-0">
                       Active {repShort}
@@ -342,12 +314,12 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
             {/* Scrollable Navigation Sections */}
             <nav
               aria-label={`${repShort} Workspace Sections`}
-              className="flex-1 overflow-y-auto px-3.5 py-3.5 space-y-4"
+              className="flex-1 overflow-y-auto px-3.5 py-3.5 space-y-3"
             >
               {/* Section 1: Representative Operations */}
               <div>
                 <span className="px-2 text-[10px] font-bold uppercase tracking-wider text-[#806A56]/80 block mb-1.5">
-                  {repShort} Operations
+                  Attendance
                 </span>
                 <div className="space-y-1">
                   {operationsItems.map(renderNavItem)}
@@ -365,7 +337,7 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
                         <div className="p-1.5 rounded-lg shrink-0 bg-[#EAF2E9] text-[#668064]">
                           <UserCheck className="w-4 h-4" />
                         </div>
-                        <span className="truncate">Assign Attendance Assistant</span>
+                        <span className="truncate">Assign Assistant</span>
                       </div>
                       <ChevronRight className="w-4 h-4 text-[#806A56] shrink-0" aria-hidden="true" />
                     </motion.button>
@@ -376,7 +348,7 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
               {/* Section 2: Reports & Communication */}
               <div>
                 <span className="px-2 text-[10px] font-bold uppercase tracking-wider text-[#806A56]/80 block mb-1.5">
-                  Reports &amp; Communication
+                  Reports &amp; Alerts
                 </span>
                 <div className="space-y-1">{reportsAndCommsItems.map(renderNavItem)}</div>
               </div>
@@ -384,7 +356,7 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
               {/* Section 3: Account & Governance */}
               <div>
                 <span className="px-2 text-[10px] font-bold uppercase tracking-wider text-[#806A56]/80 block mb-1.5">
-                  Account &amp; Governance
+                  Account
                 </span>
                 <div className="space-y-1">
                   {accountItems.map(renderNavItem)}
@@ -414,26 +386,20 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
               {/* Section 4: Dual-Experience Workspace Switcher */}
               <div className="pt-2">
                 <div className="border-t border-[#E6D8C7] pt-3 pb-1">
-                  <span className="px-2 text-[10px] font-bold uppercase tracking-wider text-[#806A56] block mb-2">
-                    Student Workspace
-                  </span>
                   <motion.button
                     type="button"
                     whileTap={prefersReducedMotion ? undefined : { scale: 0.98 }}
                     onClick={handleSwitchToStudentPortal}
-                    className="w-full min-h-[56px] flex items-center justify-between p-3.5 rounded-2xl text-xs font-bold text-[#FFF9F1] bg-[#493222] hover:bg-[#38271C] transition-all shadow-md group cursor-pointer border border-[#38271C] touch-manipulation"
+                    className="w-full min-h-[48px] flex items-center justify-between p-2 rounded-2xl text-xs font-bold text-[#FFF9F1] bg-[#493222] hover:bg-[#38271C] transition-all shadow-md group cursor-pointer border border-[#38271C] touch-manipulation"
                     aria-label="Switch to Student Portal"
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <div className="p-2.5 rounded-xl bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/30 group-hover:scale-105 transition-transform shrink-0">
+                      <div className="p-1.5 rounded-xl bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/30 group-hover:scale-105 transition-transform shrink-0">
                         <GraduationCap className="w-5 h-5 text-amber-300" />
                       </div>
                       <div className="text-left min-w-0">
-                        <span className="text-sm font-bold tracking-wide block truncate">
+                        <span className="text-xs font-bold block">
                           Switch to Student Portal
-                        </span>
-                        <span className="text-[11px] font-medium text-[#E6D8C7] block mt-0.5 truncate">
-                          Back to your student account
                         </span>
                       </div>
                     </div>
@@ -447,7 +413,7 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
             </nav>
 
             {/* Institutional Footer */}
-            <div className="p-4 border-t border-[#E6D8C7] flex flex-col items-center text-center bg-[#F8F0E5]/40">
+            <div className="p-3 border-t border-[#E6D8C7] hidden [@media(min-height:850px)]:flex flex-col items-center text-center bg-[#F8F0E5]/40">
               <AwkumEmblem size={26} className="mb-1 text-[#493222]" />
               <span className="text-[11px] font-serif font-bold text-[#38271C]">
                 Abdul Wali Khan University Mardan

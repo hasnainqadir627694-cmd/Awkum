@@ -474,7 +474,15 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
 
   return (
     <section className="student-card bg-white border border-[#E9E2D9] rounded-2xl overflow-hidden shadow-xs">
-      {/* Header */}
+      <details open={isAwaitingReview || !!bannerError} className="group/review">
+        <summary className="flex min-h-14 list-none items-center gap-2 px-4 cursor-pointer text-sm font-bold">
+          <ClipboardCheck size={17} />
+          <span className="shrink-0">Live attendance</span>
+          <span className="ml-auto min-w-0 truncate text-xs text-[#705843] font-medium">
+            {isAwaitingReview ? 'Review needed' : isConfirmed ? 'Confirmed' : activeTask ? 'Assistant active' : activeSession?.subjectName}
+          </span>
+          <ChevronDown size={16} className="shrink-0 group-open/review:rotate-180" />
+        </summary>
       <div className="px-4 py-3.5 bg-[#FFFDF9] border-b border-[#E6D8C7] flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-9 h-9 rounded-xl bg-[#493222] text-[#FFF9F1] flex items-center justify-center shrink-0">
@@ -839,6 +847,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
           </div>
         </div>
       )}
+      </details>
     </section>
   );
 };
