@@ -85,7 +85,9 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
     preselectedSession || (todaySubjectSessions.length > 0 ? todaySubjectSessions[0] : null)
   );
   const [existingSession, setExistingSession] = useState<AttendanceSession | null>(null);
-  const [isLoadingSession, setIsLoadingSession] = useState(false);
+  const [isLoadingSession, setIsLoadingSession] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
 
   // Sync activeSession if preselectedSession changes from parent
   useEffect(() => {
@@ -123,6 +125,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
   useEffect(() => {
     let isMounted = true;
     setIsLoadingSession(true);
+    setLoadFailed(false);
     setSaveError(null);
 
     getDailyAttendanceSession(
@@ -151,12 +154,14 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         // Default all records to Unmarked until explicitly checked
         setAttendanceMap({});
       }
+    }).catch(() => {
+      if (isMounted) setLoadFailed(true);
     });
 
     return () => {
       isMounted = false;
     };
-  }, [assignedClass, selectedDate, activeSession?.subjectId, activeSession?.startTime, roster, resolvedGenderScope]);
+  }, [assignedClass, selectedDate, activeSession?.subjectId, activeSession?.startTime, resolvedGenderScope, retry]);
 
   const currentTrackFinalized = isTrackFinalized(existingSession);
 
@@ -332,131 +337,39 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
 
   return (
     <div className="space-y-4 md:pb-4">
-      {/* 1. Header with back navigation */}
-      <div className="flex items-center justify-between pt-1">
-        <button
-          onClick={onBackToDashboard}
-          className="flex items-center gap-1.5 text-xs font-semibold text-[#806A56] hover:text-[#38271C] p-1.5 -ml-1 rounded-lg hover:bg-[#F3E9DD] transition-colors cursor-pointer"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          <span>Dashboard</span>
-        </button>
-
-        <div className="flex items-center gap-1.5">
-          <span className="px-2.5 py-0.5 bg-[#EAF2E9] text-[#4E694C] border border-[#C5DEC3] text-[10px] font-bold rounded-md">
-            {groupLabel} Attendance · {repShort}
-          </span>
-          <span className="px-2.5 py-0.5 bg-[#493222] text-[#FFF9F1] text-[10px] font-bold rounded-md">
-            {assignedClass}
-          </span>
-        </div>
-      </div>
-
-      <div>
-        <h1 className="text-xl font-bold text-[#38271C] tracking-tight">
-          {activeSession?.subjectName
-            ? `Mark ${groupLabel} Attendance: ${activeSession.subjectName}`
-            : `Mark ${groupLabel} Attendance`}
-        </h1>
-        <p className="text-xs text-[#806A56] mt-0.5">
-          {activeSession?.subjectName
-            ? `${groupLabel}-only track for ${activeSession.subjectCode || 'Course'} · ${activeSession.displayTime || (activeSession.startTime ? `${activeSession.startTime} - ${activeSession.endTime}` : 'Scheduled Class')}`
-            : `Strict ${groupLabel.toLowerCase()}-only attendance track for ${assignedClass}. ${isGR ? 'CR' : 'GR'} records merge independently into the same daily session.`}
-        </p>
-      </div>
-
-      {/* 1.5 Today's Scheduled Subject Sessions Selector */}
-      {todaySubjectSessions.length > 0 && (
-        <div className="p-3 student-card bg-white border border-[#E9E2D9] rounded-3xl space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-[#806A56] uppercase tracking-wider">
-              Today’s classes · {assignedClass}
-            </span>
-            <span className="text-[10px] font-semibold text-[#806A56]">
-              {todaySubjectSessions.length} Classes Today
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-            {todaySubjectSessions.map((sess) => {
-              const isSelected =
-                activeSession?.subjectId === sess.subjectId &&
-                activeSession?.startTime === sess.startTime;
-              const isDone = isTrackFinalized(sess);
-              const isPending = !isDone && (sess.status === 'pending' || sess.status === 'done');
-
-              return (
-                <button
-                  key={sess.id}
-                  type="button"
-                  onClick={() => {
-                    setActiveSession(sess);
-                    onSelectSubjectSession?.(sess);
-                  }}
-                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
-                    isSelected
-                      ? 'bg-[#493222] text-[#FFF9F1] border-[#38271C] shadow-sm'
-                      : 'bg-white hover:bg-[#F8F0E5] text-[#38271C] border-[#E6D8C7]'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1.5 mb-1">
-                    <span
-                      className={`text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded ${
-                        isSelected
-                          ? 'bg-[#FFF9F1]/20 text-amber-200'
-                          : 'bg-[#EFE3D3] text-[#493222]'
-                      }`}
-                    >
-                      {sess.subjectCode || 'CLASS'}
-                    </span>
-                    <span
-                      className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
-                        isDone
-                          ? isSelected
-                            ? 'bg-emerald-400/30 text-emerald-200'
-                            : 'bg-[#EAF2E9] text-[#668064]'
-                          : isPending
-                          ? isSelected
-                            ? 'bg-amber-400/30 text-amber-200 animate-pulse'
-                            : 'bg-amber-100 text-amber-800'
-                          : isSelected
-                          ? 'bg-white/20 text-[#FFF9F1]'
-                          : 'bg-slate-100 text-slate-600'
-                      }`}
-                    >
-                      {isDone ? 'Finalized' : isPending ? 'Pending' : 'Upcoming'}
-                    </span>
-                  </div>
-
-                  <h4 className="font-bold text-xs truncate">
-                    {sess.subjectName}
-                  </h4>
-                  <div
-                    className={`flex items-center justify-between text-[10px] mt-1 ${
-                      isSelected ? 'text-[#FFF9F1]/80' : 'text-[#806A56]'
-                    }`}
-                  >
-                    <span>{sess.displayTime || (sess.startTime ? `${sess.startTime} - ${sess.endTime}` : 'Session')}</span>
-                    <span>{sess.room || 'Room'}</span>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
+      <header className="flex items-center justify-between gap-2">
+        <h1 className="text-lg font-bold">{groupLabel} attendance</h1>
+        <span className="text-xs font-semibold">{assignedClass}</span>
+      </header>
       {/* 2. Date Selection & Status Banner */}
       <div className="p-4 student-card bg-white border border-[#E9E2D9] rounded-3xl shadow-2xs space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        {todaySubjectSessions.length > 0 && (
+          <label className="block text-xs font-semibold">Today’s classes
+            <select value={activeSession?.id || ''} onChange={event => {
+              const session = todaySubjectSessions.find(item => item.id === event.target.value);
+              if (!session) return;
+              setSelectedDate(session.date);
+              setActiveSession(session);
+              onSelectSubjectSession?.(session);
+              setFilterMode('all');
+              setSearchQuery('');
+            }} className="mt-1 block min-h-11 w-full rounded-xl px-2 bg-white border border-[#D8C7B4]">
+              {todaySubjectSessions.map(session => (
+                <option key={session.id} value={session.id}>{session.startTime} · {session.subjectName}{isTrackFinalized(session) ? ' · Done' : ''}</option>
+              ))}
+            </select>
+            {activeSession && <span className="mt-2 block font-normal text-[#705843]">{[activeSession.subjectName, activeSession.displayTime, activeSession.room].filter(Boolean).join(' · ')}</span>}
+          </label>
+        )}
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Calendar className="w-4 h-4 text-[#493222]" />
             <span className="text-xs font-bold text-[#38271C]">Date:</span>
             <input
               type="date"
-              value={selectedDate}
+              aria-label="Attendance date" value={selectedDate}
               onChange={(e) => setSelectedDate(e.target.value)}
-              className="px-3 py-1.5 bg-white border border-[#D8C7B4] rounded-xl text-xs font-semibold text-[#38271C] focus:outline-none focus:ring-2 focus:ring-[#493222]"
+              className="min-h-11 px-3 py-1.5 bg-white border border-[#D8C7B4] rounded-xl text-xs font-semibold text-[#38271C] focus:outline-none focus:ring-2 focus:ring-[#493222]"
             />
           </div>
 
@@ -464,14 +377,14 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
           {currentTrackFinalized && existingSession && (
             <div className="flex items-center gap-2 self-start sm:self-auto">
               <span className="px-2.5 py-1 bg-[#EAF2E9] text-[#668064] text-[10px] font-bold rounded-full flex items-center gap-1">
-                <Check className="w-3 h-3" /> {groupLabel} Track Finalized
+                <Check size={14} /> Finalized
               </span>
               <button
                 type="button"
                 onClick={() => setShowCorrectionModal(true)}
                 className="px-3 py-1 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-[11px] font-bold rounded-xl transition-colors cursor-pointer shadow-2xs"
               >
-                Amend / Correct
+                Correct marks
               </button>
             </div>
           )}
@@ -507,97 +420,81 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         )}
       </div>
 
-      {/* 3. Live Metrics Row */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-        <div className="p-3 student-card bg-white border border-[#E9E2D9] rounded-2xl text-center">
-          <span className="text-[10px] font-bold text-[#806A56] uppercase block">Total</span>
-          <span className="text-lg font-bold text-[#38271C]">{totalEnrolled}</span>
-        </div>
-        <div className="p-3 bg-[#EAF2E9] border border-[#C5DEC3] rounded-2xl text-center">
-          <span className="text-[10px] font-bold text-[#668064] uppercase block">Present</span>
-          <span className="text-lg font-bold text-[#668064]">{presentCount}</span>
-        </div>
-        <div className="p-3 bg-[#FDE8E4] border border-[#F5C2B8] rounded-2xl text-center">
-          <span className="text-[10px] font-bold text-[#C84B31] uppercase block">Absent</span>
-          <span className="text-lg font-bold text-[#C84B31]">{absentCount}</span>
-        </div>
-        <div className="p-3 bg-[#FFF3CD]/60 border border-[#F0D597] rounded-2xl text-center">
-          <span className="text-[10px] font-bold text-[#856404] uppercase block">Unmarked</span>
-          <span className="text-lg font-bold text-[#856404]">{unmarkedCount}</span>
-        </div>
-        <div className="col-span-2 sm:col-span-1 p-3 bg-[#EFE3D3] border border-[#D8C7B4] rounded-2xl text-center">
-          <span className="text-[10px] font-bold text-[#493222] uppercase block">Rate (Marked)</span>
-          <span className="text-lg font-bold text-[#493222]">{markedCount > 0 ? `${attendanceRate}%` : '—'}</span>
-        </div>
-      </div>
 
+      {loadFailed && <p role="alert" className="text-sm">Could not load attendance. <button type="button" className="underline" onClick={() => setRetry(n => n + 1)}>Retry</button></p>}
       {/* 4. Search, Filter & Fast Actions Bar */}
       <div className="flex flex-col gap-3 student-card bg-white p-3 rounded-2xl border border-[#E9E2D9]">
-        <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div className="relative w-full sm:w-72">
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1 min-w-0">
             <Search className="w-4 h-4 text-[#806A56] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search student or roll number..."
-              className="w-full pl-9 pr-3 py-1.5 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
+              aria-label="Find student" placeholder="Name or roll number"
+              className="w-full pl-9 pr-3 min-h-11 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
             />
           </div>
 
           {/* Quick Marking Buttons */}
           {!currentTrackFinalized && (
-            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+            <details className="relative">
+              <summary className="min-h-11 flex items-center cursor-pointer text-xs font-bold rounded-xl bg-[#EFE3D3] px-3">Mark all ▾</summary>
+              <div className="absolute right-0 top-full mt-1 z-30 w-44 p-2 grid gap-2 bg-white rounded-xl shadow-lg border border-[#E6D8C7]" onClick={event => {
+                if ((event.target as Element).closest('button')) event.currentTarget.closest('details')?.removeAttribute('open');
+              }}>
               <button
                 type="button"
-                disabled={isSubmitting}
+                disabled={isSubmitting || isLoadingSession}
                 onClick={() => handleMarkAll('present')}
-                className="px-3 py-1.5 bg-[#EAF2E9] hover:bg-[#D9EADB] text-[#668064] text-xs font-bold rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+                className="min-h-11 px-3 py-1.5 bg-[#EAF2E9] hover:bg-[#D9EADB] text-[#668064] text-xs font-bold rounded-xl transition-colors cursor-pointer disabled:opacity-50"
               >
                 Mark All Present
               </button>
               <button
                 type="button"
-                disabled={isSubmitting}
+                disabled={isSubmitting || isLoadingSession}
                 onClick={() => handleMarkAll('absent')}
-                className="px-3 py-1.5 bg-[#FDE8E4] hover:bg-[#FCD3CB] text-[#C84B31] text-xs font-bold rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+                className="min-h-11 px-3 py-1.5 bg-[#FDE8E4] hover:bg-[#FCD3CB] text-[#C84B31] text-xs font-bold rounded-xl transition-colors cursor-pointer disabled:opacity-50"
               >
                 Mark All Absent
               </button>
               <button
                 type="button"
-                disabled={isSubmitting}
+                disabled={isSubmitting || isLoadingSession}
                 onClick={() => handleMarkAll('unmarked')}
-                className="px-3 py-1.5 bg-white hover:bg-[#F3E9DD] border border-[#E6D8C7] text-[#806A56] text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                className="min-h-11 px-3 py-1.5 bg-white hover:bg-[#F3E9DD] border border-[#E6D8C7] text-[#806A56] text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1 disabled:opacity-50"
               >
                 <RotateCcw className="w-3 h-3" />
                 <span>Clear All</span>
               </button>
-            </div>
+              </div>
+            </details>
           )}
         </div>
 
         {/* 3-State Filter Tabs */}
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="grid grid-cols-4 gap-1">
           {(
             [
-              { id: 'all', label: `All (${totalEnrolled})` },
-              { id: 'unmarked', label: `Unmarked (${unmarkedCount})` },
-              { id: 'present', label: `Present (${presentCount})` },
-              { id: 'absent', label: `Absent (${absentCount})` },
+              { id: 'all', label: 'All', count: totalEnrolled },
+              { id: 'unmarked', label: 'Left', count: unmarkedCount },
+              { id: 'present', label: 'Present', count: presentCount },
+              { id: 'absent', label: 'Absent', count: absentCount },
             ] as const
           ).map((f) => (
             <button
               key={f.id}
               type="button"
               onClick={() => setFilterMode(f.id)}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+              aria-pressed={filterMode === f.id}
+              className={`py-2 rounded-xl text-[11px] font-semibold cursor-pointer ${
                 filterMode === f.id
                   ? 'bg-[#493222] text-[#FFF9F1]'
                   : 'bg-white border border-[#E6D8C7] text-[#806A56] hover:bg-[#F8F0E5]'
               }`}
             >
-              {f.label}
+              <strong className="block text-base">{f.count}</strong>{f.label}
             </button>
           ))}
         </div>
@@ -617,18 +514,17 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
           </div>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 xl:gap-px xl:bg-[#E6D8C7]">
-          {filteredRoster.map((st, index) => {
+          {filteredRoster.map((st) => {
             const isPresent = attendanceMap[st.rollNumber] === 'present';
             const isAbsent = attendanceMap[st.rollNumber] === 'absent';
             return (
               <div
                 key={st.id}
-                className="p-3.5 bg-white flex items-center justify-between gap-3 hover:bg-[#F8F0E5]/50 transition-colors"
+                className="px-3 py-2.5 bg-white flex items-center justify-between gap-2"
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <span className="w-5 text-[11px] font-bold text-[#806A56] text-center shrink-0">
-                    {index + 1}
-                  </span>
+                  <div className="hidden sm:block">
+
                   <UserAvatar
                     name={st.name}
                     target={{
@@ -645,16 +541,15 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
                     shape="circle"
                     tone="warm"
                   />
+                  </div>
                   <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="font-bold text-xs text-[#38271C] truncate">{st.name}</span>
-                      <span className="font-mono text-[10px] font-bold px-1.5 py-0.2 bg-[#EFE3D3] text-[#493222] rounded shrink-0">
+                    <div className="flex flex-col items-start gap-1">
+                      <span className="font-bold text-sm [overflow-wrap:anywhere]">{st.name}</span>
+                      <span className="hidden md:inline font-mono text-[10px] font-bold px-1.5 py-0.2 bg-[#EFE3D3] text-[#493222] rounded shrink-0">
                         {st.rollNumber}
                       </span>
                     </div>
-                    <span className="text-[11px] text-[#806A56] block truncate">
-                      S/D of {st.fatherName}
-                    </span>
+
                   </div>
                 </div>
 
@@ -668,29 +563,31 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
                   )}
                   <button
                     type="button"
-                    disabled={currentTrackFinalized || isSubmitting}
+                    disabled={currentTrackFinalized || isSubmitting || isLoadingSession}
                     onClick={() => toggleStatus(st.rollNumber, 'present')}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer disabled:opacity-80 ${
+                    aria-label={`Present · ${st.name}`} aria-pressed={isPresent}
+                    className={`min-h-11 px-2 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer ${
                       isPresent
                         ? 'bg-[#668064] text-white shadow-xs'
                         : 'bg-[#F8F0E5] text-[#806A56] hover:bg-[#EFE3D3]'
                     }`}
                   >
-                    <Check className="w-3.5 h-3.5" />
+                    <Check className="hidden sm:block size-4" />
                     <span>Present</span>
                   </button>
 
                   <button
                     type="button"
-                    disabled={currentTrackFinalized || isSubmitting}
+                    disabled={currentTrackFinalized || isSubmitting || isLoadingSession}
                     onClick={() => toggleStatus(st.rollNumber, 'absent')}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer disabled:opacity-80 ${
+                    aria-label={`Absent · ${st.name}`} aria-pressed={isAbsent}
+                    className={`min-h-11 px-2 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer ${
                       isAbsent
                         ? 'bg-[#C84B31] text-white shadow-xs'
                         : 'bg-[#F8F0E5] text-[#806A56] hover:bg-[#EFE3D3]'
                     }`}
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="hidden sm:block size-4" />
                     <span>Absent</span>
                   </button>
                 </div>
@@ -706,25 +603,25 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         <div className="sticky bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-4 z-20 p-3 sm:p-4 bg-[#FFF9F1]/95 backdrop-blur-md border border-[#E6D8C7] rounded-2xl shadow-xl flex items-center justify-between gap-3">
           <div>
             <span className="text-xs font-bold text-[#38271C] block">
-              {presentCount} Present · {absentCount} Absent{unmarkedCount > 0 ? ` · ${unmarkedCount} Unmarked` : ''} ({groupLabel})
+            {markedCount} of {totalEnrolled} marked
             </span>
             <span className="text-[11px] text-[#806A56]">
-              {markedCount > 0 ? `${attendanceRate}% ${groupLabel} Rate (${markedCount}/${totalEnrolled} marked)` : 'No students marked yet'}
+            {presentCount} present · {absentCount} absent {markedCount > 0 && `· ${attendanceRate}%`}
             </span>
           </div>
 
           <button
             type="button"
-            disabled={markedCount === 0 || isSubmitting}
+            disabled={markedCount === 0 || isSubmitting || isLoadingSession}
             onClick={() => {
               setSaveError(null);
               setAcknowledgeUnmarked(false);
               setShowReviewModal(true);
             }}
-            className="px-5 py-2.5 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="shrink-0 px-3 min-h-11 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <CalendarCheck className="w-4 h-4" />
-            <span>Review &amp; Save</span>
+            <span>Review</span>
           </button>
         </div>
       )}

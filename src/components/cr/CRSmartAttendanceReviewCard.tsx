@@ -720,10 +720,10 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
                         className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                       >
                         <div className="min-w-0">
-                          <p className="text-xs font-bold text-[#38271C] truncate">
+                          <p className="text-sm font-bold text-[#38271C] [overflow-wrap:anywhere]">
                             {row.studentName}
                           </p>
-                          <p className="text-[11px] font-mono text-[#806A56]">
+                          <p className="hidden md:block text-[11px] font-mono text-[#806A56]">
                             {row.rollNumber}
                             {row.markedByName
                               ? ` · Marked by ${row.markedByName} (${row.markedByRole || 'user'})`
@@ -822,7 +822,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
                 {unmarkedPrompt.students.map((s) => (
                   <div key={s.studentUid} className="flex justify-between text-[#38271C]">
                     <span className="font-semibold">{s.studentName}</span>
-                    <span className="font-mono text-[#806A56]">{s.rollNumber}</span>
+                    <span className="hidden md:inline font-mono text-[#806A56]">{s.rollNumber}</span>
                   </div>
                 ))}
               </div>

@@ -36,7 +36,7 @@ import {
   WEEKDAYS_ORDER,
   WEEKDAY_FULL_NAMES,
   validateScheduleDraft,
-  timeStringToMinutes,
+  timeStringToMinutes, minutesToTimeString,
   formatMinutesTo12Hour,
   getKarachiDateTime,
   getOccurrencesForDate,
@@ -155,9 +155,14 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
   // Class Entry Form States
   const [isFormOpen, setIsFormOpen] = useState<boolean>(false);
+  const editor = React.useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (isFormOpen) editor.current?.scrollIntoView({ block: 'nearest' });
+  }, [isFormOpen]);
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
   const [formSubjectId, setFormSubjectId] = useState<string>('');
-  const [subjectSearchQuery, setSubjectSearchQuery] = useState<string>('');
+  const [choosingSubject, setChoosingSubject] = useState(false);
+  const [subjectSearchQuery, setSubjectSearchQuery] = useState('');
   const [formStartTime, setFormStartTime] = useState<string>('09:00 AM');
   const [formEndTime, setFormEndTime] = useState<string>('10:25 AM');
   const [formRoom, setFormRoom] = useState<string>('Room 204');
@@ -373,7 +378,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     return scoped.length > 0 ? scoped : availableSubjects.filter((s) => s.isActive);
   }, [availableSubjects, assignedClass, sectionId, classId]);
 
-  // 3. Search-filtered subjects in dropdown
+  const selectedCourse = authorizedSubjects.find(subject => subject.id === formSubjectId);
   const filteredDropdownSubjects = useMemo(() => {
     if (!subjectSearchQuery.trim()) return authorizedSubjects;
     const q = subjectSearchQuery.toLowerCase();
@@ -417,6 +422,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
   // 5. Reset Class Entry Form
   const handleResetForm = () => {
     setFormSubjectId('');
+    setChoosingSubject(false);
     setSubjectSearchQuery('');
     setFormStartTime('09:00 AM');
     setFormEndTime('10:25 AM');
@@ -438,6 +444,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     setEditingEntryId(entry.id);
     setSelectedDay(normalizeWeekday(entry.day));
     setFormSubjectId(entry.subjectId);
+    setChoosingSubject(false);
     setSubjectSearchQuery('');
     setFormStartTime(entry.startTime);
     setFormEndTime(entry.endTime);
@@ -453,7 +460,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
     setFormValidationError(null);
 
     if (!formSubjectId) {
-      setFormValidationError('Please select a registered curriculum subject from Firebase.');
+      setFormValidationError('Choose a subject.');
       return;
     }
 
@@ -1121,46 +1128,44 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#38271C]">
-                Schedule Planner
+                Weekly schedule
               </h1>
               <span className="font-mono text-xs font-bold text-[#493222] bg-[#EFE3D3] px-2 py-0.5 rounded-md border border-[#E6D8C7]">
                 {assignedClass}
               </span>
             </div>
-            <p className="text-xs text-[#806A56] mt-0.5">
-              Repeats weekly
-            </p>
+
           </div>
         </div>
 
         {/* View Mode Tabs (Planner, Exceptions, Validity, History) */}
-        <div className="flex items-center gap-1 p-1 bg-[#EFE3D3] rounded-xl border border-[#E6D8C7] self-start sm:self-auto overflow-x-auto scrollbar-none max-w-full">
+        <div className="grid grid-cols-4 sm:flex items-center gap-1 p-1 w-full sm:w-auto bg-[#EFE3D3] rounded-xl border border-[#E6D8C7] self-start sm:self-auto overflow-x-auto scrollbar-none max-w-full">
           <button
             type="button"
             onClick={() => setViewMode('planner')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+            className={`min-h-10 justify-center sm:px-3 text-[11px] sm:text-xs font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
               viewMode === 'planner'
                 ? 'bg-[#493222] text-[#FFF9F1] shadow-2xs'
                 : 'text-[#493222] hover:bg-white/60'
             }`}
           >
-            <Calendar className="w-3.5 h-3.5" />
-            <span>Timetable</span>
+            <Calendar className="hidden sm:block w-3.5 h-3.5" />
+            <span>Week</span>
           </button>
 
           <button
             type="button"
             onClick={() => setViewMode('exceptions')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+            className={`min-h-10 justify-center sm:px-3 text-[11px] sm:text-xs font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
               viewMode === 'exceptions'
                 ? 'bg-[#493222] text-[#FFF9F1] shadow-2xs'
                 : 'text-[#493222] hover:bg-white/60'
             }`}
           >
-            <Ban className="w-3.5 h-3.5" />
-            <span>Exceptions</span>
+            <Ban className="hidden sm:block w-3.5 h-3.5" />
+            <span>Changes</span>
             {overrides.length > 0 && (
-              <span className="w-4 h-4 rounded-full bg-amber-500 text-white text-[9px] font-bold flex items-center justify-center">
+              <span className="hidden sm:flex w-4 h-4 rounded-full bg-amber-500 text-white text-[9px] font-bold flex items-center justify-center">
                 {overrides.length}
               </span>
             )}
@@ -1169,26 +1174,26 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
           <button
             type="button"
             onClick={() => setViewMode('validity')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+            className={`min-h-10 justify-center sm:px-3 text-[11px] sm:text-xs font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
               viewMode === 'validity'
                 ? 'bg-[#493222] text-[#FFF9F1] shadow-2xs'
                 : 'text-[#493222] hover:bg-white/60'
             }`}
           >
-            <CalendarRange className="w-3.5 h-3.5" />
-            <span>Validity</span>
+            <CalendarRange className="hidden sm:block w-3.5 h-3.5" />
+            <span>Dates</span>
           </button>
 
           <button
             type="button"
             onClick={() => setViewMode('history')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+            className={`min-h-10 justify-center sm:px-3 text-[11px] sm:text-xs font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
               viewMode === 'history'
                 ? 'bg-[#493222] text-[#FFF9F1] shadow-2xs'
                 : 'text-[#493222] hover:bg-white/60'
             }`}
           >
-            <History className="w-3.5 h-3.5" />
+            <History className="hidden sm:block w-3.5 h-3.5" />
             <span>History</span>
           </button>
         </div>
@@ -1198,17 +1203,15 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
       {viewMode === 'planner' && (
         <div className="space-y-5 animate-in fade-in">
           {/* SECTION A: Current Weekly Schedule Status Banner */}
-          <div className="student-card bg-white border border-[#E9E2D9] rounded-3xl p-4 sm:p-5 shadow-2xs">
+          <div hidden={isFormOpen} className="student-card bg-white border border-[#E9E2D9] rounded-3xl p-4 sm:p-5 shadow-2xs">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
               <div className="space-y-1">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-bold uppercase tracking-wider text-[#806A56]">
-                    Weekly Schedule Status
-                  </span>
+
                   {publishedSchedule ? (
                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 bg-[#EAF2E9] border border-[#C5DCC3] text-[#4A5B49] text-xs font-bold rounded-full">
                       <span className="w-1.5 h-1.5 rounded-full bg-[#668064] animate-pulse" />
-                      Live Version {publishedSchedule.publishedVersion}
+                    Published · v{publishedSchedule.publishedVersion}
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold rounded-full">
@@ -1237,11 +1240,10 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                       {workingSchedule.semester || 'Fall 2026'} ({workingSchedule.startDate} to {workingSchedule.endDate})
                     </span>
                   </span>
-                  <span>·</span>
+                  <span className="hidden sm:inline">·</span>
                   <span className="flex items-center gap-1">
                     <Layers className="w-3.5 h-3.5 text-[#493222]" />
-                    <strong className="text-[#38271C] font-bold">{totalClassesCount}</strong> Total Classes across{' '}
-                    <strong className="text-[#38271C] font-bold">{activeDaysCount}</strong> Active Days
+                    {totalClassesCount} classes · {activeDaysCount} days
                   </span>
                 </div>
               </div>
@@ -1278,7 +1280,8 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
             {/* Read-Only Institutional Academic Calendar Context (Admin-Owned) */}
             {(institutionalCalendarSettings?.semesterStartDate ||
               upcomingCalendarConflicts.length > 0) && (
-              <div className="mt-3 p-3.5 bg-[#F8F0E5]/80 border border-[#E6D8C7] rounded-2xl text-xs space-y-2">
+              <details open={upcomingCalendarConflicts.length > 0} className="mt-3 text-xs space-y-2">
+                <summary className="cursor-pointer py-2 font-semibold">Academic calendar {upcomingCalendarConflicts.length > 0 && '· Check dates'}</summary>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-bold text-[#38271C] flex items-center gap-1.5">
                     <ShieldCheck className="w-3.5 h-3.5 text-[#493222]" />
@@ -1333,7 +1336,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                     </div>
                   </div>
                 )}
-              </div>
+              </details>
             )}
           </div>
 
@@ -1372,7 +1375,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                             : 'text-[#806A56]'
                         }`}
                       >
-                        {countForDay} {countForDay === 1 ? 'class' : 'classes'}
+                      {countForDay || "–"}
                       </span>
                     </button>
                   );
@@ -1381,16 +1384,12 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
             </div>
 
             {/* Section Header for Selected Day with Actions */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className={isFormOpen ? "hidden" : "flex flex-wrap items-center justify-between gap-2 pt-1"}>
               <div>
                 <h2 className="text-base font-bold text-[#38271C]">
-                  {WEEKDAY_FULL_NAMES[normalizedSelectedDay]}'s Timetable
+                  {WEEKDAY_FULL_NAMES[normalizedSelectedDay]}
                 </h2>
-                <p className="text-xs text-[#806A56]">
-                  {selectedDayClasses.length === 0
-                    ? `No classes scheduled on ${WEEKDAY_FULL_NAMES[normalizedSelectedDay]}. Free day.`
-                    : `${selectedDayClasses.length} class period${selectedDayClasses.length === 1 ? '' : 's'} configured.`}
-                </p>
+
               </div>
 
               <div className="flex items-center gap-2 flex-wrap">
@@ -1416,16 +1415,11 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
                 {/* Copy Day Dropdown */}
                 {selectedDayClasses.length > 0 && (
-                  <div className="relative group">
-                    <button
-                      type="button"
-                      className="min-h-[36px] px-3 py-1.5 bg-[#FFF9F1] hover:bg-[#EFE3D3] border border-[#E6D8C7] rounded-xl text-xs font-semibold text-[#493222] flex items-center gap-1.5 cursor-pointer transition-colors"
-                      title="Copy this day's classes to another day"
-                    >
-                      <Copy className="w-3.5 h-3.5 text-[#806A56]" />
-                      <span className="hidden sm:inline">Copy Day</span>
-                    </button>
-                    <div className="absolute right-0 top-full mt-1 hidden group-hover:block z-30 bg-white border border-[#E6D8C7] rounded-xl p-1.5 shadow-lg min-w-[150px]">
+                  <details className="relative">
+                    <summary className="min-h-11 px-3 flex items-center gap-1 rounded-xl border border-[#E6D8C7] cursor-pointer text-xs font-semibold">
+                      <Copy size={15} /> Copy
+                    </summary>
+                    <div className="absolute left-0 top-full mt-1 z-30 bg-white border border-[#E6D8C7] rounded-xl p-1.5 shadow-lg min-w-[140px]">
                       <span className="block px-2 py-1 text-[10px] font-bold text-[#806A56] uppercase tracking-wider">
                         Copy to...
                       </span>
@@ -1433,14 +1427,14 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                         <button
                           key={targetDay}
                           type="button"
-                          onClick={() => handleCopyDaySchedule(targetDay)}
+                          onClick={event => { event.currentTarget.closest('details')?.removeAttribute('open'); handleCopyDaySchedule(targetDay); }}
                           className="w-full text-left px-2 py-1.5 text-xs text-[#38271C] hover:bg-[#FAF4ED] rounded-lg cursor-pointer"
                         >
                           {WEEKDAY_FULL_NAMES[targetDay]}
                         </button>
                       ))}
                     </div>
-                  </div>
+                  </details>
                 )}
 
                 {/* Add Class Button */}
@@ -1448,7 +1442,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                   <button
                     type="button"
                     onClick={handleOpenAddClass}
-                    className="min-h-[36px] px-3.5 py-1.5 bg-[#493222] hover:bg-[#341F12] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-all"
+                    className="min-h-11 px-3.5 py-1.5 bg-[#493222] hover:bg-[#341F12] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-all"
                   >
                     <Plus className="w-4 h-4" />
                     <span>Add Class</span>
@@ -1459,7 +1453,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
             {/* THE REDESIGNED CLASS-ENTRY FORM (Only necessary fields!) */}
             {isFormOpen && (
-              <div className="bg-[#FFFDF9] border-2 border-[#493222]/30 rounded-3xl p-4 sm:p-6 shadow-md animate-in fade-in slide-in-from-top-2">
+              <div ref={editor} className="scroll-mt-20 scroll-mb-24 bg-[#FFFDF9] border-2 border-[#493222]/30 rounded-3xl p-4 sm:p-6 shadow-md animate-in fade-in slide-in-from-top-2">
                 <div className="flex items-center justify-between pb-3 border-b border-[#E6D8C7] mb-4">
                   <div className="flex items-center gap-2">
                     <div className="p-2 bg-[#EFE3D3] rounded-xl text-[#493222]">
@@ -1467,11 +1461,9 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                     </div>
                     <div>
                       <h3 className="font-bold text-sm text-[#38271C]">
-                        {editingEntryId ? 'Edit Class Period' : `Add Class Period for ${WEEKDAY_FULL_NAMES[selectedDay]}`}
+                        {editingEntryId ? 'Edit class' : 'Add class'} · {WEEKDAY_FULL_NAMES[selectedDay]}
                       </h3>
-                      <p className="text-[11px] text-[#806A56]">
-                        The teacher is assigned automatically.
-                      </p>
+
                     </div>
                   </div>
                   <button
@@ -1487,7 +1479,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                   {/* Field 1: Registered Subject Dropdown with Search */}
                   <div>
                     <label className="block text-xs font-bold text-[#493222] mb-1.5">
-                      1. Registered Curriculum Subject <span className="text-red-500">*</span>
+                      Subject
                     </label>
 
                     {isLoadingSubjects ? (
@@ -1529,131 +1521,59 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                         </p>
                       </div>
                     ) : (
-                      <div className="space-y-2">
-                        {/* Search Filter Box */}
-                        <div className="relative">
-                          <Search className="w-3.5 h-3.5 text-[#806A56] absolute left-3 top-1/2 -translate-y-1/2" />
-                          <input
-                            type="text"
-                            placeholder="Filter registered subjects by code or title..."
-                            value={subjectSearchQuery}
-                            onChange={(e) => setSubjectSearchQuery(e.target.value)}
-                            className="w-full pl-8 pr-3 py-1.5 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] focus:ring-2 focus:ring-[#493222]/30 outline-none"
-                          />
-                        </div>
-
-                        {/* Subject Select Element */}
-                        <select
-                          required
-                          value={formSubjectId}
-                          onChange={(e) => setFormSubjectId(e.target.value)}
-                          className="w-full px-3 py-2.5 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] font-medium focus:ring-2 focus:ring-[#493222] outline-none shadow-2xs cursor-pointer"
-                        >
-                          <option value="">— Select an Official Curriculum Subject —</option>
-                          {filteredDropdownSubjects.map((sub) => (
-                            <option key={sub.id} value={sub.id}>
-                              {sub.code} · {sub.name} ({sub.creditHours} CH){sub.assignedTeacher ? ` — ${sub.assignedTeacher}` : ' [Unassigned]'}
-                            </option>
-                          ))}
-                        </select>
+                      <div className="mt-1">
+                        {selectedCourse && !choosingSubject ? (
+                          <button type="button" onClick={() => setChoosingSubject(true)}
+                            className="flex w-full items-center justify-between gap-3 p-3 text-left rounded-xl bg-white border border-[#D8C7B4] cursor-pointer">
+                            <span className="min-w-0 break-words">
+                              <strong className="block text-sm">{selectedCourse.name}</strong>
+                              <span className="text-xs text-[#705843]">{selectedCourse.code} · {resolvedTeacher.status === 'active' && resolvedTeacher.name ? resolvedTeacher.name : 'No teacher assigned'}</span>
+                            </span>
+                            <span className="text-xs font-bold">Change</span>
+                          </button>
+                        ) : (
+                          <div className="rounded-xl border border-[#D8C7B4] bg-white overflow-hidden">
+                            {authorizedSubjects.length > 6 && (
+                              <input type="search" aria-label="Find subject" placeholder="Subject, code or teacher"
+                                value={subjectSearchQuery} onChange={e => setSubjectSearchQuery(e.target.value)}
+                                className="w-full min-h-11 px-3 border-b border-[#E6D8C7] text-sm" />
+                            )}
+                            <div className="max-h-48 overflow-y-auto divide-y divide-[#E6D8C7]">
+                              {filteredDropdownSubjects.map(sub => (
+                                <button key={sub.id} type="button" aria-pressed={sub.id === formSubjectId}
+                                  onClick={() => {
+                                    setFormSubjectId(sub.id);
+                                    setChoosingSubject(false);
+                                    setSubjectSearchQuery('');
+                                    setFormValidationError(null);
+                                  }}
+                                  className="w-full text-left px-3 py-2.5 cursor-pointer hover:bg-[#F8F0E5] aria-pressed:bg-[#EFE3D3]">
+                                  <strong className="block text-sm break-words">{sub.name}</strong>
+                                  <span className="text-xs text-[#705843]">{sub.code}{sub.assignedTeacher && ' · ' + sub.assignedTeacher}</span>
+                                </button>
+                              ))}
+                              {!filteredDropdownSubjects.length && <p className="p-3 text-sm">No matching subjects</p>}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
-
-                  {/* Field 2: Automatically Resolved Active Teacher (READ-ONLY) */}
-                  <div>
-                    <label className="block text-xs font-bold text-[#493222] mb-1.5">
-                      2. Assigned Teacher (Authoritative Firebase Assignment)
-                    </label>
-
-                    {formSubjectId ? (
-                      resolvedTeacher.status === 'active' && resolvedTeacher.name ? (
-                        <div className="p-3 bg-[#EAF2E9] border border-[#C5DCC3] rounded-2xl flex items-center justify-between">
-                          <div className="flex items-center gap-2.5">
-                            <div className="w-8 h-8 rounded-full bg-[#668064] text-white flex items-center justify-center font-bold text-xs shrink-0">
-                              <UserCheck className="w-4 h-4" />
-                            </div>
-                            <div>
-                              <p className="text-xs font-bold text-[#38271C]">
-                                {resolvedTeacher.name}
-                              </p>
-                              <p className="text-[10px] text-[#4A5B49]">
-                                {resolvedTeacher.email || 'Verified Faculty Member'} · Active Assignment
-                              </p>
-                            </div>
-                          </div>
-                          <span className="text-[10px] font-bold text-[#668064] bg-white/70 px-2 py-0.5 rounded-full border border-[#C5DCC3]">
-                            Auto-Resolved
-                          </span>
-                        </div>
-                      ) : (
-                        <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl flex items-center justify-between">
-                          <div className="flex items-center gap-2.5">
-                            <div className="w-8 h-8 rounded-full bg-amber-200 text-amber-800 flex items-center justify-center font-bold text-xs shrink-0">
-                              <UserX className="w-4 h-4" />
-                            </div>
-                            <div>
-                              <p className="text-xs font-bold text-amber-900">
-                                No Active Teacher Assigned
-                              </p>
-                              <p className="text-[10px] text-amber-700">
-                                No teacher assigned.
-                              </p>
-                            </div>
-                          </div>
-                          <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-2 py-0.5 rounded-full">
-                            Vacancy
-                          </span>
-                        </div>
-                      )
-                    ) : (
-                      <div className="p-3 bg-[#F8F0E5] border border-dashed border-[#D8C7B4] rounded-2xl text-xs text-[#806A56] italic">
-                        Select a subject to see its teacher.
-                      </div>
-                    )}
+                  <div className="grid grid-cols-2 gap-3">
+                    {([['Start', formStartTime, setFormStartTime], ['End', formEndTime, setFormEndTime]] as const).map(([label, value, update]) => (
+                      <label key={label} className="min-w-0 text-xs font-semibold">{label}
+                        <input type="time" required value={value ? minutesToTimeString(timeStringToMinutes(value)) : ''}
+                          onChange={e => update(e.target.value ? formatMinutesTo12Hour(timeStringToMinutes(e.target.value)) : '')}
+                          className="block mt-1 min-w-0 w-full min-h-11 rounded-xl px-2 bg-white border border-[#D8C7B4]" />
+                      </label>
+                    ))}
                   </div>
-
-                  {/* Field 3 & 4: Time Wheel Pickers (Start & End Time) */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-                    {/* Start Time Wheel */}
-                    <div className="student-card bg-white p-3 rounded-2xl border border-[#E9E2D9]">
-                      <WheelTimePicker
-                        label="Class Start Time"
-                        value={formStartTime}
-                        onChange={(t) => setFormStartTime(t)}
-                      />
-                    </div>
-
-                    {/* End Time Wheel */}
-                    <div className="student-card bg-white p-3 rounded-2xl border border-[#E9E2D9]">
-                      <WheelTimePicker
-                        label="Class End Time"
-                        value={formEndTime}
-                        onChange={(t) => setFormEndTime(t)}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Duration Live Indicator */}
-                  <div className="flex items-center justify-between px-2 text-xs text-[#806A56]">
-                    <span className="flex items-center gap-1">
-                      <Clock className="w-3.5 h-3.5" />
-                      <span>Class Duration:</span>
-                      <strong className="text-[#38271C] font-bold">
-                        {Math.floor(currentDurationMinutes / 60)}h {currentDurationMinutes % 60}m ({currentDurationMinutes} mins)
-                      </strong>
-                    </span>
-                    {currentDurationMinutes < 15 && (
-                      <span className="text-red-500 font-semibold text-[11px]">
-                        End time must be later than start time.
-                      </span>
-                    )}
-                  </div>
+                  {formStartTime && formEndTime && currentDurationMinutes < 15 && <p role="alert" className="text-xs text-[#A9321D]">End at least 15 minutes after the start.</p>}
 
                   {/* Field 5: Room / Lecture Hall */}
                   <div>
                     <label className="block text-xs font-bold text-[#493222] mb-1.5">
-                      5. Room / Lecture Hall
+                    Room
                     </label>
                     <input
                       type="text"
@@ -1684,11 +1604,11 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                     </button>
                     <button
                       type="submit"
-                      disabled={isSavingDraft}
+                      disabled={isSavingDraft || !selectedCourse || choosingSubject}
                       className="px-5 py-2.5 bg-[#493222] hover:bg-[#341F12] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50"
                     >
                       <Check className="w-4 h-4" />
-                      <span>{editingEntryId ? 'Update Class' : 'Save to Schedule'}</span>
+                      <span>{editingEntryId ? 'Update draft' : 'Save draft'}</span>
                     </button>
                   </div>
                 </form>
@@ -1696,25 +1616,13 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
             )}
 
             {/* Configured Classes for Selected Day */}
-            {selectedDayClasses.length === 0 ? (
+            {isFormOpen ? null : selectedDayClasses.length === 0 ? (
               <div className="bg-[#FFF9F1] border border-dashed border-[#D8C7B4] rounded-3xl p-8 text-center space-y-2">
                 <Calendar className="w-9 h-9 text-[#B09882] mx-auto opacity-60" />
                 <h4 className="font-bold text-sm text-[#38271C]">
                   No classes on {WEEKDAY_FULL_NAMES[selectedDay]}
                 </h4>
-                <p className="text-xs text-[#806A56] max-w-sm mx-auto">
-                  Leave empty for a free day.
-                </p>
-                {!isFormOpen && (
-                  <button
-                    type="button"
-                    onClick={handleOpenAddClass}
-                    className="mt-3 inline-flex items-center gap-1.5 px-4 py-2 bg-[#493222] text-white text-xs font-bold rounded-xl cursor-pointer shadow-2xs hover:bg-[#341F12]"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Add Class to {selectedDay}</span>
-                  </button>
-                )}
+
               </div>
             ) : (
               <div className="space-y-2.5">
@@ -1786,25 +1694,8 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
           </div>
 
           {/* SECTION C: Weekly Preview Chart (All 7 Days at a Glance) */}
-          <div className="student-card bg-white border border-[#E9E2D9] rounded-3xl p-5 shadow-2xs space-y-4">
-            <div className="flex items-center justify-between border-b border-[#E6D8C7] pb-3">
-              <div className="flex items-center gap-2">
-                <div className="p-2 bg-[#EFE3D3] rounded-xl text-[#493222]">
-                  <Eye className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="font-bold text-sm text-[#38271C]">
-                    Weekly Timetable Preview
-                  </h3>
-                  <p className="text-[11px] text-[#806A56]">
-                    Weekly schedule · {assignedClass}
-                  </p>
-                </div>
-              </div>
-              <span className="text-xs font-bold text-[#493222] bg-[#EFE3D3] px-2.5 py-1 rounded-lg border border-[#E6D8C7]">
-                {totalClassesCount} Classes
-              </span>
-            </div>
+          <details className="student-card bg-white rounded-2xl p-4 border border-[#E6D8C7]">
+            <summary className="text-sm font-semibold cursor-pointer py-2">Weekly preview · {totalClassesCount} classes</summary>
 
             {totalClassesCount === 0 ? (
               <div className="py-8 text-center text-xs text-[#806A56]">
@@ -1869,7 +1760,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                 })}
               </div>
             )}
-          </div>
+          </details>
         </div>
       )}
 
