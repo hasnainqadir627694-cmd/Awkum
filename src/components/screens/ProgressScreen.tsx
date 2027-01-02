@@ -81,7 +81,7 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
   const renderOverallAttendance = () => (
     <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col justify-between">
       <h3 className="text-xs font-bold text-[#806A56] uppercase tracking-wider mb-3">
-        Overall Daily Attendance
+        Overall attendance
       </h3>
 
       <div className="flex flex-col sm:flex-row items-center justify-between gap-5">
@@ -156,7 +156,7 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
           <div className="flex items-center justify-between p-2.5 bg-white border border-[#E6D8C7] rounded-xl text-xs shadow-2xs">
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-[#806A56]" />
-              <span className="font-semibold text-[#38271C]">Total Days Recorded</span>
+              <span className="font-semibold text-[#38271C]">Days recorded</span>
             </div>
             <span className="font-bold text-[#38271C] font-mono">
               {totalRecordedDays}
@@ -173,7 +173,7 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
       <div className="space-y-2.5">
         <div className="flex items-center justify-between px-1">
           <h3 className="text-xs font-bold text-[#38271C] uppercase tracking-wider">
-            Subject-Wise Attendance Breakdown
+            By subject
           </h3>
           <span className="text-[10px] font-semibold text-[#806A56]">
             {subjectAttendanceSummary.subjects.length} Subjects Tracked
@@ -254,9 +254,6 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
           <h3 className="text-xs font-bold text-[#38271C] uppercase tracking-wider">
             Attendance Trend
           </h3>
-          <p className="text-[11px] text-[#806A56]">
-            {trendView === 'weekly' ? 'Weekly daily presence' : 'Monthly aggregated weeks'}
-          </p>
         </div>
 
         {/* Toggle Weekly vs Monthly */}
@@ -287,7 +284,7 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
       {/* Clean Responsive Bar Chart */}
       {totalRecordedDays === 0 ? (
         <div className="py-8 text-center text-xs text-[#806A56] italic">
-          Attendance trends will calculate automatically once daily sessions are recorded in the database.
+          No attendance data yet.
         </div>
       ) : (
         <div className="pt-2 pb-1">
@@ -334,11 +331,8 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 mb-3">
         <div>
           <h3 className="text-xs font-bold text-[#38271C] uppercase tracking-wider">
-            Recent Daily Attendance Records
+            Attendance history
           </h3>
-          <p className="text-[11px] text-[#806A56]">
-            Single whole-class record per calendar date
-          </p>
         </div>
 
         {/* Status Filter Tabs */}
@@ -366,7 +360,7 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
           type="text"
           value={searchDate}
           onChange={(e) => setSearchDate(e.target.value)}
-          placeholder="Search by date (e.g. Oct 18, Mon)..."
+          placeholder="Search by date"
           className="w-full pl-9 pr-3 py-2 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] placeholder:text-[#B39E8A] outline-none focus:border-[#493222] shadow-2xs"
         />
       </div>
@@ -376,10 +370,7 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
         {filteredRecords.length === 0 ? (
           <div className="py-8 text-center bg-white rounded-xl border border-dashed border-[#E6D8C7] p-6">
             <Calendar className="w-8 h-8 text-[#806A56] mx-auto mb-2 opacity-60" />
-            <h4 className="text-xs font-bold text-[#38271C]">No attendance records logged yet</h4>
-            <p className="text-[11px] text-[#806A56] mt-1 max-w-sm mx-auto">
-              Your daily attendance will be logged here in real time as soon as your Class Representative (CR) or Faculty logs attendance for your section.
-            </p>
+            <h4 className="text-xs font-bold text-[#38271C]">No records found</h4>
           </div>
         ) : (
           filteredRecords.map((record, idx) => (
@@ -438,7 +429,7 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
       <div className="space-y-4 md:hidden">
         {/* Screen Title */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <StudentHeading page="Progress" title="My Progress &amp; Attendance" />
+          <StudentHeading page="Progress" title="Attendance" />
         </div>
 
         {/* Overall Attendance Card */}
@@ -448,11 +439,11 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
         <div className="p-3 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl flex items-center gap-2 text-xs text-[#806A56]">
           <Info className="w-4 h-4 text-[#668064] shrink-0" />
           <span className="leading-snug">
-            AWKUM Semester Regulation: <strong>75% minimum attendance</strong> required to sit for final semester examinations.
+            You need <strong>75% attendance</strong> for final exams.
           </span>
         </div>
 
-        {/* Subject-Wise Attendance Breakdown Cards */}
+        {/* By subject Cards */}
         {renderSubjectWiseBreakdown('grid-cols-1 sm:grid-cols-2 gap-2.5')}
 
         {/* Attendance Trend Chart */}
@@ -469,11 +460,11 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
       <div className="hidden md:block space-y-6 pb-8">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
-          <StudentHeading page="Progress" title="My Progress &amp; Attendance" />
+          <StudentHeading page="Progress" title="Attendance" />
           <div className="p-2.5 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl flex items-center gap-2 text-xs text-[#806A56] shadow-2xs">
             <Info className="w-4 h-4 text-[#668064] shrink-0" />
             <span className="leading-snug">
-              AWKUM Semester Regulation: <strong>75% minimum attendance</strong> required for examination clearance.
+              You need <strong>75% attendance</strong> for final exams.
             </span>
           </div>
         </div>
@@ -484,7 +475,7 @@ export const ProgressScreen: React.FC<ProgressScreenProps> = ({
           {renderTrendChart()}
         </div>
 
-        {/* Subject-Wise Attendance Breakdown */}
+        {/* By subject */}
         {renderSubjectWiseBreakdown('grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4')}
 
         {/* Date-wise Daily Attendance History Records */}

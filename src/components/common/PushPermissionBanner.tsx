@@ -24,6 +24,7 @@ interface PushPermissionBannerProps {
   sectionId?: string | null;
   assignedClass?: string | null;
   className?: string;
+  studentPortal?: boolean;
 }
 
 export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
@@ -38,6 +39,7 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
   sectionId,
   assignedClass,
   className = '',
+  studentPortal = false,
 }) => {
   const isOnline = useOnlineStatus();
   const [supported] = useState<boolean>(() => isPushMessagingSupported());
@@ -215,7 +217,7 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
       >
         <CheckCircle2 className="w-4 h-4 shrink-0" />
         <span>
-          Phone notifications enabled and synchronized. You will receive campus alerts on this device whenever you are online, even when the app is closed.
+          {studentPortal ? 'Class alerts enabled.' : 'Phone notifications enabled and synchronized. You will receive campus alerts on this device whenever you are online, even when the app is closed.'}
         </span>
       </div>
     );
@@ -235,14 +237,18 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
           </div>
           <div className="min-w-0">
             <p className="text-xs font-bold text-[#38271C] leading-snug">
-              {permission === 'denied'
+              {studentPortal ? 'Class alerts' : permission === 'denied'
                 ? 'Phone Notifications Blocked in Browser Settings'
                 : needsSyncRepair
                   ? 'Finish Syncing Phone Notifications'
                   : 'Enable Phone & Browser Notifications'}
             </p>
             <p className="text-[11px] text-[#7A6452] leading-relaxed mt-0.5">
-              {permission === 'denied'
+              {studentPortal ? (
+                permission === 'denied' ? 'Allow notifications in your browser settings.'
+                  : needsSyncRepair ? 'Sync this device to receive alerts.'
+                  : 'Get reminders even when the app is closed.'
+              ) : permission === 'denied'
                 ? 'Allow notifications for AWKUM ClassHub in your browser site settings so class alerts reach your phone when online.'
                 : needsSyncRepair
                   ? 'Notification permission is allowed, but this device is not synchronized with the push server yet. Tap Sync Phone Notifications to finish registration.'

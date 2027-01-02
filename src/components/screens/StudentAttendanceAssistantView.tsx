@@ -563,12 +563,12 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
         {/* Loading / Load Error */}
         {isLoading ? (
           <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-8 text-center text-xs text-[#806A56]">
-            Synchronizing live timetable (Asia/Karachi) and section roster...
+            Loading attendance...
           </div>
         ) : loadError || !workspace || !timetable ? (
           <div className="bg-[#FFF9F1] border border-[#C84B31]/35 rounded-2xl p-6 text-center space-y-3">
             <AlertTriangle className="w-8 h-8 text-[#C84B31] mx-auto" />
-            <p className="text-sm font-bold text-[#38271C]">Temporary Access Unavailable</p>
+            <p className="text-sm font-bold text-[#38271C]">Access unavailable</p>
             <p className="text-xs text-[#5C4B3B] max-w-md mx-auto">
               {loadError || 'This temporary Attendance Assistant task is no longer active.'}
             </p>
@@ -597,11 +597,11 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#38271C]">
                   <Clock className="w-4 h-4 text-[#493222]" />
-                  {timetable.mode === 'live_class' && 'Live Class Attendance Active'}
-                  {timetable.mode === 'previous_class_pending' && 'Previous Class Attendance Pending'}
-                  {timetable.mode === 'before_class' && 'Scheduled Class Has Not Started Yet'}
-                  {timetable.mode === 'no_classes' && 'No Scheduled Classes Active'}
-                  {timetable.mode === 'schedule_conflict' && 'Timetable Conflict Detected'}
+                  {timetable.mode === 'live_class' && 'Class in progress'}
+                  {timetable.mode === 'previous_class_pending' && 'Previous attendance pending'}
+                  {timetable.mode === 'before_class' && 'Class hasn’t started'}
+                  {timetable.mode === 'no_classes' && 'No class now'}
+                  {timetable.mode === 'schedule_conflict' && 'Schedule conflict'}
                   {timetable.mode === 'expired' && 'Attendance-Day Cutoff Passed'}
                   {timetable.mode === 'completed' && 'Daily Attendance Confirmed'}
                 </span>
@@ -664,7 +664,7 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
                       WhatsApp Opened for {pendingShareRecord.teacherName}
                     </p>
                     <p className="text-[11px] text-[#5C4B3B]">
-                      After attaching &amp; sending the PNG report in WhatsApp, confirm below. Your {repShort} still needs to confirm the official {groupLabel.toLowerCase()} attendance.
+                      Send the PNG on WhatsApp, then confirm. Your {repShort} still needs to approve attendance.
                     </p>
                   </div>
                   <button
@@ -673,7 +673,7 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
                     onClick={handleConfirmWhatsAppSent}
                     className="min-h-[44px] px-4 py-2 bg-[#668064] hover:bg-[#526950] text-[#FFF9F1] rounded-xl text-xs font-bold shrink-0 cursor-pointer disabled:opacity-50"
                   >
-                    {isConfirmingSent ? 'Updating...' : 'Confirm I Sent on WhatsApp'}
+                    {isConfirmingSent ? 'Updating...' : 'Confirm sent'}
                   </button>
                 </section>
               )}
@@ -785,7 +785,7 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Filter students by name or roll number..."
+                      placeholder="Name or roll number"
                       className="w-full min-h-[44px] pl-10 pr-4 py-2 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] placeholder:text-[#806A56] focus:outline-none focus:border-[#493222]"
                     />
                   </div>
@@ -823,7 +823,7 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
                     <div className="p-8 text-center text-xs text-[#806A56]">
                       {effectiveRows.length === 0
                         ? `No ${isGRTrack ? 'female' : 'male'} students are assigned to this section yet.`
-                        : 'No students match the current search or filter.'}
+                        : 'No matching students.'}
                     </div>
                   ) : (
                     <div className="divide-y divide-[#EFE3D3]">
@@ -965,7 +965,7 @@ export const StudentAttendanceAssistantView: React.FC<StudentAttendanceAssistant
               </div>
 
               <div className="p-3 bg-[#FFF3CD]/50 border border-[#856404]/30 rounded-xl text-[11px] text-[#5C4B3B] leading-relaxed">
-                Submitting hands this {groupLabel.toLowerCase()} attendance record over to <strong>{activeTask.crName} ({repShort})</strong> for official review and confirmation. Your temporary Attendance Assistant access will end immediately. Any unmarked students will remain unmarked for the {repShort} to resolve.
+                <strong>{activeTask.crName} ({repShort})</strong> will review attendance and any unmarked students. Your access ends when you submit.
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-1">

@@ -226,7 +226,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
               syncMessage={documentsSyncMessage}
               syncError={documentsSyncError}
               lastRefreshedAt={documentsLastRefreshedAt}
-              fallbackLabel="Cached study material · Tap Refresh Documents to sync"
+              fallbackLabel="Saved files"
             />
           )}
 
@@ -237,7 +237,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search files in this subject..."
+              placeholder="Search files"
               className="w-full pl-9 pr-3 py-2 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] placeholder:text-[#B39E8A] outline-none focus:border-[#493222]"
             />
           </div>
@@ -265,7 +265,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
               <FileText className="w-8 h-8 text-[#806A56] mx-auto mb-2" />
               <h4 className="text-xs font-bold text-[#38271C]">No documents found</h4>
               <p className="text-[11px] text-[#806A56] mt-0.5">
-                Try searching for a different keyword or category.
+                Try another search or filter.
               </p>
             </div>
           ) : (
@@ -400,7 +400,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
                 disabled={isLoadingMoreDocuments}
                 className="min-h-[44px] px-4 py-2 rounded-xl bg-[#EFE3D3] hover:bg-[#E6D8C7] disabled:opacity-60 border border-[#D8C7B4] text-xs font-bold text-[#493222] transition-colors cursor-pointer touch-manipulation"
               >
-                {isLoadingMoreDocuments ? 'Loading earlier documents...' : 'Load Earlier Documents'}
+                {isLoadingMoreDocuments ? 'Loading earlier documents...' : 'More files'}
               </button>
             </div>
           )}
@@ -421,7 +421,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
               syncMessage={assignmentsSyncMessage}
               syncError={assignmentsSyncError}
               lastRefreshedAt={assignmentsLastRefreshedAt}
-              fallbackLabel="Cached assignments · Tap Refresh Assignments to sync"
+              fallbackLabel="Saved assignments"
             />
           )}
 
@@ -429,10 +429,7 @@ export const SubjectDetailView: React.FC<SubjectDetailViewProps> = ({
           {subjectAsgs.length === 0 ? (
             <div className="p-8 text-center student-card bg-white border border-[#E9E2D9] rounded-2xl">
               <CheckSquare className="w-8 h-8 text-[#806A56] mx-auto mb-2 opacity-50" />
-              <h4 className="text-xs font-bold text-[#38271C]">No assignments for this subject</h4>
-              <p className="text-[11px] text-[#806A56] mt-0.5">
-                All upcoming course tasks, voice instructions, and homework will appear here.
-              </p>
+              <h4 className="text-xs font-bold text-[#38271C]">No assignments yet</h4>
             </div>
           ) : (
             subjectAsgs.map((asg) => {

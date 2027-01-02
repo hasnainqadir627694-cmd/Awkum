@@ -45,6 +45,7 @@ interface HomeScreenProps {
   todaySchedule: ScheduleItem[];
   recentDocuments: DocumentItem[];
   dueSoonAssignments: AssignmentItem[];
+  pendingAssignmentsCount: number;
   onChangeTab: (tab: TabType) => void;
   onOpenDocument: (doc: DocumentItem) => void;
   onOpenAssignment: (asg: AssignmentItem) => void;
@@ -71,6 +72,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   todaySchedule,
   recentDocuments,
   dueSoonAssignments,
+  pendingAssignmentsCount,
   onChangeTab,
   onOpenDocument,
   onOpenAssignment,
@@ -333,7 +335,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               onClick={() => onChangeTab('schedule')}
               className="group relative w-full min-h-[44px] flex items-center justify-center px-5 py-2.5 rounded-full bg-[#FFF9F1]/[0.07] hover:bg-[#FFF9F1]/[0.13] active:scale-[0.995] border border-[#E6D8C7]/35 text-[13px] sm:text-sm font-semibold text-[#FFF9F1] transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E6D8C7]/70"
             >
-              <span>View Full Weekly Timetable</span>
+              <span>Weekly timetable</span>
               <ChevronRight
                 className="w-4 h-4 text-[#FFF9F1]/85 absolute right-4 transition-transform group-hover:translate-x-0.5"
                 strokeWidth={2}
@@ -357,26 +359,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         <Calendar className="w-6 h-6 text-[#806A56] mx-auto mb-1.5" />
         <h4 className="text-xs font-bold text-[#38271C]">
           {allCancelledToday
-            ? 'No Upcoming Classes'
+            ? 'All classes cancelled today'
             : liveScheduleState?.state === 'completed_today'
               ? hasCancelledToday
-                ? 'No Upcoming Classes'
-                : "All today's classes completed!"
+                ? 'No more classes today'
+                : "Classes finished for today"
               : liveScheduleState?.state === 'no_classes_today'
-                ? 'No classes scheduled for today'
-                : 'Class Timetable'}
+                ? 'No classes today'
+                : 'Check your timetable'}
         </h4>
-        <p className="text-[11px] text-[#806A56] mt-0.5">
-          {allCancelledToday
-            ? "All scheduled classes for today have been cancelled. See Today's Schedule below for details."
-            : liveScheduleState?.state === 'completed_today'
-              ? hasCancelledToday
-                ? "Remaining classes for today are cancelled or completed. Check Today's Schedule below."
-                : 'Great job today. You can catch up on course notes or pending assignments.'
-              : liveScheduleState?.state === 'no_classes_today'
-                ? 'Enjoy your free day or prepare for upcoming lectures.'
-                : 'Check the weekly schedule tab for published lecture timings.'}
-        </p>
       </div>
     );
   };
@@ -391,7 +382,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               <GraduationCap className="w-4 h-4" />
             </div>
             <h3 className="text-xs font-bold text-[#38271C] uppercase tracking-wider">
-              My Academic Information
+              My details
             </h3>
           </div>
           <span
@@ -488,14 +479,14 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const renderMetricsGrid = (gridColsClass: string) => {
     return (
       <div className={`grid ${gridColsClass}`}>
-        {/* Card 3: Pending Assignments */}
+        {/* Card 3: Pending assignments */}
         <button type="button"
           onClick={() => onChangeTab('assignments')}
           className="student-card text-left min-w-0 bg-white hover:bg-[#FFFDF9] border border-[#E9E2D9] rounded-2xl p-3.5 transition-all shadow-xs cursor-pointer group active:scale-[0.99]"
         >
           <div className="flex items-center justify-between mb-2">
             <span className="text-xs font-semibold text-[#806A56]">
-              Pending Assignments
+              Pending assignments
             </span>
             <div className="w-7 h-7 shrink-0 rounded-lg bg-[#FDE8E4] text-[#C84B31] flex items-center justify-center">
               <CheckSquare className="w-3.5 h-3.5" />
@@ -503,12 +494,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           </div>
           <div className="flex items-baseline gap-1.5">
             <span className="text-2xl font-extrabold text-[#38271C] tracking-tight">
-              {dueSoonAssignments.length}
+              {pendingAssignmentsCount}
             </span>
           </div>
-          <p className="text-[11px] font-medium text-[#806A56] mt-1">
-            {dueSoonAssignments.length === 0 ? 'All caught up' : 'Due this week'}
-          </p>
         </button>
 
         {/* Card 1: Attendance */}
@@ -530,7 +518,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </span>
           </div>
           <p className="text-[11px] font-medium text-[#806A56] mt-1">
-            {totalDaysCount > 0 ? `${presentDaysCount} of ${totalDaysCount} classes` : '0 sessions logged'}
+            {totalDaysCount > 0 ? `${presentDaysCount} of ${totalDaysCount} days` : 'No records yet'}
           </p>
         </button>
 
@@ -541,7 +529,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         >
           <div className="flex items-center justify-between mb-2">
             <span className="text-xs font-semibold text-[#806A56]">
-              Study Materials
+              Study files
             </span>
             <div className="w-7 h-7 shrink-0 rounded-lg bg-[#F8F0E5] text-[#493222] flex items-center justify-center">
               <FileText className="w-3.5 h-3.5" />
@@ -552,9 +540,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               {recentDocuments.length}
             </span>
           </div>
-          <p className="text-[11px] font-medium text-[#806A56] mt-1">
-            {recentDocuments.length === 1 ? '1 file available' : `${recentDocuments.length} files available`}
-          </p>
         </button>
 
         {/* Card 4: Total Classes / Configured Subjects */}
@@ -564,7 +549,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         >
           <div className="flex items-center justify-between mb-2">
             <span className="text-xs font-semibold text-[#806A56]">
-              Curriculum Courses
+              Subjects
             </span>
             <div className="w-7 h-7 shrink-0 rounded-lg bg-[#F8F0E5] text-[#493222] flex items-center justify-center">
               <BookOpen className="w-3.5 h-3.5" />
@@ -575,9 +560,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               {totalSubjectsCount}
             </span>
           </div>
-          <p className="text-[11px] font-medium text-[#806A56] mt-1">
-            {totalSubjectsCount === 1 ? '1 Subject Configured' : `${totalSubjectsCount} Subjects Configured`}
-          </p>
         </button>
       </div>
     );
@@ -756,7 +738,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           </div>
         ) : (
           <div className="py-6 text-center text-xs text-[#806A56] bg-white/50 rounded-xl border border-dashed border-[#E6D8C7]">
-            No class occurrences scheduled for today.
+            No classes today.
           </div>
         )}
       </div>
@@ -771,7 +753,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           <div className="flex items-center gap-1.5">
             <CheckSquare className="w-4 h-4 text-[#C84B31]" />
             <h3 className="text-xs font-bold text-[#38271C] uppercase tracking-wider">
-              Assignments Due Soon
+              To do
             </h3>
           </div>
           <button
@@ -820,14 +802,14 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           <div className="flex items-center gap-1.5">
             <FileText className="w-4 h-4 text-[#493222]" />
             <h3 className="text-xs font-bold text-[#38271C] uppercase tracking-wider">
-              Recent Class Materials
+              Recent files
             </h3>
           </div>
           <button
             onClick={() => onChangeTab('classes')}
             className="text-xs font-semibold text-[#806A56] hover:text-[#493222] flex items-center gap-1 cursor-pointer"
           >
-            <span>Browse Classes</span>
+            <span>My classes</span>
             <ChevronRight className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -835,7 +817,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         <div className="space-y-2">
           {recentDocuments.length === 0 ? (
             <div className="py-6 text-center text-xs text-[#806A56] italic bg-white/50 rounded-xl border border-dashed border-[#E6D8C7]">
-              No study materials uploaded yet for this semester. Files uploaded by your teachers will appear here.
+              No files yet.
             </div>
           ) : (
             recentDocuments.slice(0, 4).map((doc) => {
@@ -935,7 +917,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         {/* 5. Due Soon Assignments */}
         {renderDueSoonAssignments()}
 
-        {/* 6. Recent Class Materials */}
+        {/* 6. Recent files */}
         {renderRecentMaterials()}
 
         {/* Authoritative Class & Section Identity Card */}

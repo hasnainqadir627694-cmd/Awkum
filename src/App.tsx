@@ -3542,6 +3542,7 @@ function AppContent() {
                       todaySchedule={todaySchedule}
                       recentDocuments={documents}
                       dueSoonAssignments={dueSoonAssignments}
+                      pendingAssignmentsCount={pendingAssignmentsCount}
                       onChangeTab={handleTabChange}
                       onOpenDocument={(doc) => setPreviewDocument(doc)}
                       onOpenAssignment={(asg) => setActiveAssignment(asg)}
@@ -3680,6 +3681,7 @@ function AppContent() {
           </motion.div>
           {/* One-Tap Phone & Browser Push Permission Banner (shown until permission granted) */}
           <PushPermissionBanner
+            studentPortal
             uid={studentAckUid}
             email={currentUser?.email || student.email}
             role={

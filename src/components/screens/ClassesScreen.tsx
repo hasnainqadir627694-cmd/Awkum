@@ -140,7 +140,7 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
           syncMessage={documentsSyncMessage}
           syncError={documentsSyncError}
           lastRefreshedAt={documentsLastRefreshedAt}
-          fallbackLabel="Cached study material · Tap Refresh Documents to check new uploads"
+          fallbackLabel="Saved files"
         />
       )}
 
@@ -148,10 +148,7 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
       {subjects.length === 0 ? (
         <div className="p-8 text-center student-card bg-white border border-[#E9E2D9] rounded-2xl space-y-2">
           <BookOpen className="w-10 h-10 text-[#B39E8A] mx-auto" />
-          <h3 className="text-sm font-bold text-[#38271C]">No Classes Configured Yet</h3>
-          <p className="text-xs text-[#806A56] max-w-sm mx-auto leading-relaxed">
-            Your enrolled subjects will appear here once configured by the university administration.
-          </p>
+          <h3 className="text-sm font-bold text-[#38271C]">No classes yet</h3>
         </div>
       ) : filteredSubjects.length === 0 ? (
         <div className="p-6 text-center student-card bg-white border border-[#E9E2D9] rounded-2xl">
@@ -216,7 +213,7 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
             disabled={isLoadingMoreDocuments}
             className="min-h-[44px] px-4 py-2 rounded-xl bg-[#EFE3D3] hover:bg-[#E6D8C7] disabled:opacity-60 border border-[#D8C7B4] text-xs font-bold text-[#493222] transition-colors cursor-pointer touch-manipulation"
           >
-            {isLoadingMoreDocuments ? 'Loading earlier documents...' : 'Load Earlier Documents'}
+            {isLoadingMoreDocuments ? 'Loading earlier documents...' : 'More files'}
           </button>
         </div>
       )}

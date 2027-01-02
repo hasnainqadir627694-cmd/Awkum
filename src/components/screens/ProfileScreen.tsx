@@ -334,7 +334,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       >
         <div className="flex items-center gap-3">
           <Edit3 className="w-4 h-4 text-[#493222]" />
-          <span>Edit Permitted Profile Info</span>
+          <span>Edit contact details</span>
         </div>
         <ChevronRight className="w-4 h-4 text-[#806A56]" />
       </button>
@@ -398,9 +398,9 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
         <div className="flex items-center gap-3">
           <Database className="w-4 h-4 text-[#493222]" />
           <div className="text-left">
-            <span>Firebase Integration &amp; Health</span>
+            <span>Connection status</span>
             <span className="block text-[10px] text-[#668064] font-medium">
-              Connected to awku-mardan
+              Firebase
             </span>
           </div>
         </div>
@@ -413,7 +413,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       >
         <div className="flex items-center gap-3">
           <HelpCircle className="w-4 h-4 text-[#493222]" />
-          <span>Help &amp; Department Support</span>
+          <span>Help</span>
         </div>
         <ChevronRight className="w-4 h-4 text-[#806A56]" />
       </button>
@@ -424,7 +424,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           className="w-full flex items-center gap-3 p-3 rounded-xl text-xs font-bold text-[#C84B31] hover:bg-[#FDE8E4] transition-colors cursor-pointer"
         >
           <LogOut className="w-4 h-4" />
-          <span>Logout of AWKUM ClassHub</span>
+          <span>Log out</span>
         </button>
       </div>
     </div>
@@ -478,13 +478,13 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             </div>
 
             <p className="text-[11px] text-[#806A56] mb-4">
-              Protected fields like your Student ID, Name, and Registered Email cannot be altered. You may update your active contact coordinates below.
+              Name, student ID and email are read-only.
             </p>
 
             {editSavedSuccess ? (
               <div className="p-3 bg-[#EAF2E9] border border-[#C5DBC3] rounded-xl text-xs text-[#446342] flex items-center gap-2 mb-4">
                 <Check className="w-4 h-4" />
-                <span>Contact information successfully updated!</span>
+                <span>Contact details saved.</span>
               </div>
             ) : (
               <form onSubmit={handleSaveProfile} className="space-y-3 mb-4">
@@ -571,7 +571,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             {passSuccess ? (
               <div className="p-3 bg-[#EAF2E9] border border-[#C5DBC3] rounded-xl text-xs text-[#446342] flex items-center gap-2 mb-3">
                 <Check className="w-4 h-4" />
-                <span>Password successfully changed!</span>
+                <span>Password changed.</span>
               </div>
             ) : (
               <form onSubmit={handleSavePassword} className="space-y-3 mb-4">
@@ -698,7 +698,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-5 max-w-sm w-full shadow-2xl animate-in zoom-in-95">
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-bold text-sm text-[#38271C]">
-                Department Help &amp; Desk
+                Help
               </h3>
               <button
                 type="button"
@@ -718,7 +718,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                   {student.department || 'Academic Department'}
                 </span>
                 <span className="text-[11px] text-[#806A56] block mt-0.5 leading-relaxed">
-                  Verified coordinator contact details are not configured in ClassHub yet. Please contact your Department Office or course instructor directly through official university channels.
+                  Contact your department office or teacher.
                 </span>
               </div>
 
@@ -732,16 +732,16 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                     (student.section ? `${student.program || ''} ${student.section}`.trim() : 'Enrolled Section')}
                 </span>
                 <span className="text-[11px] text-[#806A56] block mt-0.5 leading-relaxed">
-                  Official section updates, schedule notices, and representative alerts appear in your ClassHub class stream and notifications feed.
+                  Check notifications for section updates.
                 </span>
               </div>
 
               <div className="p-3 bg-white border border-[#E6D8C7] rounded-xl">
                 <span className="text-[10px] font-bold text-[#806A56] block uppercase">
-                  Account &amp; Enrollment Assistance
+                  Account and enrollment
                 </span>
                 <span className="text-[11px] text-[#806A56] block mt-0.5 leading-relaxed">
-                  For enrollment transfers, role permissions, or login access issues, reach out to your Department Admin / Master Administrator through official AWKUM channels.
+                  Ask your department admin about transfers, roles or login issues.
                 </span>
               </div>
             </div>
@@ -770,7 +770,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 </div>
                 <div>
                   <h3 className="font-bold text-sm text-[#38271C]">
-                    Firebase Integration Health
+                    Connection status
                   </h3>
                   <p className="text-[11px] text-[#806A56]">
                     Project: {FIREBASE_CONFIG.projectId}
@@ -842,7 +842,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 <div className="space-y-2">
                   <div className="p-3 bg-[#F8F0E5]/60 border border-[#E6D8C7] rounded-xl text-xs space-y-1">
                     <div className="font-bold text-[#38271C] text-[11px] uppercase tracking-wide">
-                      Live Verification Feedback:
+                      Results
                     </div>
                     {healthResult.details.errorMessages.length === 0 ? (
                       <p className="text-[#668064] text-[11px]">
@@ -872,7 +872,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 className="w-full py-2 px-3 bg-[#493222] hover:bg-[#38271C] text-[#FFF9F1] rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
               >
                 <Activity className="w-3.5 h-3.5" />
-                <span>{isCheckingHealth ? 'Testing Connection...' : 'Re-run Live Health Check'}</span>
+                <span>{isCheckingHealth ? 'Testing Connection...' : 'Test again'}</span>
               </button>
             </div>
 
@@ -903,7 +903,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                     Offline Notes &amp; Storage
                   </h3>
                   <p className="text-[11px] text-[#806A56]">
-                    {isOffline ? 'Offline mode · Cached study files remain readable' : 'Auto-cleaned LRU cache up to 100 MB'}
+                    {isOffline ? 'Offline · Saved files available' : '100 MB storage limit'}
                   </p>
                 </div>
               </div>
@@ -942,7 +942,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 />
               </div>
               <p className="text-[11px] text-[#806A56] leading-relaxed">
-                Notes you open or save offline are stored on this device. Unpinned auto-cached files rotate automatically before exceeding 100 MB.
+                When space runs low, unpinned files are removed first.
               </p>
             </div>
 
@@ -953,9 +953,9 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
               </div>
             ) : offlineNotesSummary.entries.length === 0 ? (
               <div className="p-5 bg-white border border-[#E6D8C7] rounded-xl text-center space-y-1.5">
-                <p className="text-xs font-bold text-[#38271C]">No Offline Notes Cached</p>
+                <p className="text-xs font-bold text-[#38271C]">No saved notes</p>
                 <p className="text-[11px] text-[#806A56] leading-relaxed">
-                  Open a course document or tap Save Offline in My Classes to make notes readable without internet.
+                  Tap Save Offline in My Classes.
                 </p>
               </div>
             ) : (

@@ -45,7 +45,7 @@ export const StudentManualSyncBar: React.FC<StudentManualSyncBarProps> = ({
           <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#806A56]">
             <Clock className="w-3.5 h-3.5 text-[#493222] shrink-0" />
             <span className={minimal ? "leading-snug" : "truncate"}>
-              {formattedTime ? `Last refreshed: ${formattedTime}` : fallbackLabel}
+              {formattedTime ? `Updated ${formattedTime}` : fallbackLabel}
             </span>
           </div>
 
@@ -56,7 +56,7 @@ export const StudentManualSyncBar: React.FC<StudentManualSyncBarProps> = ({
           ) : effectiveOffline ? (
             <p className="inline-flex items-center gap-1 text-[11px] font-bold text-[#806A56]">
               <WifiOff className="w-3 h-3 shrink-0" />
-              <span>Offline — showing cached copy</span>
+              <span>Offline · Saved copy</span>
             </p>
           ) : syncStatus === 'updated' && syncMessage ? (
             <p className="inline-flex items-center gap-1 text-[11px] font-bold text-[#446342]">

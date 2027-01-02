@@ -138,7 +138,7 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
     <div className="space-y-4 lg:pb-8">
       {/* Title & Overview */}
       <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-        <StudentHeading page="Assignments" title="Assignments &amp; Tasks" />
+        <StudentHeading page="Assignments" title="Assignments" />
       </div>
 
       {/* Controlled Manual Refresh Control & Sync Status */}
@@ -152,7 +152,7 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
           syncMessage={assignmentsSyncMessage}
           syncError={assignmentsSyncError}
           lastRefreshedAt={assignmentsLastRefreshedAt}
-          fallbackLabel="Cached assignments · Tap Refresh Assignments to sync"
+          fallbackLabel="Saved assignments"
         />
       )}
 
@@ -258,7 +258,7 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
           type="text"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search assignments by title or topic..."
+          placeholder="Search assignments"
           className="w-full pl-10 pr-4 py-2 bg-[#FFF9F1] border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
         />
       </div>
@@ -269,17 +269,14 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
           <div className="md:col-span-2 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-8 text-center space-y-2">
             <CheckCircle2 className="w-8 h-8 text-[#668064] mx-auto opacity-70" />
             <h4 className="text-sm font-bold text-[#38271C]">
-              {statusFilter === 'todo'
-                ? "You're all caught up!"
+              {searchQuery.trim() || selectedSubjectId !== 'all'
+                ? 'No matching assignments'
+                : statusFilter === 'todo'
+                ? 'Nothing due'
                 : statusFilter === 'submitted'
-                ? 'No submitted assignments yet'
-                : 'No past due assignments'}
+                ? 'No submissions yet'
+                : 'Nothing overdue'}
             </h4>
-            <p className="text-xs text-[#806A56] max-w-xs mx-auto">
-              {statusFilter === 'todo'
-                ? 'Great job! You have no pending submissions due at this time.'
-                : 'There are no assignments matching this status filter.'}
-            </p>
           </div>
         ) : (
           filteredAssignments.map((asg) => {
@@ -369,7 +366,7 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
                     <VoiceInstructionPlayer
                       audioUrl={asg.voiceInstructionUrl}
                       durationFormatted={asg.voiceInstructionDurationFormatted}
-                      title="Instructor Spoken Instructions"
+                      title="Voice instructions"
                       compact={true}
                     />
                   </div>
@@ -479,7 +476,7 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
                     <span>
                       {isGraded
                         ? isPhysical
-                          ? 'View Published Marks'
+                          ? 'View marks'
                           : 'View Score & Feedback'
                         : isPhysical
                         ? 'Hardcopy Details'
@@ -507,7 +504,7 @@ export const AssignmentsScreen: React.FC<AssignmentsScreenProps> = ({
             className="min-h-[44px] px-4 py-2 rounded-xl bg-[#EFE3D3] hover:bg-[#E6D8C7] disabled:opacity-60 border border-[#D8C7B4] text-xs font-bold text-[#493222] inline-flex items-center gap-2 transition-colors cursor-pointer touch-manipulation"
           >
             {isLoadingMoreAssignments && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            <span>{isLoadingMoreAssignments ? 'Loading earlier assignments...' : 'Load Earlier Assignments'}</span>
+            <span>{isLoadingMoreAssignments ? 'Loading earlier assignments...' : 'More assignments'}</span>
           </button>
         </div>
       )}

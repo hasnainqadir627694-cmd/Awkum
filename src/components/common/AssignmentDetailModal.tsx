@@ -573,7 +573,7 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
                 </span>
               </div>
               <p className="text-xs text-[#38271C] leading-relaxed">
-                Your instructor has configured this assignment for <strong>physical hardcopy submission in class</strong>. Online file uploads and text submissions are disabled.
+                Submit a <strong>printed copy in class</strong>. Online submissions are closed.
               </p>
               {assignment.physicalInstructions && (
                 <div className="p-2.5 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#493222]">
@@ -582,7 +582,7 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
               )}
               {assignment.status !== 'graded' && (
                 <p className="text-[11px] font-semibold text-[#806A56] pt-0.5">
-                  Status: Awaiting instructor physical evaluation. Your official marks will appear here once finalized and published.
+                  Waiting for marks.
                 </p>
               )}
             </div>
@@ -686,7 +686,7 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
               <Lock className="w-6 h-6 text-[#C84B31] mx-auto mb-1" />
               <h5 className="text-xs font-bold text-[#C84B31]">Submissions Closed</h5>
               <p className="text-[11px] text-[#C84B31]">
-                The submission deadline for this assignment has passed ({assignment.dueDate}), and late submissions are not accepted.
+                Closed on {assignment.dueDate}. Late work is not accepted.
               </p>
             </div>
           ) : (
@@ -694,11 +694,11 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
             <div className="space-y-3 pt-2 border-t border-[#E6D8C7]">
               <div className="flex items-center justify-between">
                 <h4 className="text-xs font-bold text-[#38271C] uppercase tracking-wide">
-                  {isEditingSubmission ? 'Update Your Work Submission' : 'Your Work Submission'}
+                  {isEditingSubmission ? 'Edit submission' : 'Your work'}
                 </h4>
                 {isLateAllowed && (
                   <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-2 py-0.5 rounded-md">
-                    Late Submission Permitted
+                    Late work accepted
                   </span>
                 )}
               </div>
@@ -706,7 +706,7 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
               {isOffline && (
                 <div className="p-2.5 bg-[#FFF3CD] border border-[#F7E19C] rounded-xl flex items-center gap-2 text-xs text-[#856404]">
                   <WifiOff className="w-4 h-4 shrink-0" />
-                  <span>You are offline. You can review task details now and submit once back online.</span>
+                  <span>You’re offline. Reconnect to submit.</span>
                 </div>
               )}
 
@@ -729,7 +729,7 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
                     setAnswerText(e.target.value);
                     setValidationError('');
                   }}
-                  placeholder="Type your solution summary, answers, or notes..."
+                  placeholder="Enter your answer"
                   className="w-full p-3 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#38271C] placeholder:text-[#B39E8A] outline-none focus:border-[#493222] leading-relaxed"
                 />
               </div>
@@ -737,7 +737,7 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
               {/* File Attachment / Drag Drop */}
               <div>
                 <label className="block text-xs font-semibold text-[#806A56] mb-1">
-                  Upload Solution File (Any Document, Code, Image, or Archive)
+                  Upload file
                 </label>
                 <div className="border-2 border-dashed border-[#E6D8C7] hover:border-[#493222] rounded-2xl p-4 text-center bg-white cursor-pointer transition-colors relative">
                   <input
@@ -753,7 +753,7 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
                   ) : (
                     <>
                       <span className="text-xs font-semibold text-[#493222] block">
-                        Tap or drag to select solution file
+                        Choose or drop a file
                       </span>
                       <span className="text-[10px] text-[#806A56] block mt-0.5">
                         PDF, DOCX, PPTX, XLSX, TXT, Code, Images, or ZIP up to 15 MB
@@ -815,14 +815,14 @@ export const AssignmentDetailModal: React.FC<AssignmentDetailModalProps> = ({
         <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
           <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 sm:p-6 max-w-sm w-full shadow-2xl space-y-3 animate-in zoom-in-95">
             <h4 className="font-extrabold text-sm text-[#38271C]">
-              Confirm Assignment Submission
+              Confirm submission
             </h4>
             <p className="text-xs text-[#806A56] leading-relaxed">
-              Are you ready to submit your work for <strong>{assignment.title}</strong>? Your instructor will receive this submission directly.
+              Submit <strong>{assignment.title}</strong> to your teacher?
             </p>
             {isPastDeadline && (
               <p className="text-[11px] font-bold text-amber-800 bg-amber-50 p-2 rounded-xl border border-amber-200">
-                Notice: The official deadline has passed. This work will be submitted as late.
+                This will be marked late.
               </p>
             )}
             <div className="flex justify-end gap-2 pt-2">

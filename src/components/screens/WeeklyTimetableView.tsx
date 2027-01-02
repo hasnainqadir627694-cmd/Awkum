@@ -122,10 +122,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
     return (
       <div className="student-card bg-white border border-[#E9E2D9] rounded-2xl p-8 text-center">
         <Calendar className="w-8 h-8 text-[#806A56] mx-auto mb-2.5" />
-        <h4 className="text-sm font-bold text-[#38271C]">No Weekly Timetable Published Yet</h4>
-        <p className="text-xs text-[#806A56] mt-1 max-w-sm mx-auto leading-relaxed">
-          Once your Class Representative publishes the recurring schedule, your full Monday–Sunday timetable and free days will appear here.
-        </p>
+        <h4 className="text-sm font-bold text-[#38271C]">Timetable not published yet</h4>
       </div>
     );
   }
@@ -570,7 +567,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
         /* Mode 2: Horizontal Weekly Timetable Matrix (Classic University Grid) */
         <div className="space-y-2">
           <p className="text-[11px] text-[#806A56] px-1 lg:hidden">
-            Swipe sideways to browse all days · Tap any class for details and reminders.
+            Swipe for more days. Tap a class for details.
           </p>
           <div className="overflow-x-auto pb-2 -mx-1 px-1 snap-x snap-mandatory">
             <div className="flex items-stretch gap-2.5 min-w-max lg:min-w-0">

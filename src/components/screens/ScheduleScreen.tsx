@@ -129,7 +129,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
 
       {/* Screen Title & Manual Check Action */}
       <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-        <StudentHeading page="Schedule" title="Weekly Timetable" />
+        <StudentHeading page="Schedule" title="Schedule" />
 
         {onCheckLatestSchedule && (
           <button
@@ -183,12 +183,12 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
                 ) : (
                   <>
                     <span className="text-xs font-bold text-[#38271C] block">
-                      No published timetable cached yet
+                      No saved timetable
                     </span>
                     <p className="text-[11px] text-[#806A56]">
                       {formatCachedTimestamp(scheduleLastCheckedAt || scheduleCachedAt)
                         ? `Last checked ${formatCachedTimestamp(scheduleLastCheckedAt || scheduleCachedAt)}`
-                        : 'Tap Check Latest Schedule to check for a published timetable'}
+                        : 'Refresh to check for updates'}
                     </p>
                   </>
                 )}
@@ -217,7 +217,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
               ) : scheduleSyncStatus === 'updated' ? (
                 <>
                   <CheckCircle2 className="w-3 h-3" />
-                  <span>{scheduleSyncMessage || 'New schedule published and applied'}</span>
+                  <span>{scheduleSyncMessage || 'Schedule updated'}</span>
                 </>
               ) : scheduleSyncStatus === 'up_to_date' ? (
                 <>
@@ -259,7 +259,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
               : 'text-[#806A56] hover:text-[#38271C]'
           }`}
         >
-          Daily View
+          Daily
         </button>
         <button
           type="button"
@@ -272,7 +272,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
               : 'text-[#806A56] hover:text-[#38271C]'
           }`}
         >
-          Weekly Timetable
+          Weekly
         </button>
       </div>
 
@@ -392,11 +392,8 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
               <div className="md:col-span-2 bg-[#F4ECE1]/70 border border-dashed border-[#D6C4AE] rounded-2xl p-8 text-center">
                 <Sun className="w-7 h-7 text-[#4E684C] mx-auto mb-2" />
                 <h4 className="text-sm font-bold text-[#38271C]">
-                  Free Day — No Classes on {WEEKDAY_FULL_NAMES[canonicalSelectedDay]}
+                  No classes on {WEEKDAY_FULL_NAMES[canonicalSelectedDay]}
                 </h4>
-                <p className="text-xs text-[#806A56] mt-1">
-                  No lecture or lab sessions are scheduled for this day.
-                </p>
                 <button
                   type="button"
                   onClick={() => setViewMode('weekly')}
@@ -425,7 +422,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
                       <div className="md:col-span-2 flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#F4ECE1]/70 text-[11px] font-medium text-[#806A56]">
                         <Coffee className="w-3.5 h-3.5 shrink-0" />
                         <span className="tabular-nums">
-                          {formatDurationLabel(item.gapBeforeMinutes)} free break before next class
+                          {formatDurationLabel(item.gapBeforeMinutes)} break
                         </span>
                       </div>
                     )}
@@ -601,7 +598,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
               </div>
               <div>
                 <h3 className="font-bold text-sm text-[#38271C]">
-                  Class Notification Alert
+                  Class reminder
                 </h3>
                 <p className="text-xs text-[#806A56]">
                   {reminderModalClass.subjectName} · {reminderModalClass.startTime}
@@ -610,7 +607,7 @@ export const ScheduleScreen: React.FC<ScheduleScreenProps> = ({
             </div>
 
             <p className="text-xs text-[#806A56] mb-4">
-              Select how many minutes before class you want to be notified:
+              Remind me before class
             </p>
 
             <div className="grid grid-cols-3 gap-2 mb-4">
