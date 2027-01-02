@@ -226,10 +226,10 @@ export const CRNotifyTeacherView: React.FC<CRNotifyTeacherViewProps> = ({
           <div>
             <h2 className="text-xs font-bold text-[#38271C] flex items-center gap-1.5">
               <BellRing className="w-4 h-4 text-[#493222]" />
-              <span>Today&apos;s Scheduled Classes</span>
+              <span>Today’s classes</span>
             </h2>
             <p className="text-[11px] text-[#806A56] mt-0.5">
-              Tap Notify Teacher to send an instant alert showing {repLabel} attribution and class details. 5-minute cooldown per class.
+              Sent as {repLabel}. Wait 5 minutes between reminders for the same class.
             </p>
           </div>
         </div>
@@ -239,7 +239,7 @@ export const CRNotifyTeacherView: React.FC<CRNotifyTeacherViewProps> = ({
             <CalendarX className="w-7 h-7 text-[#806A56] mx-auto" />
             <p className="text-xs font-bold text-[#38271C]">No classes scheduled today</p>
             <p className="text-[11px] text-[#806A56] max-w-xs mx-auto">
-              Teacher reminders can be sent on active class days from your published section timetable.
+              Reminders are available on scheduled class days.
             </p>
           </div>
         ) : (
@@ -315,11 +315,11 @@ export const CRNotifyTeacherView: React.FC<CRNotifyTeacherViewProps> = ({
 
         {isLoadingHistory ? (
           <div className="py-6 text-center text-xs text-[#806A56]">
-            Loading dispatched reminders...
+            Loading reminders...
           </div>
         ) : alertHistory.length === 0 ? (
           <div className="py-6 text-center text-xs text-[#806A56]">
-            No teacher reminders have been sent for {assignedClass || 'this section'} yet.
+            No reminders sent for {assignedClass || 'this section'}.
           </div>
         ) : (
           <div className="divide-y divide-[#E6D8C7]/80">

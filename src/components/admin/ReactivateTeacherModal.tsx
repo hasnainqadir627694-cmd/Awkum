@@ -249,7 +249,7 @@ export const ReactivateTeacherModal: React.FC<ReactivateTeacherModalProps> = ({
                   <AlertTriangle className="w-4 h-4 text-[#C84B31] shrink-0 mt-0.5" />
                   <div className="space-y-1 text-xs text-[#8A2F1C] leading-relaxed">
                     <p className="font-bold text-[#A73B24]">
-                      Reactivation Blocked — Subject Currently Occupied
+                      Subject already assigned
                     </p>
                     <p>
                       <strong className="text-[#38271C]">{subject.name}</strong> is already managed
@@ -293,7 +293,7 @@ export const ReactivateTeacherModal: React.FC<ReactivateTeacherModalProps> = ({
             <>
               <div className="p-4 rounded-2xl bg-white border border-[#E6D8C7] text-xs text-[#806A56] text-center space-y-1">
                 <p className="font-bold text-[#38271C]">No Revoked Teachers Found</p>
-                <p>There are no previously revoked instructors recorded for this subject.</p>
+                <p>No previous teachers to restore.</p>
               </div>
               <div className="flex items-center justify-end">
                 <button

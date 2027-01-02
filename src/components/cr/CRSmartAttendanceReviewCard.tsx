@@ -536,7 +536,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
 
         {isLoading && !workspace ? (
           <p className="text-xs text-[#806A56] py-3 text-center">
-            Checking published timetable and attendance review queue...
+            Loading attendance...
           </p>
         ) : (
           <>
@@ -605,7 +605,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
                   </p>
                 ) : (
                   <p className="text-[11px] text-[#806A56]">
-                    No {groupLabel.toLowerCase()} assistant assigned today. Assign a physically present {resolvedGenderScope === 'female' ? 'female' : 'male'} student if needed.
+                    No assistant today. Choose a {resolvedGenderScope === 'female' ? 'female' : 'male'} student who is present.
                   </p>
                 )}
               </div>
@@ -619,7 +619,7 @@ export const CRSmartAttendanceReviewCard: React.FC<CRSmartAttendanceReviewCardPr
                     WhatsApp Opened for {pendingShare.teacherName}
                   </p>
                   <p className="text-[11px] text-[#5C4B3B]">
-                    Confirm after you send the PNG attachment in WhatsApp so the share history stays accurate.
+                    Confirm after sending the PNG on WhatsApp.
                   </p>
                 </div>
                 <button

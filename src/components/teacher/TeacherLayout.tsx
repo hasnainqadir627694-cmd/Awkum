@@ -591,7 +591,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
           <AwkumEmblem size={44} className="mx-auto animate-pulse" />
           <h2 className="font-serif font-bold text-base text-[#38271C]">AWKUM ClassHub</h2>
           <p className="text-xs text-[#806A56] font-medium">
-            Verifying faculty credentials and retrieving assigned subjects...
+            Loading your subjects...
           </p>
         </div>
       </div>
@@ -766,16 +766,16 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
 
                 <div className="space-y-2">
                   <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#FDE8E4] text-[#A73B24] border border-[#C84B31]/30 rounded-full text-[11px] font-bold">
-                    <span>Teaching Subject Access Revoked · 0 Active Assignments</span>
+                    <span>Teaching access revoked</span>
                   </div>
                   <h1 className="text-xl sm:text-2xl font-bold text-[#38271C] pt-1">
-                    No Active Teaching Assignments
+                    No active subjects
                   </h1>
                   <p className="text-xs sm:text-sm text-[#493222] max-w-md mx-auto leading-relaxed font-medium">
-                    Your access to all assigned teaching subjects has been revoked. Please contact your institution&apos;s administration.
+                    Contact your admin to restore teaching access.
                   </p>
                   <p className="text-[11px] text-[#806A56] max-w-md mx-auto leading-relaxed">
-                    Your faculty account, profile photo, and historical academic records remain preserved. Subject teaching actions are unavailable until a new subject assignment is authorized.
+                    Your account and records are saved.
                   </p>
                 </div>
 
@@ -827,14 +827,13 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
 
                 <div className="space-y-1">
                   <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-amber-50 text-amber-900 border border-amber-200 rounded-full text-[11px] font-bold">
-                    <span>Faculty Verified · Awaiting Subject Allocation</span>
+                    <span>Verified · Awaiting a subject</span>
                   </div>
                   <h1 className="text-xl sm:text-2xl font-bold text-[#38271C] pt-2">
                     No Active Subject Assigned
                   </h1>
                   <p className="text-xs text-[#806A56] max-w-md mx-auto leading-relaxed">
-                    Your university faculty account is active. You can redeem an institutional
-                    subject invitation below or wait for the Master Admin to assign a course.
+                    Enter an invitation code or wait for an admin to assign a subject.
                   </p>
                 </div>
 
@@ -1269,7 +1268,7 @@ const TeacherPortalShell: React.FC<TeacherLayoutProps> = ({
                     >
                       <div className="px-3.5 py-2.5 bg-[#F8F0E5] border-b border-[#E6D8C7] flex items-center justify-between">
                         <span className="text-[11px] font-bold text-[#38271C]">
-                          Assigned Teaching Subjects ({activeAssignments.length})
+                          My subjects ({activeAssignments.length})
                         </span>
                         <span className="text-[10px] font-semibold text-[#806A56]">Select Active</span>
                       </div>

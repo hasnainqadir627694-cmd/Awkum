@@ -217,7 +217,7 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
       >
         <CheckCircle2 className="w-4 h-4 shrink-0" />
         <span>
-          {studentPortal ? 'Class alerts enabled.' : 'Phone notifications enabled and synchronized. You will receive campus alerts on this device whenever you are online, even when the app is closed.'}
+          {studentPortal ? 'Class alerts enabled.' : 'Notifications enabled on this device.'}
         </span>
       </div>
     );
@@ -238,21 +238,15 @@ export const PushPermissionBanner: React.FC<PushPermissionBannerProps> = ({
           <div className="min-w-0">
             <p className="text-xs font-bold text-[#38271C] leading-snug">
               {studentPortal ? 'Class alerts' : permission === 'denied'
-                ? 'Phone Notifications Blocked in Browser Settings'
+                ? 'Notifications blocked'
                 : needsSyncRepair
-                  ? 'Finish Syncing Phone Notifications'
-                  : 'Enable Phone & Browser Notifications'}
+                  ? 'Sync notifications'
+                  : 'Enable notifications'}
             </p>
             <p className="text-[11px] text-[#7A6452] leading-relaxed mt-0.5">
-              {studentPortal ? (
-                permission === 'denied' ? 'Allow notifications in your browser settings.'
-                  : needsSyncRepair ? 'Sync this device to receive alerts.'
-                  : 'Get reminders even when the app is closed.'
-              ) : permission === 'denied'
-                ? 'Allow notifications for AWKUM ClassHub in your browser site settings so class alerts reach your phone when online.'
-                : needsSyncRepair
-                  ? 'Notification permission is allowed, but this device is not synchronized with the push server yet. Tap Sync Phone Notifications to finish registration.'
-                  : 'Receive class schedules, 30-min reminders, cancellations, assignments, and marks directly on your phone whenever online—even when the app is closed.'}
+              {permission === 'denied' ? 'Allow notifications in your browser settings.'
+                : needsSyncRepair ? 'Sync this device to receive alerts.'
+                : 'Get reminders even when the app is closed.'}
             </p>
             {errorMsg && permission !== 'denied' && (
               <p className="mt-1 text-[11px] font-semibold text-[#C84B31] flex items-center gap-1">

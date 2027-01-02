@@ -447,7 +447,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
         <div className="flex items-center justify-between gap-2 mb-4">
           <div>
             <h2 className="text-sm font-bold text-[#38271C]">User Distribution</h2>
-            <p className="text-[11px] text-[#806A56]">Live account breakdown by role</p>
+            <p className="text-[11px] text-[#806A56]">Accounts by role</p>
           </div>
           <span className="text-[10px] font-bold text-[#668064] bg-[#EAF2E9] px-2.5 py-1 rounded-full shrink-0">
             By role
@@ -729,9 +729,6 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
                 </span>
               )}
             </div>
-            <p className="text-[11px] text-[#806A56] mt-0.5">
-              Real-time detection of every account registration, email verification, and portal sign-in with complete user profile details
-            </p>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -784,15 +781,12 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
           <div className="py-10 px-4 text-center bg-white/70 border border-dashed border-[#D8C7B4] rounded-2xl space-y-2">
             <Users className="w-8 h-8 text-[#806A56] mx-auto opacity-60" />
             <p className="text-xs font-bold text-[#38271C]">
-              No student or faculty registrations detected yet (Clean 0 State)
-            </p>
-            <p className="text-[11px] text-[#806A56] max-w-md mx-auto">
-              Every new student registration, teacher invitation claim, email verification, and user login will appear here automatically in real time.
+              No registrations yet
             </p>
           </div>
         ) : filteredDashboardUsers.length === 0 ? (
           <div className="py-8 px-4 text-center bg-white/70 border border-[#E6D8C7] rounded-2xl text-xs text-[#806A56]">
-            No registered users match the active filter or search query.
+            No matching users.
           </div>
         ) : (
           <AdminTableScroll label="Login activity" className="border border-[#E6D8C7] rounded-2xl bg-white">
@@ -992,7 +986,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
                 <BookOpen className="w-8 h-8 text-[#806A56] mx-auto opacity-60" />
                 <p className="text-xs font-bold text-[#38271C]">No subjects configured yet</p>
                 <p className="text-[11px] text-[#806A56] max-w-xs mx-auto">
-                  Master Admin creates courses intentionally. Click "+ Add Subject" to start building your curriculum.
+                  Select Add Subject to create a course.
                 </p>
               </div>
             ) : (
@@ -1119,7 +1113,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
                 </div>
               ) : auditLogs.length === 0 ? (
                 <div className="py-8 text-center text-xs text-[#806A56] italic">
-                  No registrations, logins, or activity logs recorded yet.
+                  No activity yet.
                 </div>
               ) : (
                 auditLogs.slice(0, 6).map((log) => (
@@ -1337,7 +1331,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
             <div className="flex-1 overflow-y-auto space-y-3 pr-1 text-xs">
               <div>
                 <h4 className="font-bold text-[#38271C] mb-1.5 flex items-center justify-between">
-                  <span>Verified Accounts (UID Confirmed)</span>
+                  <span>Verified accounts</span>
                   <span className="text-[10px] text-[#668064]">{auditResult.validAccounts.length} Verified</span>
                 </h4>
                 <div className="space-y-1 max-h-36 overflow-y-auto bg-white/70 p-2 rounded-xl border border-[#E6D8C7]">

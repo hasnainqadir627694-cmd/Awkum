@@ -845,24 +845,24 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
           <p className="text-xs text-[#806A56]">
             {selectedOffering ? (
               <>
-                Create and share teacher invitation credentials or manage assigned faculty for{' '}
+                Manage teachers for{' '}
                 <span className="font-semibold text-[#38271C]">{selectedSectionBadge}</span>.
               </>
             ) : selectedSection ? (
               <>
                 Select an available subject in{' '}
                 <span className="font-semibold text-[#38271C]">{selectedSectionBadge}</span> to
-                create invitation credentials and assign a teacher.
+                invite a teacher.
               </>
             ) : selectedClass ? (
               <>
                 Choose a section in{' '}
                 <span className="font-semibold text-[#38271C]">{selectedClass.name}</span> to view
-                its available subjects and create teacher invitation credentials.
+                its subjects.
               </>
             ) : (
               <>
-                Choose a class, section and subject to invite a teacher
+                Select a class, section and subject
                 <span className="mx-1.5" aria-hidden="true">
                   ·
                 </span>
@@ -1226,11 +1226,10 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
             <Layers className="w-9 h-9 text-[#806A56]/60 mx-auto" />
             <div className="space-y-1">
               <h2 className="text-base font-bold text-[#38271C]">
-                No Active Sections Inside {selectedClass.name}
+                No active sections in {selectedClass.name}
               </h2>
               <p className="text-xs text-[#806A56] max-w-md mx-auto">
-                Add sections and subjects to {selectedClass.name} first, then return here to create
-                teacher invitation credentials.
+                Add sections and subjects to {selectedClass.name} first.
               </p>
             </div>
             {onNavigateToSubjects && (
@@ -1501,8 +1500,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                       Assigned Teacher Information
                     </h3>
                     <p className="text-[11px] text-[#806A56]">
-                      Populated automatically from verified teacher registration and backend
-                      assignment records.
+                      From verified teacher records.
                     </p>
                   </div>
                 </div>
@@ -1541,9 +1539,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                       : 'No teacher is assigned to this subject offering yet'}
                   </p>
                   <p className="text-[11px] text-[#806A56]">
-                    Generate credentials above and share them with the instructor. Once they sign up
-                    and verify their Gmail on the Teacher Registration page, their assignment
-                    activates here automatically.
+                    Share the invitation privately. Access starts after registration and email verification.
                   </p>
                 </div>
               ) : (

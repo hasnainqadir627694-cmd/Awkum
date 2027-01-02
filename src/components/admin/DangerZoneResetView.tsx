@@ -358,7 +358,7 @@ export const DangerZoneResetView: React.FC<DangerZoneResetViewProps> = ({
           </button>
           <div className="flex items-center gap-2 text-[11px] font-semibold text-[#806A56]">
             <Lock className="w-3.5 h-3.5 text-[#C84B31]" />
-            <span>Entry Protected · Master Admin Verification Required</span>
+            <span>Master Admin verification required</span>
           </div>
         </div>
 
@@ -390,12 +390,10 @@ export const DangerZoneResetView: React.FC<DangerZoneResetViewProps> = ({
           <div className="p-4 bg-white border border-[#E6D8C7] rounded-2xl space-y-2">
             <div className="flex items-center gap-2 text-xs font-bold text-[#38271C]">
               <Lock className="w-4 h-4 text-[#C84B31]" />
-              <span>Gate 0: Immediate Master Admin Authentication Required</span>
+              <span>Verify your identity</span>
             </div>
             <p className="text-xs text-[#806A56] leading-relaxed">
-              To safeguard university data against accidental resets or unauthorized access, the
-              Danger Zone requires immediate Master Admin verification upon entry. No scopes, reset
-              options, or records can be viewed or wiped without entering your password.
+              Enter your Master Admin password to view reset options.
             </p>
           </div>
 
@@ -427,7 +425,7 @@ export const DangerZoneResetView: React.FC<DangerZoneResetViewProps> = ({
                   className="w-full px-3.5 py-2.5 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] focus:outline-none focus:ring-2 focus:ring-[#C84B31]"
                 />
                 <p className="text-[10px] text-[#806A56]">
-                  Verified directly with Firebase Authentication. Never stored or sent to Firestore.
+                  Firebase verifies your password. It is not stored.
                 </p>
               </div>
 
@@ -551,7 +549,7 @@ export const DangerZoneResetView: React.FC<DangerZoneResetViewProps> = ({
         <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-10 text-center space-y-3">
           <RefreshCw className="w-6 h-6 text-[#493222] animate-spin mx-auto" />
           <p className="text-xs font-semibold text-[#38271C]">
-            Verifying Master Admin authorization and auditing Firestore scopes...
+            Checking access and records...
           </p>
         </div>
       )}
@@ -563,7 +561,7 @@ export const DangerZoneResetView: React.FC<DangerZoneResetViewProps> = ({
             <XCircle className="w-6 h-6 text-[#C84B31] shrink-0 mt-0.5" />
             <div className="space-y-1">
               <h2 className="text-sm font-bold text-[#7F1D1D]">
-                Security Gate 1 Rejected Access
+                Access denied
               </h2>
               <p className="text-xs text-[#991B1B] leading-relaxed">{authDeniedError}</p>
             </div>
@@ -769,10 +767,10 @@ export const DangerZoneResetView: React.FC<DangerZoneResetViewProps> = ({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-[#E6D8C7]">
             <div>
               <span className="text-[10px] font-bold uppercase tracking-wider text-[#C84B31]">
-                Confirmation 1 of 3 · Scope Review &amp; Mandatory Backup
+                1 of 3 · Review and backup
               </span>
               <h2 className="text-lg font-bold text-[#38271C]">
-                Review Authorized Scope &amp; Verify Pre-Reset Backup
+                Check selected data and confirm your backup
               </h2>
             </div>
             <span className="px-2.5 py-1 bg-[#F8F0E5] border border-[#E6D8C7] rounded-lg text-[10px] font-mono text-[#493222] self-start">
@@ -783,7 +781,7 @@ export const DangerZoneResetView: React.FC<DangerZoneResetViewProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="p-4 bg-white border border-[#E6D8C7] rounded-2xl space-y-2">
               <div className="text-xs font-bold text-[#38271C]">
-                Data Categories Scheduled for Clearing
+                Data to clear
               </div>
               <ul className="space-y-1.5 text-xs">
                 {selectedScopeDetails.map((s) => (

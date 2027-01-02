@@ -370,7 +370,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
         <div className="p-3 student-card bg-white border border-[#E9E2D9] rounded-3xl space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-[#806A56] uppercase tracking-wider">
-              Today's Scheduled Classes ({assignedClass})
+              Today’s classes · {assignedClass}
             </span>
             <span className="text-[10px] font-semibold text-[#806A56]">
               {todaySubjectSessions.length} Classes Today
@@ -610,13 +610,10 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
             <p className="font-bold text-sm text-[#38271C]">
               No {resolvedGenderScope === 'female' ? 'female' : 'male'} students are registered in this section yet.
             </p>
-            <p className="text-[11px] text-[#806A56]">
-              Once {resolvedGenderScope === 'female' ? 'female' : 'male'} students are enrolled into {assignedClass}, they will appear here automatically for {repShort} attendance marking.
-            </p>
           </div>
         ) : filteredRoster.length === 0 ? (
           <div className="p-8 text-center text-xs text-[#806A56]">
-            No enrolled students match your search filter.
+            No matching students.
           </div>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 xl:gap-px xl:bg-[#E6D8C7]">
@@ -891,7 +888,7 @@ export const CRAttendanceMarkingView: React.FC<CRAttendanceMarkingViewProps> = (
                 className="w-full py-2.5 px-4 bg-[#EAF2E9] hover:bg-[#D5E8D3] text-[#1E6F3B] border border-[#C5DEC3] text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
               >
                 <MessageCircle className="w-4 h-4 fill-current" />
-                <span>Share Roster Image on WhatsApp</span>
+                <span>Share roster on WhatsApp</span>
               </button>
 
               <button

@@ -319,7 +319,7 @@ export const CRAssignAssistantModal: React.FC<CRAssignAssistantModalProps> = ({
                 </div>
               </div>
               <p className="text-[11px] text-[#806A56]">
-                Note: Physical presence confirmation does not automatically mark the assistant Present in the roster.
+                Mark the assistant’s attendance separately.
               </p>
             </div>
           )}
@@ -331,7 +331,7 @@ export const CRAssignAssistantModal: React.FC<CRAssignAssistantModalProps> = ({
                 <div className="space-y-0.5 min-w-0">
                   <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-[#3E5B3C]">
                     <ShieldCheck className="w-3.5 h-3.5" />
-                    Active Attendance Assistant Today
+                    Today’s assistant
                   </span>
                   <p className="text-sm font-bold text-[#38271C] truncate">
                     {activeTask.assistantName}
@@ -385,7 +385,7 @@ export const CRAssignAssistantModal: React.FC<CRAssignAssistantModalProps> = ({
                     Confirm revoking {activeTask.assistantName}&apos;s temporary access?
                   </p>
                   <p className="text-[11px] text-[#5C4B3B]">
-                    Their Attendance Assistant menu will be removed immediately and further edits will be blocked. All previously saved attendance entries will be preserved.
+                    They will lose access immediately.
                   </p>
                   <input
                     type="text"
@@ -423,11 +423,11 @@ export const CRAssignAssistantModal: React.FC<CRAssignAssistantModalProps> = ({
               <div className="p-3 bg-[#F8F0E5] border border-[#E6D8C7] rounded-xl text-xs text-[#5C4B3B] leading-relaxed">
                 {isReplaceMode ? (
                   <>
-                    <strong>Replacing Active {groupLabel} Assistant:</strong> Select another physically present {genderWord} student from <strong>{assignedClass}</strong>. Previously marked attendance entries will remain preserved.
+                    Choose another {genderWord} student present in {assignedClass}. Existing attendance stays saved.
                   </>
                 ) : (
                   <>
-                    Select an enrolled {genderWord} student of <strong>{assignedClass}</strong> to grant temporary {groupLabel} Attendance Assistant access for today. Only {genderWord} students are eligible for your {isGR ? 'GR' : 'CR'} track.
+                    Choose a {genderWord} student from {assignedClass} to help with attendance today.
                   </>
                 )}
               </div>
@@ -447,7 +447,7 @@ export const CRAssignAssistantModal: React.FC<CRAssignAssistantModalProps> = ({
               {/* Roster List */}
               {isLoading ? (
                 <div className="py-8 text-center text-xs text-[#806A56]">
-                  Loading enrolled {genderWord} students for {assignedClass}...
+                  Loading students...
                 </div>
               ) : filteredCandidates.length === 0 ? (
                 <div className="py-8 px-4 text-center bg-[#F8F0E5]/60 border border-[#E6D8C7] rounded-xl space-y-1">
@@ -520,7 +520,7 @@ export const CRAssignAssistantModal: React.FC<CRAssignAssistantModalProps> = ({
                     <AlertTriangle className="w-4 h-4 text-[#856404] shrink-0 mt-0.5" />
                     <div className="space-y-1">
                       <p className="text-xs font-bold text-[#38271C]">
-                        Mandatory Physical Presence Confirmation
+                        Confirm physical presence
                       </p>
                       <p className="text-xs text-[#5C4B3B] leading-relaxed">
                         Have you personally confirmed that this student (

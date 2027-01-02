@@ -117,7 +117,7 @@ export const CRMonthlyReportView: React.FC<CRMonthlyReportViewProps> = ({
             Monthly {groupLabel} Attendance Report
           </h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Comprehensive aggregation of finalized daily {groupLabel.toLowerCase()} tracks for {monthNames[selectedMonth]} {selectedYear}
+            {monthNames[selectedMonth]} {selectedYear} · Finalized records only
           </p>
         </div>
 

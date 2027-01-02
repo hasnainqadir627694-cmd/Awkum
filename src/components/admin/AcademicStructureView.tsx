@@ -1028,11 +1028,10 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
               <Layers className="w-9 h-9 text-[#806A56]/60 mx-auto" />
               <div className="space-y-1">
                 <h2 className="text-base font-bold text-[#38271C]">
-                  No Sections in {selectedClass.name} Yet
+                  No sections in {selectedClass.name}
                 </h2>
                 <p className="text-xs text-[#806A56] max-w-md mx-auto">
-                  Add sections inside {selectedClass.name} (for example, A, B, C, Morning, or Evening).
-                  They will automatically appear in Subjects Management, Student Registration, and CR Assignments.
+                  Add a section to enable enrollment and subject setup.
                 </p>
               </div>
               <div className="pt-2">
@@ -1298,7 +1297,7 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
 
               <div className="space-y-1.5">
                 <label className="text-xs font-bold text-[#38271C] block">
-                  Student Registration Availability
+                  Student registration
                 </label>
                 <div className="grid grid-cols-2 gap-2">
                   {(['open', 'closed'] as RegistrationStatus[]).map((opt) => (
@@ -1416,7 +1415,7 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
 
               <div className="space-y-1.5">
                 <label className="text-xs font-bold text-[#38271C] block">
-                  Student Registration Availability
+                  Student registration
                 </label>
                 <div className="grid grid-cols-2 gap-2">
                   {(['open', 'closed'] as RegistrationStatus[]).map((opt) => (
@@ -1473,7 +1472,7 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
                     Permanently Delete {deleteTarget.kind === 'class' ? 'Academic Class' : 'Section'}
                   </h2>
                   <p className="text-[11px] text-[#8A2F1C]">
-                    Irreversible cascade deletion — no archived copy is kept
+                    Permanent deletion · No archived copy
                   </p>
                 </div>
               </div>
@@ -1491,12 +1490,12 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
             <div className="p-6 space-y-4">
               {isAuditingDelete ? (
                 <div className="p-4 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#806A56]">
-                  Auditing linked sections, subjects, teachers, CRs, and enrolled students...
+                  Checking linked records...
                 </div>
               ) : deleteAudit ? (
                 <div className="p-4 bg-white border border-[#E6D8C7] rounded-xl space-y-2 text-xs">
                   <p className="font-bold text-[#38271C]">
-                    Cascade Impact for "{deleteTarget.expectedName}":
+                    Records affected by deleting "{deleteTarget.expectedName}"
                   </p>
                   <div className="grid grid-cols-2 gap-2 text-[11px] text-[#806A56] font-mono tabular-nums">
                     {'sectionsCount' in deleteAudit && (
@@ -1621,7 +1620,7 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
                   — Enrolled Students
                 </h2>
                 <p className="text-xs text-[#806A56]">
-                  Strictly scoped to Section {rosterSection.name}
+                  Section {rosterSection.name}
                 </p>
               </div>
               <button
@@ -1639,10 +1638,7 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
                 <div className="py-10 text-center space-y-2">
                   <Users className="w-8 h-8 text-[#806A56]/60 mx-auto" />
                   <p className="text-sm font-bold text-[#38271C]">
-                    No students registered in Section {rosterSection.name} yet
-                  </p>
-                  <p className="text-xs text-[#806A56]">
-                    Students enrolled in other sections are strictly isolated from this roster.
+                    No students in Section {rosterSection.name}
                   </p>
                 </div>
               ) : (
@@ -1716,7 +1712,7 @@ export const AcademicStructureView: React.FC<AcademicStructureViewProps> = ({
                     {sectionTitle} — CR &amp; GR Representatives
                   </h2>
                   <p className="text-xs text-[#806A56]">
-                    Boys CR marks Boys attendance · Girls GR marks Girls attendance
+                    CR marks boys’ attendance · GR marks girls’ attendance
                   </p>
                 </div>
                 <button

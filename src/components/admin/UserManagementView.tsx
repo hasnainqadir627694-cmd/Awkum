@@ -335,7 +335,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">User Management</h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Find accounts, review verification and manage roles.
+            Accounts, verification and roles
           </p>
         </div>
       </div>
@@ -556,7 +556,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               {filteredUsers.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-8 text-center text-xs text-[#806A56]">
-                    No registered users match your search criteria.
+                    No matching users.
                   </td>
                 </tr>
               ) : (
@@ -1067,7 +1067,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                       : 'Revoke CR Privileges?'}
                 </h3>
                 <p className="text-xs text-[#806A56]">
-                  Role Revocation preserves the user's underlying account and identity.
+                  Removing a role keeps the account.
                 </p>
               </div>
             </div>
@@ -1098,10 +1098,10 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
             <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl space-y-1.5 text-[11px] text-amber-900 leading-relaxed">
               <p className="font-bold flex items-center gap-1.5">
                 <ShieldCheck className="w-3.5 h-3.5 text-amber-700" />
-                <span>Account Preservation Guarantees:</span>
+                <span>What changes</span>
               </p>
               <ul className="list-disc pl-4 space-y-1 text-amber-800">
-                <li>The user's Firebase Authentication account and historical records remain preserved.</li>
+                <li>The account and past records are kept.</li>
                 {revokeConfirmUser.role === 'teacher' ? (
                   <>
                     <li>Both Teacher Portal and Student Portal access are disabled — on sign-in, this user will see the Teacher Access Revoked screen.</li>
@@ -1109,7 +1109,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                   </>
                 ) : (
                   <>
-                    <li>The user retains their Student Portal access and student identity.</li>
+                    <li>Student access stays active.</li>
                     <li>
                       {revokeConfirmUser.role === 'gr' ? 'GR' : 'CR'} privileges for{' '}
                       {revokeConfirmUser.user.assignedClass || 'their class'} will be revoked.
@@ -1213,7 +1213,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
             <div className="p-3.5 bg-[#FDE8E4]/60 border border-[#C84B31]/30 rounded-2xl space-y-2 text-[11px] text-[#38271C] leading-relaxed">
               <p className="font-bold text-[#C84B31] flex items-center gap-1.5">
                 <AlertTriangle className="w-4 h-4 text-[#C84B31] shrink-0" />
-                <span>Deletion Impact & Academic Invariants:</span>
+                <span>What will be deleted or kept</span>
               </p>
               <ul className="list-disc pl-4 space-y-1 text-[#806A56]">
                 <li><strong className="text-[#38271C]">Authentication Purge:</strong> Account and active sessions will be deleted from Firebase Authentication.</li>

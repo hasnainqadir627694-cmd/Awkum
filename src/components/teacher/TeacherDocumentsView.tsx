@@ -188,10 +188,10 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
               </span>
             </div>
             <h1 className="text-xl font-extrabold text-[#38271C]">
-              Course Documents — <span className="text-[#493222] underline decoration-amber-600/40">{selectedSubject.name}</span>
+              Files · <span className="text-[#493222] underline decoration-amber-600/40">{selectedSubject.name}</span>
             </h1>
             <p className="text-xs text-[#806A56] mt-0.5">
-              Upload lectures, lab manuals, and syllabus files for {selectedSubject.code} · {formatTeacherClassSectionBadge(selectedSubject)}
+              {selectedSubject.code} · {formatTeacherClassSectionBadge(selectedSubject)}
             </p>
           </div>
 
@@ -463,7 +463,7 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
                       {selectedSubject.name} ({selectedSubject.code})
                     </span>
                     <span className="text-[10px] text-[#4A5B49] block mt-0.5">
-                      Only students enrolled in this exact class &amp; section will receive this file.
+                      Only students in this section receive the file.
                     </span>
                   </div>
                 </div>
@@ -503,7 +503,7 @@ export const TeacherDocumentsView: React.FC<TeacherDocumentsViewProps> = ({
 
               <div>
                 <label className="block text-xs font-bold text-[#38271C] mb-1">
-                  Select Document or Study File (Up to 15 MB)
+                  Choose a file (max 15 MB)
                 </label>
                 <label
                   htmlFor="teacher-doc-upload"

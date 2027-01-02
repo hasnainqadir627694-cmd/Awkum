@@ -190,7 +190,7 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
             <div className="flex-1 min-w-0">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-bold text-[#38271C]">
-                  Class Arrival Reminder from CR ({incomingAlerts[0].sentByCRName})
+                  Class reminder from {incomingAlerts[0].sentByCRName}
                 </span>
                 <span className="text-[10px] text-[#806A56] font-mono">
                   {incomingAlerts[0].sentAt}
@@ -408,7 +408,7 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
             <div className="flex items-center gap-2">
               <BookOpen className="w-4 h-4 text-[#493222]" />
               <h2 className="text-sm font-bold text-[#38271C]">
-                My Teaching Subjects ({totalSubjectsCount})
+                My subjects ({totalSubjectsCount})
               </h2>
             </div>
           </div>
@@ -525,9 +525,6 @@ export const TeacherDashboardView: React.FC<TeacherDashboardViewProps> = ({
             <span className="font-bold text-xs text-[#38271C] block">
               No active assignments
             </span>
-            <p className="text-[11px] text-[#806A56]">
-              Use New Task to publish an assignment.
-            </p>
           </div>
         ) : (
           <div className="space-y-2.5">

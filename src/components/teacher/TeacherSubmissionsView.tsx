@@ -586,8 +586,8 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
           <div>
             <span className="text-[11px] font-bold uppercase tracking-wider text-[#806A56] block">
               {physicalMode
-                ? 'Physical / Hardcopy Assignment Marks Manager'
-                : 'Assignment Submission Queue & Evaluation'}
+                ? 'Paper assignments · Marks'
+                : 'Submissions and grades'}
             </span>
             <h2 className="text-lg sm:text-xl font-serif font-bold text-[#38271C]">
               {assignment.title}
@@ -644,8 +644,8 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
                 title={
                   modeSwitchGuard.allowed
                     ? physicalMode
-                      ? 'Switch to Online Submissions Allowed'
-                      : 'Switch to Physical / Hardcopy Only'
+                      ? 'Switch to online'
+                      : 'Switch to paper only'
                     : modeSwitchGuard.reason
                 }
                 className={`px-3 py-1 text-xs font-bold rounded-xl border inline-flex items-center gap-1.5 transition-colors ${
@@ -900,7 +900,7 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
         />
       ) : isLoading ? (
         <div className="p-8 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl text-center text-xs text-[#806A56]">
-          Loading authoritative assignment submissions...
+          Loading submissions...
         </div>
       ) : filteredSubmitted.length === 0 && filteredNotSubmitted.length === 0 ? (
         <div className="p-10 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl text-center space-y-3">
@@ -919,11 +919,6 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
                 ? `All Eligible ${activeGenderLabel} Have Submitted`
                 : `No ${activeGenderLabel} Submissions Received Yet`}
             </h3>
-            <p className="text-xs text-[#806A56] max-w-md mx-auto mt-1 leading-relaxed">
-              {searchQuery
-                ? `No ${activeGenderLabel.toLowerCase()} records matching "${searchQuery}" were found.`
-                : `When ${activeGenderTab === 'female' ? 'female' : 'male'} students submit their solutions for this shared class assignment, their records will appear here separately in real time.`}
-            </p>
           </div>
           {(searchQuery.trim() || activeTab !== 'All') && (
             <button
@@ -1240,13 +1235,13 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
 
               <div>
                 <label className="block text-xs font-bold text-[#38271C] mb-1">
-                  Feedback & Comments for Student (Optional)
+                  Feedback (optional)
                 </label>
                 <textarea
                   rows={3}
                   value={inputFeedback}
                   onChange={(e) => setInputFeedback(e.target.value)}
-                  placeholder="e.g. Excellent solution structure. Pay attention to edge conditions in boundary cases."
+                  placeholder="Write feedback for this student"
                   className="w-full px-3.5 py-2.5 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222] leading-relaxed"
                 />
               </div>
@@ -1281,7 +1276,7 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
             <div className="flex items-center justify-between p-4 border-b border-[#E6D8C7] bg-[#F8F0E5]">
               <div>
                 <h3 className="text-base font-bold text-[#38271C]">
-                  Official Assignment Evaluation PDF Report
+                  Assignment results (PDF)
                 </h3>
                 <p className="text-xs text-[#806A56]">
                   {assignment.title} · {selectedSubject.name} ({assignment.targetClass || 'BSSE 1A'})
@@ -1325,7 +1320,7 @@ export const TeacherSubmissionsView: React.FC<TeacherSubmissionsViewProps> = ({
             <div className="flex items-center justify-between p-4 border-b border-[#E6D8C7] bg-[#F8F0E5]">
               <div>
                 <h3 className="text-base font-bold text-[#38271C]">
-                  Official Assignment Results Sheet (PNG Image)
+                  Assignment results (PNG)
                 </h3>
                 <p className="text-xs text-[#806A56]">
                   {assignment.title} · {selectedSubject.name} ({assignment.targetClass || selectedSubject.assignedClass || 'Section'})

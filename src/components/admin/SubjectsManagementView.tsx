@@ -701,15 +701,15 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
           <p className="text-xs text-[#806A56]">
             {selectedSection ? (
               <>
-                Create subjects inside <span className="font-semibold text-[#38271C]">{selectedSectionBadge}</span> and generate unique teacher invitation codes per subject.
+                Subjects in <span className="font-semibold text-[#38271C]">{selectedSectionBadge}</span>
               </>
             ) : selectedClass ? (
               <>
-                Choose a section in <span className="font-semibold text-[#38271C]">{selectedClass.name}</span> to create subjects and manage teacher invitation codes.
+                Choose a section in <span className="font-semibold text-[#38271C]">{selectedClass.name}</span>.
               </>
             ) : (
               <>
-                Choose a class and section to manage subjects
+                Choose a class and section
                 <span className="mx-1.5" aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums font-semibold text-[#38271C]">{classes.length}</span>{' '}
                 {classes.length === 1 ? 'Class' : 'Classes'}
@@ -1019,11 +1019,10 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
             <Layers className="w-9 h-9 text-[#806A56]/60 mx-auto" />
             <div className="space-y-1">
               <h2 className="text-base font-bold text-[#38271C]">
-                No Sections Inside {selectedClass.name}
+                No sections in {selectedClass.name}
               </h2>
               <p className="text-xs text-[#806A56] max-w-md mx-auto">
-                Add sections to {selectedClass.name} on the Classes &amp; Sections page, then return
-                here to create subjects and teacher invitation codes for each section.
+                Add a section in Classes &amp; Sections first.
               </p>
             </div>
             {onNavigateToClasses && (
@@ -1096,11 +1095,10 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
             <BookOpen className="w-9 h-9 text-[#806A56]/60 mx-auto" />
             <div className="space-y-1">
               <h2 className="text-base font-bold text-[#38271C]">
-                No Subjects in {selectedSectionBadge} Yet
+                No subjects in {selectedSectionBadge}
               </h2>
               <p className="text-xs text-[#806A56] max-w-md mx-auto">
-                Create the first subject for {selectedSectionBadge}. Each subject gets its own
-                unique teacher invitation code bound strictly to this class and section.
+                Each subject gets its own teacher invitation code.
               </p>
             </div>
             <div className="pt-2">
@@ -1471,7 +1469,7 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
               {isGeneratingInvite ? (
                 <div className="py-8 text-center text-xs text-[#806A56] space-y-2">
                   <RefreshCw className="w-6 h-6 animate-spin mx-auto text-[#493222]" />
-                  <p>Generating unique section-bound invitation code...</p>
+                  <p>Generating invitation code...</p>
                 </div>
               ) : inviteError ? (
                 <div className="p-3.5 rounded-xl bg-[#FDE8E4] border border-[#F2C0B6] text-xs font-semibold text-[#A73B24]">
@@ -1551,7 +1549,7 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
                         Assigned Scope: <strong className="text-[#38271C]">{selectedSectionBadge}</strong>
                       </div>
                       <div>
-                        Strictly bound to <strong className="text-[#38271C]">{inviteModalSubject.name}</strong> in this section only.
+                        Valid only for <strong className="text-[#38271C]">{inviteModalSubject.name}</strong> in this section.
                       </div>
                     </div>
                   </div>
@@ -1689,7 +1687,7 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
                 <p className="text-xs text-[#806A56] text-center py-6">Loading history...</p>
               ) : revocationHistory.length === 0 ? (
                 <p className="text-xs text-[#806A56] text-center py-6">
-                  No past teacher revocation events recorded for this subject.
+                  No revocations for this subject.
                 </p>
               ) : (
                 revocationHistory.map((item) => {
@@ -1823,7 +1821,7 @@ export const SubjectsManagementView: React.FC<SubjectsManagementViewProps> = ({
             <div className="p-6 space-y-4">
               {isAuditingDelete ? (
                 <div className="p-4 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#806A56]">
-                  Auditing assignments, files, invitations, and teacher links...
+                  Checking linked records...
                 </div>
               ) : deleteAudit ? (
                 <div className="p-4 bg-white border border-[#E6D8C7] rounded-xl space-y-2 text-xs">

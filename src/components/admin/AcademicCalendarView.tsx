@@ -521,13 +521,13 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#E6D8C7] pb-4">
         <div className="space-y-1">
           <p className="text-[11px] font-bold uppercase tracking-wider text-[#806A56]">
-            Institutional Governance · {ACADEMIC_CALENDAR_TIMEZONE} (PKT)
+            {ACADEMIC_CALENDAR_TIMEZONE} (PKT)
           </p>
           <h1 className="font-serif text-2xl font-bold text-[#38271C] tracking-tight">
             Academic Calendar & Closures
           </h1>
           <p className="text-xs text-[#806A56] max-w-2xl">
-            Set term dates, breaks and closures for the university or individual sections. Weekly class timetables remain owned by Class Representatives in the CR Panel.
+            Manage term dates and closures. CRs publish weekly timetables.
           </p>
         </div>
 
@@ -638,7 +638,7 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
           }`}
         >
           <CalendarDays className="w-4 h-4" />
-          <span>Institutional Calendar & Semester Dates</span>
+          <span>Semester calendar</span>
         </button>
 
         <button
@@ -667,10 +667,10 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
               <div>
                 <h2 className="text-sm font-bold text-[#38271C] flex items-center gap-2">
                   <CalendarRange className="w-4 h-4 text-[#493222]" />
-                  <span>Active Academic Session & Semester Boundaries</span>
+                  <span>Semester dates</span>
                 </h2>
                 <p className="text-xs text-[#806A56] mt-0.5">
-                  Class notifications and live schedule occurrences are permitted only within the official semester window and each section&apos;s published CR timetable bounds.
+                  Classes and alerts run only within the semester and published timetable dates.
                 </p>
               </div>
               <span className="text-[11px] font-mono font-semibold text-[#493222] bg-[#F3E9DD] border border-[#E6D8C7] px-2.5 py-1 rounded-lg self-start sm:self-auto">
@@ -782,7 +782,7 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
                   className="text-xs font-bold text-[#493222] flex items-center gap-1.5 hover:underline cursor-pointer"
                 >
                   <History className="w-3.5 h-3.5" />
-                  <span>Historical Semester Records ({settings.semesterHistory.length})</span>
+                  <span>Past semesters ({settings.semesterHistory.length})</span>
                   {showSemesterHistory ? (
                     <ChevronUp className="w-3.5 h-3.5" />
                   ) : (
@@ -815,10 +815,10 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
               <div>
                 <h2 className="text-sm font-bold text-[#38271C] flex items-center gap-2">
                   <CalendarOff className="w-4 h-4 text-[#493222]" />
-                  <span>Holidays, Closures, Semester Breaks & Special Working Days</span>
+                  <span>Holidays, breaks and working days</span>
                 </h2>
                 <p className="text-xs text-[#806A56] mt-0.5">
-                  Explicit holidays, closures, and semester breaks take precedence over working-day declarations and automatically suppress scheduled reminders for affected sections.
+                  Holidays, breaks and closures override working days and pause reminders.
                 </p>
               </div>
 
@@ -895,7 +895,7 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
             {isLoading ? (
               <div className="p-8 bg-white border border-[#E6D8C7] rounded-xl text-center text-xs text-[#806A56] flex items-center justify-center gap-2">
                 <RefreshCw className="w-4 h-4 animate-spin" />
-                <span>Loading institutional academic calendar...</span>
+                <span>Loading calendar...</span>
               </div>
             ) : loadError ? (
               <div className="p-4 bg-[#FDE8E4] border border-[#EBC0B6] rounded-xl text-xs text-[#8F2E1A] flex items-center gap-2">
@@ -906,10 +906,10 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
               <div className="p-8 bg-white border border-dashed border-[#D8C7B4] rounded-xl text-center space-y-2">
                 <Calendar className="w-8 h-8 text-[#B09882] mx-auto opacity-70" />
                 <p className="text-sm font-bold text-[#38271C]">
-                  No calendar events match the current filter
+                  No matching events
                 </p>
                 <p className="text-xs text-[#806A56] max-w-md mx-auto">
-                  Add official university holidays, emergency closures, semester breaks, or special working-day declarations to control class eligibility across all or selected sections.
+                  Add an event for all classes or selected sections.
                 </p>
                 <button
                   type="button"
@@ -1027,9 +1027,9 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
           <div className="p-3.5 bg-[#F3E9DD]/70 border border-[#DFCBB4] rounded-xl flex items-start gap-3">
             <Info className="w-4 h-4 text-[#493222] shrink-0 mt-0.5" />
             <div className="text-xs text-[#38271C] space-y-1">
-              <p className="font-bold">Read-Only CR Timetable Overview</p>
+              <p className="font-bold">CR timetables · Read only</p>
               <p className="text-[#6B5442]">
-                Weekly class schedules and section-specific free days are created and published exclusively by authorized Class Representatives in the CR Panel. Master Admin controls official institutional holidays, semester boundaries, and closures without overwriting CR timetables.
+                CRs manage classes and free days. Admins set holidays and closures.
               </p>
             </div>
           </div>
@@ -1038,10 +1038,7 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
             <div className="p-8 bg-white border border-dashed border-[#D8C7B4] rounded-xl text-center space-y-2">
               <Layers className="w-8 h-8 text-[#B09882] mx-auto opacity-70" />
               <p className="text-sm font-bold text-[#38271C]">
-                No CR-published weekly schedules found yet
-              </p>
-              <p className="text-xs text-[#806A56] max-w-md mx-auto">
-                Once Class Representatives publish their section timetables in the CR Panel, their active teaching days, derived free days, and validity windows appear here automatically.
+                No published timetables
               </p>
             </div>
           ) : (
@@ -1141,7 +1138,7 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
                   {editingEntry ? 'Edit Academic Calendar Event' : 'Add Academic Calendar Event'}
                 </h3>
                 <p className="text-[11px] text-[#806A56]">
-                  Timezone: {ACADEMIC_CALENDAR_TIMEZONE} · Applies to official calendar precedence
+                  Time zone: {ACADEMIC_CALENDAR_TIMEZONE}
                 </p>
               </div>
               <button
@@ -1360,7 +1357,7 @@ export const AcademicCalendarView: React.FC<AcademicCalendarViewProps> = ({
                   htmlFor="cal-event-desc"
                   className="block text-xs font-bold text-[#493222] mb-1"
                 >
-                  Official Reason / Notice Details
+                  Reason or notice
                 </label>
                 <textarea
                   id="cal-event-desc"

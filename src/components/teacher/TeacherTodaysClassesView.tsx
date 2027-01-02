@@ -420,11 +420,6 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
           </button>
         </div>
 
-        <p className="text-xs text-[#6E5B49] leading-relaxed">
-          Showing all of your scheduled classes for today across every active class and section
-          assignment. Cancelling an occurrence only affects today&apos;s session and leaves your
-          recurring weekly timetable unchanged.
-        </p>
 
         {day && <section className="space-y-3 min-w-0">
           <div className="flex flex-wrap justify-between gap-2 text-sm font-semibold">
@@ -562,7 +557,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
         <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-8 text-center space-y-3">
           <RefreshCw className="w-6 h-6 text-[#806A56] animate-spin mx-auto" />
           <p className="text-xs font-semibold text-[#806A56]">
-            Loading your scheduled classes for today...
+            Loading classes...
           </p>
         </div>
       )}
@@ -597,10 +592,6 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
           </div>
           <div className="space-y-1">
             <h2 className="text-base font-bold text-[#38271C]">No Scheduled Classes Today</h2>
-            <p className="text-xs text-[#806A56] max-w-sm mx-auto leading-relaxed">
-              None of your active assigned subjects are scheduled on today&apos;s published class
-              timetables ({data?.dayOfWeek || 'today'}).
-            </p>
           </div>
         </div>
       )}
@@ -747,7 +738,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
                     <>
                       <span className="text-[11px] text-[#806A56]">
                         {item.canRestore
-                          ? 'Push a follow-up alert or restore this class before its scheduled end time.'
+                          ? 'Send a reminder or restore before class ends.'
                           : item.restoreBlockedReason || 'Class time has passed.'}
                       </span>
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -774,7 +765,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
                   ) : item.canCancel ? (
                     <>
                       <span className="text-[11px] text-[#806A56]">
-                        Cancels today&apos;s session only and notifies this section immediately.
+                        Cancels today only and alerts this section.
                       </span>
                       <button
                         type="button"
@@ -871,7 +862,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
                     Confirm Class Cancellation
                   </h2>
                   <p className="text-[11px] text-[#806A56]">
-                    Single-occurrence cancellation for today only
+                    Today only
                   </p>
                 </div>
               </div>
@@ -986,8 +977,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
               </div>
 
               <p className="text-[11px] text-[#806A56] leading-relaxed">
-                This cancels only today&apos;s occurrence. Future weeks in the recurring timetable
-                and other sections remain unaffected.
+                Other sections and future classes stay unchanged.
               </p>
 
               {dialogError && (
@@ -1063,7 +1053,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
                     Restore Cancelled Class
                   </h2>
                   <p className="text-[11px] text-[#806A56]">
-                    Students in this section will be notified immediately
+                    Students will be notified immediately.
                   </p>
                 </div>
               </div>
@@ -1118,8 +1108,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
               </div>
 
               <p className="text-[11px] text-[#806A56] leading-relaxed">
-                Restoring returns this occurrence to active status and preserves the original
-                cancellation record in the audit trail.
+                The cancellation stays in the class history.
               </p>
 
               {restoreError && (
@@ -1195,7 +1184,7 @@ export const TeacherTodaysClassesView: React.FC<TeacherTodaysClassesViewProps> =
                     Push Cancellation Alert
                   </h2>
                   <p className="text-[11px] text-[#806A56]">
-                    Send an immediate reminder to section students, CR, and GR
+                    Notify students, CR and GR now
                   </p>
                 </div>
               </div>

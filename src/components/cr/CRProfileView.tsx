@@ -98,7 +98,7 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
           {repShort} Profile &amp; Appointment
         </h1>
         <p className="text-xs text-[#806A56] mt-0.5">
-          Verified academic profile and {repFull} authorization details
+          {repFull} access
         </p>
       </div>
 
@@ -226,7 +226,7 @@ export const CRProfileView: React.FC<CRProfileViewProps> = ({
         <div className="p-3 bg-white border border-[#E6D8C7] rounded-xl flex items-start gap-2.5 text-xs text-[#806A56]">
           <Info className="w-4 h-4 text-[#493222] shrink-0 mt-0.5" />
           <p className="leading-relaxed">
-            <strong className="text-[#38271C]">Assigned by Master Admin:</strong> Only the Master Administrator can appoint, reassign, or revoke your {repFull} status. Your normal Student Portal features remain completely available to you at all times.
+            Only the Master Admin can change your {repFull} role. Student access stays active.
           </p>
         </div>
 

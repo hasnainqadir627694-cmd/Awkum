@@ -341,9 +341,6 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
             <h1 className="text-xl font-extrabold text-[#38271C]">
               Course Assignments — {selectedSubject.name}
             </h1>
-            <p className="text-xs text-[#806A56] mt-0.5">
-              Publish course tasks, attach reference files, record voice instructions, and grade student submissions
-            </p>
           </div>
 
           <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
@@ -422,7 +419,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search assignments by title or instructions..."
+              placeholder="Search assignments"
               className="w-full pl-10 pr-16 py-2 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
             />
             {searchQuery && (
@@ -470,10 +467,10 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
             </h3>
             <p className="text-xs text-[#806A56] max-w-sm mx-auto mt-1">
               {assignments.length === 0
-                ? `No course assignments published yet for ${selectedSubject.name}. Tap below to create your first assignment.`
+                ? `No assignments yet for ${selectedSubject.name}.`
                 : searchQuery.trim()
-                ? `No assignment matching "${searchQuery.trim()}" was found.`
-                : `No assignments currently match the "${activeTab}" filter.`}
+                ? `No results for "${searchQuery.trim()}".`
+                : `No ${activeTab} assignments.`}
             </p>
           </div>
           {assignments.length === 0 ? (
@@ -528,7 +525,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                           : 'bg-white text-[#493222] border-[#D8C7B4]'
                       }`}
                     >
-                      {isPhysical ? 'Physical / Hardcopy Only' : 'Online Submissions Allowed'}
+                      {isPhysical ? 'Paper only' : 'Online'}
                     </span>
                     {isPhysical && asg.resultsFinalized && (
                       <span className="px-2.5 py-0.5 text-[10px] font-bold uppercase rounded-md bg-[#EAF2E9] text-[#446342] border border-[#C5DCC3]">
@@ -644,8 +641,8 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                     <span>
                       {isPhysical
                         ? asg.resultsFinalized
-                          ? 'Physical Marks Finalized — Edit or Export PDF / PNG'
-                          : 'Teacher-Controlled Physical Marks Sheet'
+                          ? 'Edit or export marks'
+                          : 'Enter marks'
                         : 'Review Submissions Queue'}
                     </span>
                   </div>
@@ -801,7 +798,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                 {!allowOnlineSubmission ? (
                   <div className="p-3 bg-[#F8F0E5] border border-[#D8C7B4] rounded-xl space-y-1">
                     <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#C84B31] block">
-                      Physical / Hardcopy Submission Only — Online Upload Disabled
+                      Paper only · No online uploads
                     </span>
                     <p className="text-xs text-[#493222]">
                       {physicalInstructions.trim() ||
@@ -810,7 +807,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                   </div>
                 ) : (
                   <div className="p-2.5 bg-[#EAF2E9] border border-[#C5DCC3] rounded-xl text-[11px] font-semibold text-[#446342]">
-                    Online Submission Enabled — Students can upload solution files or written responses in the portal.
+                    Submit a file or type your answer online.
                   </div>
                 )}
               </div>
@@ -829,7 +826,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                         {selectedSubject.name} ({selectedSubject.code})
                       </span>
                       <span className="text-[10px] text-[#4A5B49] block mt-0.5">
-                        This assignment &amp; its attachments will only appear for this class &amp; section.
+                        Only this section can see the assignment and files.
                       </span>
                     </div>
                   </div>
@@ -856,7 +853,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                 {/* 3. Reference File Attachment (Optional) */}
                 <div>
                   <label className="block text-xs font-bold text-[#38271C] mb-1">
-                    Attach Reference File / Problem Sheet (Optional)
+                    Reference file (optional)
                   </label>
 
                   {attachedFile ? (
@@ -890,7 +887,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                       />
                       <UploadCloud className="w-5 h-5 text-[#806A56] mx-auto mb-1" />
                       <span className="text-xs font-semibold text-[#493222] block">
-                        Tap to attach PDF, slides, Word, sheet, code, or any study file
+                        Choose a file
                       </span>
                       <span className="text-[10px] text-[#806A56] block mt-0.5">
                         Any safe document, image, media, or archive up to 15 MB
@@ -911,7 +908,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                     rows={3}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
-                    placeholder="Provide written instructions, problem statements, submission requirements, or coding guidelines..."
+                    placeholder="Enter instructions and submission requirements"
                     className="w-full px-3.5 py-2.5 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222] leading-relaxed"
                   />
                 </div>
@@ -978,7 +975,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                       Submission Control Mode *
                     </span>
                     <span className="text-[11px] text-[#806A56] block mt-0.5">
-                      Choose whether students submit online through ClassHub or submit a physical hardcopy in class under teacher-only control.
+                      How should students submit?
                     </span>
                   </div>
 
@@ -1005,7 +1002,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                         </span>
                       </div>
                       <span className="text-[11px] text-[#806A56] block mt-1 leading-snug">
-                        Students upload files or typed answers directly in their Student Portal.
+                        Upload a file or type an answer.
                       </span>
                     </button>
 
@@ -1031,7 +1028,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                         </span>
                       </div>
                       <span className="text-[11px] text-[#806A56] block mt-1 leading-snug">
-                        Blocks online upload. Collect hardcopies in class, enter marks, auto-zero unmarked on finalize, and export PDF/PNG.
+                        Collect papers in class. Blank scores become 0 when you finalize.
                       </span>
                     </button>
                   </div>
@@ -1056,7 +1053,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
                           Allow Late Submissions
                         </span>
                         <span className="text-[11px] text-[#806A56] block">
-                          If disabled, online submissions automatically close once the deadline passes.
+                          Turn off to close submissions at the deadline.
                         </span>
                       </div>
                       <input
@@ -1114,7 +1111,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
               <div>
                 <h3 className="font-bold text-base text-[#38271C]">Delete Assignment</h3>
                 <p className="text-xs text-[#806A56] mt-0.5">
-                  Are you sure you want to permanently delete this course assignment?
+                  Permanently delete this assignment?
                 </p>
               </div>
             </div>
@@ -1124,7 +1121,7 @@ export const TeacherAssignmentsView: React.FC<TeacherAssignmentsViewProps> = ({
             </div>
 
             <p className="text-[11px] text-[#806A56]">
-              All student submissions associated with this assignment ID will be affected.
+              This affects all submissions for this assignment.
             </p>
 
             <div className="flex justify-end gap-2 pt-2">

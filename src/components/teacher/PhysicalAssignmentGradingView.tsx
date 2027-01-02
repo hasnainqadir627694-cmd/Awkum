@@ -342,7 +342,7 @@ export const PhysicalAssignmentGradingView: React.FC<PhysicalAssignmentGradingVi
               )}
             </div>
             <p className="text-xs text-[#806A56] leading-relaxed">
-              Online submission is disabled for students. Enter marks directly for every student who handed in a hardcopy — entering marks automatically counts them as submitted. Leaving a student blank assigns <strong className="text-[#C84B31]">0 / {maxMarks}</strong> automatically when you click <strong>Finalize &amp; Publish Results</strong>.
+              Enter a score for each paper received. Blank scores become <strong>0</strong> when you finalize.
             </p>
             {assignment.physicalInstructions && (
               <p className="text-[11px] font-medium text-[#493222] bg-[#F8F0E5] border border-[#E6D8C7] px-3 py-1.5 rounded-xl inline-block mt-1">
@@ -474,7 +474,7 @@ export const PhysicalAssignmentGradingView: React.FC<PhysicalAssignmentGradingVi
           </div>
 
           <span className="text-[11px] font-semibold text-[#806A56]">
-            Viewing <strong className="text-[#38271C]">{activeGenderLabel} Only</strong> · Unsaved edits persist when switching tabs
+            <strong className="text-[#38271C]">{activeGenderLabel}</strong> · Switching tabs keeps your edits
           </span>
         </div>
 
@@ -640,7 +640,7 @@ export const PhysicalAssignmentGradingView: React.FC<PhysicalAssignmentGradingVi
       {/* 2. Section Student Marks Sheet */}
       {isLoading ? (
         <div className="p-8 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl text-center text-xs text-[#806A56]">
-          Loading real-time section roster &amp; saved physical assignment marks...
+          Loading students and marks...
         </div>
       ) : summary.totalEligible === 0 ? (
         <div className="p-10 bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl text-center space-y-3">
@@ -650,7 +650,7 @@ export const PhysicalAssignmentGradingView: React.FC<PhysicalAssignmentGradingVi
           <div>
             <h3 className="text-sm font-bold text-[#38271C]">No Enrolled Students Found</h3>
             <p className="text-xs text-[#806A56] max-w-md mx-auto mt-1">
-              No students are currently assigned to this class and section. Once students enroll in this section, they will appear here for physical assignment grading.
+              No students enrolled yet.
             </p>
           </div>
         </div>
@@ -800,7 +800,7 @@ export const PhysicalAssignmentGradingView: React.FC<PhysicalAssignmentGradingVi
           {/* Bottom Keyboard Hint & Action Footer */}
           <div className="px-5 py-3.5 bg-[#F8F0E5] border-t border-[#E6D8C7] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <span className="text-[11px] text-[#806A56]">
-              Tip: Press <kbd className="px-1.5 py-0.5 bg-white border border-[#D8C7B4] rounded text-[10px] font-mono text-[#38271C]">Enter</kbd> after typing a score to jump directly to the next student.
+              Press <kbd className="px-1.5 py-0.5 bg-white border border-[#D8C7B4] rounded text-[10px] font-mono text-[#38271C]">Enter</kbd> for the next student.
             </span>
             <div className="flex items-center gap-2 self-end sm:self-auto">
               <button
@@ -883,7 +883,7 @@ export const PhysicalAssignmentGradingView: React.FC<PhysicalAssignmentGradingVi
                 • <strong>{summary.unmarkedCount}</strong> unmarked student{summary.unmarkedCount === 1 ? '' : 's'} will automatically receive <strong className="text-[#C84B31]">0 / {maxMarks} (Not Submitted)</strong>.
               </p>
               <p>
-                • Published marks will become immediately visible in the <strong>Student Portal</strong> and ready for <strong>PDF</strong> &amp; <strong>PNG</strong> export. You can still update any individual mark later if needed.
+                • Students can see published marks immediately.
               </p>
             </div>
 

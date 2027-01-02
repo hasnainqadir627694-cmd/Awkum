@@ -280,7 +280,7 @@ export const ClassesSectionsView: React.FC<ClassesSectionsViewProps> = ({
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Manage Classes & Sections</h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Admin-controlled configuration of academic degree offerings, sections, and CR appointments
+            Classes, sections and representatives
           </p>
         </div>
         <button
@@ -525,7 +525,7 @@ export const ClassesSectionsView: React.FC<ClassesSectionsViewProps> = ({
             <div>
               <h2 className="text-base font-bold text-[#38271C]">Add Academic Class & Section</h2>
               <p className="text-xs text-[#806A56] mt-0.5">
-                Configure official academic offering for university student enrollment
+                Set up enrollment for this class.
               </p>
             </div>
 
@@ -620,7 +620,7 @@ export const ClassesSectionsView: React.FC<ClassesSectionsViewProps> = ({
                 </span>
               </div>
               <p className="text-xs text-[#806A56] mt-0.5">
-                Genuine registered student accounts enrolled in this specific academic section
+                Students in this section
               </p>
             </div>
 
@@ -628,9 +628,9 @@ export const ClassesSectionsView: React.FC<ClassesSectionsViewProps> = ({
             <div className="flex-1 overflow-y-auto space-y-2 pr-1">
               {enrolledStudentsInSelectedClass.length === 0 ? (
                 <div className="p-6 text-center text-xs text-[#806A56] bg-white rounded-2xl border border-[#E6D8C7] space-y-2">
-                  <p className="font-bold text-[#38271C]">No students are enrolled in this class yet.</p>
+                  <p className="font-bold text-[#38271C]">No students yet.</p>
                   <p className="text-[11px] leading-relaxed">
-                    Students must register an account and select this class during registration before a Class Representative can be appointed.
+                    Enroll students before appointing a CR.
                   </p>
                 </div>
               ) : (
@@ -760,7 +760,7 @@ export const ClassesSectionsView: React.FC<ClassesSectionsViewProps> = ({
                 <div className="flex items-center justify-between text-xs font-bold text-[#38271C]">
                   <span className="flex items-center gap-1.5">
                     <ShieldAlert className="w-4 h-4 text-[#C84B31]" />
-                    <span>Permanent Cascade Blast Radius</span>
+                    <span>Records to be deleted</span>
                   </span>
                   {isAuditingDependencies && (
                     <span className="text-[10px] text-[#806A56] animate-pulse">Inspecting database...</span>
@@ -770,7 +770,7 @@ export const ClassesSectionsView: React.FC<ClassesSectionsViewProps> = ({
                 {isAuditingDependencies ? (
                   <div className="py-4 text-center text-xs text-[#806A56] space-y-1">
                     <div className="animate-spin w-5 h-5 border-2 border-[#493222] border-t-transparent rounded-full mx-auto" />
-                    <p>Counting subjects, students, attendance sessions, and schedules...</p>
+                    <p>Checking linked records...</p>
                   </div>
                 ) : classDependencyReport ? (
                   <div className="space-y-3">

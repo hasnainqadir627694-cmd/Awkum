@@ -196,7 +196,7 @@ export const AssignmentsOverviewView: React.FC = () => {
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Assignments Overview</h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Track deadlines and submissions by subject and section.
+            Deadlines and submissions by section
           </p>
         </div>
 
@@ -271,15 +271,12 @@ export const AssignmentsOverviewView: React.FC = () => {
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl overflow-hidden shadow-2xs">
         {isLoading ? (
           <div className="p-8 text-center text-xs text-[#806A56]">
-            Loading assignments from university database...
+            Loading assignments...
           </div>
         ) : filtered.length === 0 ? (
           <div className="p-10 text-center space-y-2">
             <FileText className="w-10 h-10 text-[#806A56]/40 mx-auto" />
             <p className="text-sm font-bold text-[#38271C]">No assignments created yet</p>
-            <p className="text-xs text-[#806A56] max-w-sm mx-auto">
-              Assignments published by course instructors will appear here in real-time with submission tracking.
-            </p>
           </div>
         ) : (
           <AdminTableScroll label="Assignments">

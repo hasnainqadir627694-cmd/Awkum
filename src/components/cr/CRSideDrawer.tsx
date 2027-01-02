@@ -433,7 +433,7 @@ export const CRSideDrawer: React.FC<CRSideDrawerProps> = ({
                           Switch to Student Portal
                         </span>
                         <span className="text-[11px] font-medium text-[#E6D8C7] block mt-0.5 truncate">
-                          Return to subjects, tasks &amp; personal record
+                          Back to your student account
                         </span>
                       </div>
                     </div>

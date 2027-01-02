@@ -135,7 +135,7 @@ export const SystemActivityLogsView: React.FC<SystemActivityLogsViewProps> = ({
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">System Activity Logs</h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Review sign-ins, role changes and security events.
+            Sign-ins, role changes and security events
             {activeUpdatedAt
               ? ` · Last fetched ${new Date(activeUpdatedAt).toLocaleTimeString([], {
                   hour: '2-digit',
@@ -274,7 +274,7 @@ export const SystemActivityLogsView: React.FC<SystemActivityLogsViewProps> = ({
                 ) : filteredAuditLogs.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-10 text-center text-xs text-[#806A56]">
-                      No registrations, logins, or system audit logs match your filter yet.
+                      No matching activity.
                     </td>
                   </tr>
                 ) : (
@@ -315,13 +315,13 @@ export const SystemActivityLogsView: React.FC<SystemActivityLogsViewProps> = ({
                 {isLoadingRoleLogs && filteredRoleLogs.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-10 text-center text-xs text-[#806A56]">
-                      Fetching immutable role history...
+                      Loading role history...
                     </td>
                   </tr>
                 ) : filteredRoleLogs.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-10 text-center text-xs text-[#806A56]">
-                      No role appointments, revocations, or reactivations recorded yet.
+                      No role changes yet.
                     </td>
                   </tr>
                 ) : (

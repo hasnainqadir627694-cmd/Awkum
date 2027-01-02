@@ -121,7 +121,7 @@ export const CRWeeklyReportView: React.FC<CRWeeklyReportViewProps> = ({
             Weekly {groupLabel} Attendance Report
           </h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Automatically aggregated from finalized daily {groupLabel.toLowerCase()} attendance tracks
+            Finalized {groupLabel.toLowerCase()} attendance only
           </p>
         </div>
 

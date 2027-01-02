@@ -151,8 +151,7 @@ export const JoinAnotherSubjectView: React.FC<JoinAnotherSubjectViewProps> = ({
           <div className="space-y-1">
             <h1 className="text-xl font-bold text-[#38271C]">Join Another Subject</h1>
             <p className="text-xs text-[#806A56] leading-relaxed">
-              Use the invitation credentials provided by your institution to add another teaching
-              assignment to your existing account.
+              Enter your subject invitation details.
             </p>
           </div>
         </div>
@@ -291,9 +290,9 @@ export const JoinAnotherSubjectView: React.FC<JoinAnotherSubjectViewProps> = ({
             <div className="p-4 bg-[#EAF2E9] border border-[#C5DEC3] rounded-2xl flex items-center gap-3">
               <CheckCircle2 className="w-5 h-5 text-[#668064] shrink-0" />
               <div className="text-xs text-[#38271C]">
-                <span className="font-bold block">Invitation Verified — Review Details Before Joining</span>
+                <span className="font-bold block">Check invitation details</span>
                 <span className="text-[#493222]">
-                  Confirm that this subject and section belong to your teaching schedule.
+                  Check the subject and section before joining.
                 </span>
               </div>
             </div>
@@ -397,7 +396,7 @@ export const JoinAnotherSubjectView: React.FC<JoinAnotherSubjectViewProps> = ({
                 {joinedAssignment?.subjectName || 'Teaching Subject'} Added
               </h2>
               <p className="text-xs text-[#493222] font-medium max-w-md mx-auto leading-relaxed">
-                Subject added successfully. You can now switch to this subject from your dashboard.
+                Subject added. Switch subjects on your dashboard.
               </p>
               {joinedAssignment && (
                 <div className="flex items-center justify-center gap-2 flex-wrap pt-1">

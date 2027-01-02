@@ -165,10 +165,10 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
           <div>
             <div className="flex items-center gap-1.5 text-amber-700 font-bold text-xs">
               <AlertTriangle className="w-4 h-4" />
-              <span>Controlled Correction Workflow</span>
+              <span>Attendance correction</span>
             </div>
             <h3 className="font-serif text-base sm:text-lg font-bold text-[#38271C] mt-0.5">
-              Amend Attendance for {session.displayDate}
+              Edit attendance · {session.displayDate}
             </h3>
           </div>
           <button
@@ -183,12 +183,12 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
         {/* Content body with roster edits */}
         <form onSubmit={handleApplyCorrection} className="flex-1 overflow-y-auto py-3 space-y-4">
           <div className="p-3 bg-[#FFF3CD]/60 border border-[#F0D597] rounded-2xl text-xs text-[#856404] leading-relaxed">
-            Every amendment creates an immutable audit trail entry and generates a revised PDF revision tagged with your identity ({crName}). Silent changes are forbidden.
+            Each change is logged permanently and creates a revised PDF under your name ({crName}).
           </div>
 
           <div>
             <label className="text-xs font-bold text-[#38271C] block mb-1">
-              Mandatory Reason for Correction:
+              Reason (required)
             </label>
             <textarea
               required
@@ -203,7 +203,7 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
           {/* Quick Stats Comparison */}
           <div className="grid grid-cols-2 gap-2 text-xs">
             <div className="p-2.5 bg-white border border-[#E6D8C7] rounded-xl">
-              <span className="text-[10px] text-[#806A56] block">Previous Finalized ({groupLabel}):</span>
+              <span className="text-[10px] text-[#806A56] block">Previous totals ({groupLabel})</span>
               <span className="font-bold text-[#38271C] tabular-nums">
                 {prevPresent} Present · {prevAbsent} Absent ({prevRate}%)
               </span>
@@ -219,7 +219,7 @@ export const CRAttendanceCorrectionModal: React.FC<CRAttendanceCorrectionModalPr
           {/* Student Status Toggles */}
           <div>
             <span className="text-xs font-bold text-[#38271C] block mb-1.5">
-              Amend Student Attendance Status:
+              Edit attendance
             </span>
             <div className="bg-white border border-[#E6D8C7] rounded-2xl divide-y divide-[#E6D8C7] max-h-56 overflow-y-auto">
               {roster.map((st) => {

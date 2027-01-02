@@ -1128,7 +1128,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
               </span>
             </div>
             <p className="text-xs text-[#806A56] mt-0.5">
-              Fixed recurring timetable · Synchronized with Student Portal
+              Repeats weekly
             </p>
           </div>
         </div>
@@ -1265,7 +1265,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
               <div className="mt-3 p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800 space-y-1">
                 <div className="flex items-center gap-1.5 font-bold">
                   <AlertTriangle className="w-4 h-4 text-red-600" />
-                  <span>Action Needed: Timetable Validation Issues</span>
+                  <span>Fix these timetable errors</span>
                 </div>
                 <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
                   {validationReport.errors.map((err, i) => (
@@ -1282,7 +1282,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-bold text-[#38271C] flex items-center gap-1.5">
                     <ShieldCheck className="w-3.5 h-3.5 text-[#493222]" />
-                    <span>Institutional Academic Calendar (Read-Only · Admin Managed)</span>
+                    <span>Academic calendar · Read only</span>
                   </span>
                   <div className="flex flex-wrap items-center gap-2">
                     {institutionalCalendarSettings?.semesterStartDate &&
@@ -1310,7 +1310,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                 {upcomingCalendarConflicts.length > 0 && (
                   <div className="space-y-1">
                     <p className="text-[11px] text-[#806A56]">
-                      Upcoming official holidays/closures applicable to {assignedClass}. Reminders are suppressed automatically on blocked dates:
+                      No reminders on these dates for {assignedClass}:
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                       {upcomingCalendarConflicts.slice(0, 4).map((conflict) => (
@@ -1470,7 +1470,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                         {editingEntryId ? 'Edit Class Period' : `Add Class Period for ${WEEKDAY_FULL_NAMES[selectedDay]}`}
                       </h3>
                       <p className="text-[11px] text-[#806A56]">
-                        Select registered curriculum course · Teacher resolves automatically
+                        The teacher is assigned automatically.
                       </p>
                     </div>
                   </div>
@@ -1493,7 +1493,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                     {isLoadingSubjects ? (
                       <div className="p-3 bg-white border border-[#E6D8C7] rounded-xl text-xs text-[#806A56] flex items-center gap-2">
                         <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                        <span>Loading registered curriculum courses from Firebase...</span>
+                        <span>Loading subjects...</span>
                       </div>
                     ) : subjectsError ? (
                       <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-center justify-between">
@@ -1525,7 +1525,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                       <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800 space-y-1">
                         <p className="font-bold">No registered subjects found for {assignedClass}.</p>
                         <p className="text-[11px] text-amber-700">
-                          Curriculum courses must be registered by the Master Admin before they can be added to class timetables.
+                          Ask the Master Admin to add subjects first.
                         </p>
                       </div>
                     ) : (
@@ -1597,7 +1597,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                                 No Active Teacher Assigned
                               </p>
                               <p className="text-[10px] text-amber-700">
-                                This subject is currently unassigned in the Master Admin registry.
+                                No teacher assigned.
                               </p>
                             </div>
                           </div>
@@ -1608,7 +1608,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                       )
                     ) : (
                       <div className="p-3 bg-[#F8F0E5] border border-dashed border-[#D8C7B4] rounded-2xl text-xs text-[#806A56] italic">
-                        Select a registered subject above to automatically load its active faculty instructor.
+                        Select a subject to see its teacher.
                       </div>
                     )}
                   </div>
@@ -1645,7 +1645,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                     </span>
                     {currentDurationMinutes < 15 && (
                       <span className="text-red-500 font-semibold text-[11px]">
-                        Invalid: End must be after start
+                        End time must be later than start time.
                       </span>
                     )}
                   </div>
@@ -1700,10 +1700,10 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
               <div className="bg-[#FFF9F1] border border-dashed border-[#D8C7B4] rounded-3xl p-8 text-center space-y-2">
                 <Calendar className="w-9 h-9 text-[#B09882] mx-auto opacity-60" />
                 <h4 className="font-bold text-sm text-[#38271C]">
-                  No Classes Scheduled on {WEEKDAY_FULL_NAMES[selectedDay]}
+                  No classes on {WEEKDAY_FULL_NAMES[selectedDay]}
                 </h4>
                 <p className="text-xs text-[#806A56] max-w-sm mx-auto">
-                  If this day has no university classes for {assignedClass}, leave it empty. Classes only repeat on configured weekdays.
+                  Leave empty for a free day.
                 </p>
                 {!isFormOpen && (
                   <button
@@ -1797,7 +1797,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                     Weekly Timetable Preview
                   </h3>
                   <p className="text-[11px] text-[#806A56]">
-                    Recurring timetable layout across all days for {assignedClass}
+                    Weekly schedule · {assignedClass}
                   </p>
                 </div>
               </div>
@@ -1808,7 +1808,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
 
             {totalClassesCount === 0 ? (
               <div className="py-8 text-center text-xs text-[#806A56]">
-                No classes configured in the weekly schedule yet. Select a weekday above and click "+ Add Class".
+                Choose a day and tap Add Class.
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
@@ -1879,10 +1879,10 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
           <div className="flex items-center justify-between border-b border-[#E6D8C7] pb-3">
             <div>
               <h3 className="font-bold text-base text-[#38271C]">
-                Schedule Exceptions & One-Day Overrides
+                One-day changes
               </h3>
               <p className="text-xs text-[#806A56]">
-                Cancel or reschedule a specific date's class without altering future recurring weeks
+                Cancel or move a class for one date only.
               </p>
             </div>
             <span className="text-xs font-bold text-[#493222] bg-[#EFE3D3] px-2.5 py-1 rounded-lg border border-[#E6D8C7]">
@@ -1894,7 +1894,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-white border border-[#E6D8C7] rounded-2xl">
             <div className="flex items-center gap-2">
               <CalendarDays className="w-4 h-4 text-[#493222]" />
-              <span className="text-xs font-bold text-[#38271C]">Select Specific Calendar Date:</span>
+              <span className="text-xs font-bold text-[#38271C]">Date</span>
             </div>
             <input
               type="date"
@@ -1909,11 +1909,11 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
             <div className="p-3.5 bg-[#FDE8E4] border border-[#EBC0B6] rounded-2xl text-xs text-[#7F2A18] space-y-1">
               <div className="flex items-center gap-1.5 font-bold">
                 <AlertTriangle className="w-4 h-4 text-[#C84B31] shrink-0" />
-                <span>Institutional Calendar Notice (Read-Only)</span>
+                <span>Calendar notice</span>
               </div>
               <p className="leading-relaxed">{exceptionDateCalendarDecision.reasonMessage}</p>
               <p className="text-[11px] text-[#9A331D]">
-                Institutional holidays, semester breaks, and closures are managed by Master Admin and automatically suppress classes and reminders on this date.
+                No classes or reminders on this date.
               </p>
             </div>
           )}
@@ -2030,10 +2030,10 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
         <div className="student-card bg-white border border-[#E9E2D9] rounded-3xl p-5 sm:p-6 shadow-2xs space-y-4 animate-in fade-in">
           <div className="border-b border-[#E6D8C7] pb-3">
             <h3 className="font-bold text-base text-[#38271C]">
-              Schedule Validity & Academic Term
+              Semester dates
             </h3>
             <p className="text-xs text-[#806A56]">
-              Timetables repeat automatically each week throughout this validity window
+              Classes repeat weekly between these dates.
             </p>
           </div>
 
@@ -2060,7 +2060,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                 </div>
                 {validityOutOfSemesterBounds && (
                   <p className="text-[11px]">
-                    Notice: Dates outside the official institutional semester boundaries will not trigger class occurrences or push reminders.
+                    No classes or reminders outside the semester.
                   </p>
                 )}
               </div>
@@ -2128,13 +2128,13 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
               Published Version History
             </h3>
             <p className="text-xs text-[#806A56]">
-              Archived historical releases of the {assignedClass} weekly schedule
+              Previous schedules · {assignedClass}
             </p>
           </div>
 
           {historyRecords.length === 0 ? (
             <div className="py-8 text-center text-xs text-[#806A56]">
-              No past versions recorded yet. Publish your first schedule to start archiving version history.
+              No previous versions.
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -2185,7 +2185,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
                   Publish Weekly Timetable?
                 </h3>
                 <p className="text-xs text-[#806A56]">
-                  Section: {assignedClass} · Immediate student synchronization
+                  Section: {assignedClass}
                 </p>
               </div>
             </div>
@@ -2214,8 +2214,7 @@ export const CRSchedulePlannerView: React.FC<CRSchedulePlannerViewProps> = ({
             </div>
 
             <p className="text-xs text-[#806A56] leading-relaxed">
-              Publishing will make this recurring schedule authoritative for all enrolled students in {assignedClass}.
-              Live class countdowns will recalculate automatically in the Student Portal.
+              Students in {assignedClass} will see this timetable immediately.
             </p>
 
             {publishWarning && <p role="alert" className="max-h-32 overflow-y-auto whitespace-pre-line text-sm font-semibold text-amber-900 bg-amber-50 p-3 rounded-xl">{publishWarning}</p>}

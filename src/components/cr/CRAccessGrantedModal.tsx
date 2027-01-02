@@ -66,7 +66,7 @@ export const CRAccessGrantedModal: React.FC<CRAccessGrantedModalProps> = ({
             </h3>
 
             <p className="text-xs sm:text-sm text-[#806A56] mt-2 leading-relaxed">
-              You have been officially appointed as the {roleFullName} ({roleShort}) for{' '}
+              You are now the {roleFullName} ({roleShort}) for{' '}
               <strong className="text-[#38271C] font-bold">{formattedTarget}</strong> by the Master Administrator.
             </p>
 
@@ -89,24 +89,24 @@ export const CRAccessGrantedModal: React.FC<CRAccessGrantedModalProps> = ({
                 <div className="p-1 rounded-md bg-[#EFE3D3] text-[#493222]">
                   <FileSpreadsheet className="w-4 h-4" />
                 </div>
-                <span>Record daily {genderGroupLabel} attendance for your section</span>
+                <span>Mark {genderGroupLabel} attendance</span>
               </div>
               <div className="flex items-center gap-2.5">
                 <div className="p-1 rounded-md bg-[#EFE3D3] text-[#493222]">
                   <BookOpen className="w-4 h-4" />
                 </div>
-                <span>Download automated professional A4 PDF reports</span>
+                <span>Download PDF reports</span>
               </div>
               <div className="flex items-center gap-2.5">
                 <div className="p-1 rounded-md bg-[#EFE3D3] text-[#493222]">
                   <BellRing className="w-4 h-4" />
                 </div>
-                <span>Send class schedule alerts &amp; coordinate with faculty</span>
+                <span>Send class alerts</span>
               </div>
             </div>
 
             <p className="text-[11px] text-[#806A56] mt-3">
-              Your normal Student Portal remains fully active. You can switch between your student view and {isGR ? 'GR Portal' : 'CR Panel'} at any time.
+              You can still use the Student Portal.
             </p>
 
             {/* Action Buttons */}

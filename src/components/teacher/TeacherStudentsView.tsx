@@ -64,10 +64,10 @@ export const TeacherStudentsView: React.FC<TeacherStudentsViewProps> = ({
               </span>
             </div>
             <h1 className="text-xl font-extrabold text-[#38271C]">
-              Enrolled Students — <span className="text-[#493222] underline decoration-amber-600/40">{selectedSubject.name}</span>
+              Students · <span className="text-[#493222] underline decoration-amber-600/40">{selectedSubject.name}</span>
             </h1>
             <p className="text-xs text-[#806A56] mt-0.5">
-              Official roster for {selectedSubject.code} · {formatTeacherClassSectionBadge(selectedSubject)} · Total Enrolled:{' '}
+              {selectedSubject.code} · {formatTeacherClassSectionBadge(selectedSubject)} · {' '}
               <span className="font-mono font-bold tabular-nums text-[#38271C]">{roster.length}</span>
             </p>
           </div>
@@ -110,7 +110,7 @@ export const TeacherStudentsView: React.FC<TeacherStudentsViewProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search students by name, roll number, or email..."
+              placeholder="Name, roll number or email"
               className="w-full pl-10 pr-14 py-2.5 bg-white border border-[#D8C7B4] rounded-xl text-xs text-[#38271C] placeholder-[#806A56]/60 focus:outline-none focus:ring-2 focus:ring-[#493222]"
             />
             {searchQuery && (
@@ -182,12 +182,12 @@ export const TeacherStudentsView: React.FC<TeacherStudentsViewProps> = ({
           </h3>
           <p className="text-xs text-[#806A56]">
             {searchQuery
-              ? `No student matching "${searchQuery}" was found.`
+              ? `No results for "${searchQuery}".`
               : genderFilter === 'female'
-              ? 'No female students are currently registered for this section.'
+              ? 'No female students enrolled.'
               : genderFilter === 'male'
-              ? 'No male students are currently registered for this section.'
-              : 'No students are currently registered for this subject.'}
+              ? 'No male students enrolled.'
+              : 'No students enrolled.'}
           </p>
           {roster.length > 0 && (searchQuery.trim() || genderFilter !== 'all') && (
             <button

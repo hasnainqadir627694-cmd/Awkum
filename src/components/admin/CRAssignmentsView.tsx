@@ -702,7 +702,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
               </>
             ) : (
               <>
-                Choose a section to assign one CR and one GR
+                Choose a section to assign a CR and GR
                 <span className="mx-1.5" aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums font-semibold text-[#38271C]">
                   {classes.length}
@@ -814,8 +814,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                   {lastConfirmedAppointment.role.toUpperCase()} Successfully Assigned
                 </h3>
                 <p className="text-[11px] text-[#3D5C3B]">
-                  Committed to Firestore · Student Portal remains active alongside{' '}
-                  {lastConfirmedAppointment.role.toUpperCase()} Workspace.
+                  Student access remains active alongside the {lastConfirmedAppointment.role.toUpperCase()} portal.
                 </p>
               </div>
             </div>
@@ -960,7 +959,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
               ) : (
                 <div className="flex items-center justify-between gap-3">
                   <p className="text-xs text-[#806A56]">
-                    No Boys Class Representative appointed yet. Select a male student below to mark Boys attendance.
+                    Choose a male student as CR for boys’ attendance.
                   </p>
                   {isUnifiedMode && effectiveRepTab !== 'cr' && (
                     <button
@@ -1041,7 +1040,7 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
               ) : (
                 <div className="flex items-center justify-between gap-3">
                   <p className="text-xs text-[#806A56]">
-                    No Girl Representative appointed yet. Select a female student below to mark Girls attendance.
+                    Choose a female student as GR for girls’ attendance.
                   </p>
                   {isUnifiedMode && effectiveRepTab !== 'gr' && (
                     <button
@@ -1247,11 +1246,10 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
             <Layers className="w-9 h-9 text-[#806A56]/60 mx-auto" />
             <div className="space-y-1">
               <h2 className="text-base font-bold text-[#38271C]">
-                No Sections Inside {selectedClass.name}
+                No sections in {selectedClass.name}
               </h2>
               <p className="text-xs text-[#806A56] max-w-md mx-auto">
-                Add sections to {selectedClass.name} in Classes &amp; Sections first, then return
-                here to manage section CR and GR representatives.
+                Add a section in Classes &amp; Sections first.
               </p>
             </div>
             {onNavigateToClasses && (
@@ -1375,16 +1373,14 @@ export const CRAssignmentsView: React.FC<CRAssignmentsViewProps> = ({
                 No {genderStudentLabel.toLowerCase()} students registered in {selectedSectionBadge} yet
               </h2>
               <p className="text-xs text-[#806A56] max-w-md mx-auto">
-                Only {genderStudentLabel.toLowerCase()} students officially enrolled in {selectedSectionBadge} can be appointed as its{' '}
-                {repFull}. Once {genderStudentLabel.toLowerCase()} students register and verify their accounts for this
-                section, they will appear here.
+                Only verified {genderStudentLabel.toLowerCase()} students in {selectedSectionBadge} can be {repFull}.
               </p>
             </div>
           </div>
         ) : filteredSectionStudents.length === 0 ? (
           <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-2xl p-8 text-center space-y-2">
             <Users className="w-8 h-8 text-[#806A56]/60 mx-auto" />
-            <h2 className="text-sm font-bold text-[#38271C]">No Matching {genderStudentsPlural} in Section</h2>
+            <h2 className="text-sm font-bold text-[#38271C]">No matching {genderStudentsPlural}</h2>
             <p className="text-xs text-[#806A56]">
               No registered {genderStudentLabel.toLowerCase()} student in {selectedSectionBadge} matched "{searchTerm.trim()}".
             </p>

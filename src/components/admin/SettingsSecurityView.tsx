@@ -208,7 +208,7 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({
       <div>
         <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Settings & System Security</h1>
         <p className="text-xs text-[#806A56] mt-0.5">
-          Review service health, account security and access policies.
+          Service status and account security
         </p>
       </div>
 
@@ -324,9 +324,9 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({
       <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-6 shadow-2xs space-y-4">
         <div className="flex items-center justify-between pb-2 border-b border-[#E6D8C7]">
           <div>
-            <h2 className="text-sm font-bold text-[#38271C]">Infrastructure & Service Health</h2>
+            <h2 className="text-sm font-bold text-[#38271C]">Service status</h2>
             <p className="text-xs text-[#806A56] mt-0.5">
-              Live checks of database, authentication, and file storage APIs
+              Database, sign-in and storage
             </p>
           </div>
           <button
@@ -425,10 +425,10 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({
             </div>
             <div>
               <h2 className="text-sm font-bold text-[#38271C]">
-                Automated Class Notification Scheduler Diagnostics
+                Class reminders
               </h2>
               <p className="text-xs text-[#806A56]">
-                External cron execution state, PKT delivery totals, and upcoming reminder slots
+                Cron status and delivery totals (PKT)
               </p>
             </div>
           </div>
@@ -553,11 +553,11 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({
             <div className="space-y-2">
               <div className="font-bold text-[#38271C] flex items-center gap-1.5">
                 <Clock className="w-3.5 h-3.5 text-[#493222]" />
-                <span>Next Upcoming Reminder Windows (Today · Asia/Karachi)</span>
+                <span>Remaining reminders today (PKT)</span>
               </div>
               {schedDiag.upcomingReminders.length === 0 ? (
                 <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl text-[#806A56]">
-                  No remaining morning or T-30 reminder slots pending for today.
+                  No more reminders today.
                 </div>
               ) : (
                 <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
@@ -602,10 +602,10 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E6D8C7]">
           <div>
             <h2 className="text-sm font-bold text-[#38271C]">
-              Scheduler Dry-Run Simulator (PKT Preview)
+              Preview reminders (PKT)
             </h2>
             <p className="text-xs text-[#806A56] mt-0.5">
-              Simulates which sections would trigger 7:00 AM or T-30m alerts at a chosen Asia/Karachi date &amp; time. Sends 0 pushes and writes 0 database records.
+              Check which alerts are due without sending messages or saving changes.
             </p>
           </div>
           <span className="px-2.5 py-1 bg-[#EAF2E9] text-[#668064] text-[10px] font-bold rounded-full">
@@ -676,7 +676,7 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({
 
             {simResult.sections.length === 0 ? (
               <div className="p-3 bg-white border border-[#E6D8C7] rounded-2xl text-[#806A56]">
-                No matching schedules found for this simulation filter.
+                No matching schedules.
               </div>
             ) : (
               <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
@@ -747,15 +747,15 @@ export const SettingsSecurityView: React.FC<SettingsSecurityViewProps> = ({
         <div className="space-y-2 text-xs text-[#806A56]">
           <div className="flex items-start gap-2">
             <CheckCircle2 className="w-4 h-4 text-[#668064] shrink-0 mt-0.5" />
-            <span><strong>Least-Privilege RBAC</strong>: Students, Teachers, CRs, and Master Admin execute only their authorized functional boundaries.</span>
+            <span>Access depends on each user’s role.</span>
           </div>
           <div className="flex items-start gap-2">
             <CheckCircle2 className="w-4 h-4 text-[#668064] shrink-0 mt-0.5" />
-            <span><strong>Server-Side Secret Isolation</strong>: Cloudinary API secret and privileged service credentials reside solely on the Node server runtime.</span>
+            <span>Private keys stay on the server.</span>
           </div>
           <div className="flex items-start gap-2">
             <CheckCircle2 className="w-4 h-4 text-[#668064] shrink-0 mt-0.5" />
-            <span><strong>Audit Trail Immutability</strong>: Sensitive role changes and branding updates are logged with admin email and timestamp.</span>
+            <span>Role changes are logged with the admin and time.</span>
           </div>
         </div>
       </div>

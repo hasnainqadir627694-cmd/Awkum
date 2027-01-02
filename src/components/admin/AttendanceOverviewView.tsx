@@ -195,7 +195,7 @@ export const AttendanceOverviewView: React.FC<AttendanceOverviewViewProps> = ({ 
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-[#38271C]">Attendance overview</h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Compare daily attendance by section, including CR and GR records.
+            Daily attendance by section
           </p>
         </div>
 
@@ -242,7 +242,7 @@ export const AttendanceOverviewView: React.FC<AttendanceOverviewViewProps> = ({ 
         </div>
 
         <div className="bg-[#FFF9F1] border border-[#E6D8C7] rounded-3xl p-5 shadow-2xs">
-          <span className="text-xs font-bold text-[#806A56]">Sections Completed (CR &amp; GR)</span>
+          <span className="text-xs font-bold text-[#806A56]">Sections complete (CR &amp; GR)</span>
           <div className="flex items-baseline justify-between mt-2">
             <span className="text-3xl font-bold text-[#38271C]">
               {completedSections.length} / {attendanceSections.length}

@@ -146,13 +146,10 @@ export const CRClassRosterView: React.FC<CRClassRosterViewProps> = ({
             <p className="font-bold text-sm text-[#38271C]">
               No {isGR ? 'female' : 'male'} students are registered in this section yet.
             </p>
-            <p className="text-[11px] text-[#806A56]">
-              Enrolled {isGR ? 'female' : 'male'} students will appear here once registered for {assignedClass}.
-            </p>
           </div>
         ) : filtered.length === 0 ? (
           <div className="p-8 text-center text-xs text-[#806A56] bg-white rounded-2xl border border-[#E6D8C7]">
-            No students found matching your query in this class.
+            No matching students.
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">

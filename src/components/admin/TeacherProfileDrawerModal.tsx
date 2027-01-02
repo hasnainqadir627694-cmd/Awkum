@@ -273,13 +273,13 @@ export const TeacherProfileDrawerModal: React.FC<TeacherProfileDrawerModalProps>
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-bold uppercase tracking-wider text-[#493222] flex items-center gap-1.5">
                 <BookOpen className="w-3.5 h-3.5" />
-                Active Section-Subject Assignments ({activeAssignments.length})
+                Active subjects ({activeAssignments.length})
               </h3>
             </div>
 
             {activeAssignments.length === 0 ? (
               <div className="p-4 bg-[#F8F0E5] border border-[#E6D8C7] rounded-2xl text-xs text-[#806A56]">
-                No active subject assignments are currently held by this faculty member.
+                No active subjects.
               </div>
             ) : (
               <div className="space-y-2">

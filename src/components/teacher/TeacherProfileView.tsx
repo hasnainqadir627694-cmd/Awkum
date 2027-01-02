@@ -176,8 +176,8 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
           </div>
           <p className="text-[11px] text-[#806A56]">
             {hasPhoto
-              ? 'Shown beside your name in scheduled classes for enrolled students.'
-              : 'Upload a profile photo so students recognize you in their timetable.'}
+              ? 'Visible in student timetables.'
+              : 'Add a photo for student timetables.'}
           </p>
         </div>
 
@@ -227,7 +227,7 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
 
         {activeAssignments.length === 0 && assignedSubjectsList.length === 0 ? (
           <p className="text-xs text-[#806A56]">
-            No active subject mapping. Redeem an institutional subject invitation or contact the Master Admin.
+            No subjects yet. Use an invitation or contact your admin.
           </p>
         ) : (
           <div className="space-y-2">

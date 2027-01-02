@@ -1035,7 +1035,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ currentUser, onLogout 
                       Developer &amp; team
                     </h1>
                     <p className="text-xs text-[#806A56] mt-0.5">
-                      Edit the developer profile and team shown across portals.
+                      Manage the public developer profile.
                     </p>
                   </div>
                   <DeveloperProfileManager

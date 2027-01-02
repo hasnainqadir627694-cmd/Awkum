@@ -469,10 +469,10 @@ export const VoiceRecorder: React.FC<VoiceRecorderProps> = ({
                 <span className="text-sm font-bold text-[#38271C] block group-hover:text-[#493222]">
                   {isRequestingMic
                     ? 'Connecting Microphone...'
-                    : 'Hold or Tap to Record Spoken Instructions'}
+                    : 'Record instructions'}
                 </span>
                 <span className="text-xs text-[#806A56] block">
-                  Speak instructions directly on the spot (up to 3 min).
+                  Up to 3 minutes.
                 </span>
               </div>
             </div>

@@ -118,7 +118,7 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
             {groupLabel} Attendance History &amp; PDF Archive
           </h1>
           <p className="text-xs text-[#806A56] mt-0.5">
-            Archived {groupLabel.toLowerCase()} attendance tracks and official university PDF reports
+            {groupLabel} attendance and PDF reports
           </p>
         </div>
 
@@ -173,17 +173,14 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
         {trackSessions.length === 0 ? (
           <div className="p-8 text-center bg-white rounded-3xl border border-[#E6D8C7] space-y-2">
             <FileSpreadsheet className="w-8 h-8 mx-auto text-[#806A56]/60" />
-            <h3 className="font-bold text-xs text-[#38271C]">No attendance reports available.</h3>
-            <p className="text-[11px] text-[#806A56]">
-              Finalized subject sessions and generated reports will appear here automatically.
-            </p>
+            No reports yet.
           </div>
         ) : filteredSessions.length === 0 ? (
           <div className="p-8 text-center bg-white rounded-3xl border border-[#E6D8C7] space-y-2">
             <FileSpreadsheet className="w-8 h-8 mx-auto text-[#806A56]/60" />
             <h3 className="font-bold text-xs text-[#38271C]">No attendance history found</h3>
             <p className="text-[11px] text-[#806A56]">
-              No archived sessions match your subject or date filter.
+              No matching sessions.
             </p>
           </div>
         ) : (
@@ -283,7 +280,7 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
                     onClick={() => onOpenSessionCorrection(sess)}
                     className="font-bold text-[#806A56] hover:text-[#38271C] text-xs transition-colors cursor-pointer"
                   >
-                    Request Amendment / Correction
+                    Request correction
                   </button>
 
                   <button
@@ -309,7 +306,7 @@ export const CRAttendanceHistoryView: React.FC<CRAttendanceHistoryViewProps> = (
                     <div className="bg-[#F8F0E5]/60 border border-[#E6D8C7] rounded-2xl p-2 max-h-48 overflow-y-auto divide-y divide-[#E6D8C7]">
                       {scopedRecords.length === 0 ? (
                         <p className="py-4 text-center text-xs text-[#806A56]">
-                          No {groupLabel.toLowerCase()} records were saved for this session yet.
+                          No {groupLabel.toLowerCase()} records yet.
                         </p>
                       ) : scopedRecords.map((r) => {
                         const matched =

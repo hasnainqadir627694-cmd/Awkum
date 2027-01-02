@@ -779,8 +779,7 @@ export const PanelAccessManagementView: React.FC<PanelAccessManagementViewProps>
                     <div className="p-3 bg-[#FDE8E4]/70 border border-[#F2C0B6] rounded-xl text-xs text-[#A73B24] space-y-1">
                       <span className="font-bold block">Teacher Portal Access Revoked</span>
                       <p className="text-[11px] leading-relaxed text-[#8A2F1C]">
-                        Reactivating any revoked subject below restores Teacher Portal access for
-                        that specific subject only while leaving other revoked subjects untouched.
+                        Only the selected subject will be restored.
                       </p>
                     </div>
                   )}
@@ -892,7 +891,7 @@ export const PanelAccessManagementView: React.FC<PanelAccessManagementViewProps>
                     selectedUser.teacherStatus !== 'revoked' &&
                     selectedUserRevokedAssignments.length === 0 && (
                       <div className="py-2 text-center text-xs text-[#806A56] italic">
-                        No active panel assignments. Standard Student Portal privileges only.
+                        Student portal only.
                       </div>
                     )}
                 </div>
@@ -911,7 +910,7 @@ export const PanelAccessManagementView: React.FC<PanelAccessManagementViewProps>
             </div>
           ) : (
             <div className="py-20 text-center text-xs text-[#806A56]">
-              Select a registered user account from the directory to configure panel access.
+              Select a user to manage access.
             </div>
           )}
         </div>

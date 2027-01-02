@@ -141,7 +141,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
     <div className="space-y-5 md:pb-4">
       {pdfError && (
         <div role="alert" className="fixed bottom-24 inset-x-4 z-50 mx-auto max-w-sm rounded-xl bg-[#493222] p-3 text-sm text-white">
-          Could not download the PDF. Please try again.
+          PDF download failed. Try again.
           <button type="button" className="ml-2 underline" onClick={() => setPdfError(false)}>Dismiss</button>
         </div>
       )}
@@ -171,7 +171,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
         {todaySubjectSessions.length === 0 ? (
           <div className="p-4 bg-white border border-[#E9E2D9] rounded-2xl flex items-center gap-3">
             <Calendar className="size-9 p-2 bg-[#F6EEE4] rounded-xl text-[#765338] shrink-0" />
-            <h3 className="font-bold text-xs text-[#38271C]">No classes scheduled for today</h3>
+            <h3 className="font-bold text-xs text-[#38271C]">No classes today</h3>
 
           </div>
         ) : (
@@ -491,9 +491,6 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
           <div className="py-6 text-center text-xs text-[#806A56] bg-white rounded-xl border border-[#E6D8C7]">
             <FileSpreadsheet className="w-7 h-7 mx-auto mb-1 text-[#806A56]/60" />
             <p className="font-semibold text-[#38271C]">No attendance recorded yet</p>
-            <p className="text-[11px] text-[#806A56] mt-0.5">
-              Click &quot;Mark Attendance&quot; to record today&apos;s whole-class session.
-            </p>
           </div>
         ) : (
           <div className="divide-y divide-[#E6D8C7] bg-white rounded-xl border border-[#E6D8C7] overflow-hidden">
@@ -515,7 +512,7 @@ export const CRDashboardView: React.FC<CRDashboardViewProps> = ({
                     <span className="text-[11px] text-[#806A56]">
                       {scoped.finalized
                         ? `${scoped.presentCount} Present · ${scoped.absentCount} Absent (${groupLabel})`
-                        : `${groupLabel} track not finalized yet`}
+                        : `${groupLabel} attendance pending`}
                     </span>
                   </div>
                 </div>

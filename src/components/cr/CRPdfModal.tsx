@@ -68,7 +68,7 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({
             <ShieldCheck className="w-5 h-5 text-amber-300" />
             <div>
               <h3 className="font-bold text-xs sm:text-sm tracking-wide">
-                Official Attendance Report Preview
+                Attendance preview
               </h3>
               <span className="text-[10px] text-[#E6D8C7]">
                 {session.classId} · {session.displayDate}
@@ -184,7 +184,7 @@ export const CRPdfModal: React.FC<CRPdfModalProps> = ({
 
             {!isTrackFinalized && (
               <div className="p-2.5 bg-[#FFF3CD] border border-[#F0D597] rounded-xl text-xs font-semibold text-[#856404]">
-                Pending Finalization — PDF downloads and printing unlock once this track is finalized.
+                Finalize attendance to download or print.
               </div>
             )}
 
